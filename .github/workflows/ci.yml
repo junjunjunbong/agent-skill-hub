@@ -6,8 +6,14 @@ on:
   pull_request:
 
 jobs:
+  # Full verification on every supported OS (Phase 6 §P6-E). fail-fast is off
+  # so one OS failing still shows the state of the other two.
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -21,6 +27,32 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       - run: pnpm verify:registry
+      # Basic scan smoke against a disposable home: never the runner's real home.
+      - name: Scan smoke (temp home)
+        shell: bash
+        run: |
+          SMOKE_HOME="$(mktemp -d)"
+          node dist/node/cli/index.js scan --home "$SMOKE_HOME"
+          rm -rf "$SMOKE_HOME"
+
+  # Packaged npm tarball + npx contract on every supported OS: allowlisted
+  # contents, clean-directory install, --version, session-gated server start,
+  # initial scan (Phase 6 §P6-E).
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm smoke:package
 
   audit:
     runs-on: ubuntu-latest

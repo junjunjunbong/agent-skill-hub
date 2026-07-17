@@ -4,17 +4,44 @@
   "description": "Local-first hub for browsing every Agent Skill installed on your machine and projects, per platform, with safe agent action prompts.",
   "license": "Apache-2.0",
   "type": "module",
-  "private": true,
   "packageManager": "pnpm@10.33.2",
   "engines": {
     "node": ">=22"
   },
+  "keywords": [
+    "agent-skills",
+    "skills",
+    "claude-code",
+    "codex",
+    "inventory",
+    "localhost",
+    "cli"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/junjunjunbong/agent-skill-hub.git"
+  },
+  "homepage": "https://github.com/junjunjunbong/agent-skill-hub#readme",
+  "bugs": {
+    "url": "https://github.com/junjunjunbong/agent-skill-hub/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
   "bin": {
     "agent-skill-hub": "dist/node/cli/index.js"
   },
   "scripts": {
     "dev": "concurrently -k -n api,web -c blue,green \"tsx watch src/server/dev.ts\" \"vite\"",
     "build": "vite build && tsc -p tsconfig.node.json",
+    "prepack": "pnpm build",
+    "smoke:package": "node scripts/package-smoke.mjs",
     "start": "node dist/node/cli/index.js start",
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit && tsc -p tsconfig.test.json --noEmit",

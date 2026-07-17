@@ -27,9 +27,22 @@ Runtime dependencies (installed with the package):
 | --------------- | ------- |
 | fastify         | MIT     |
 | @fastify/static | MIT     |
+| yaml            | ISC     |
 | zod             | MIT     |
 
-Development dependencies (React, Vite, Tailwind CSS, TanStack Query, ESLint,
-Prettier, Vitest, TypeScript, and others) are used at build/test time or are
-bundled into the static UI; each is licensed under its own terms (MIT or
-similarly permissive). Run `pnpm licenses list` for the full, current tree.
+Bundled into the static UI (`dist/web`, shipped compiled in the npm package):
+
+| Package                  | License |
+| ------------------------ | ------- |
+| react                    | MIT     |
+| react-dom                | MIT     |
+| @tanstack/react-query    | MIT     |
+| @tanstack/react-virtual  | MIT     |
+| react-markdown           | MIT     |
+| remark-gfm               | MIT     |
+
+plus their transitive unified/remark/micromark ecosystem packages (MIT) and
+CSS generated with Tailwind CSS (MIT). Other development dependencies (Vite,
+ESLint, Prettier, Vitest, TypeScript, and others) are used at build/test time
+only and are not distributed. Run `pnpm licenses list` for the full, current
+tree.

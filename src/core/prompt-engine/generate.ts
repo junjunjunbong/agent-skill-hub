@@ -1,4 +1,4 @@
-import path from "node:path";
+import { pathModuleFor } from "../paths.js";
 import type {
   GeneratedPrompt,
   PromptImpactInstanceDto,
@@ -42,13 +42,16 @@ function archivePath(
   name: string,
   instance: SkillInstanceDto,
 ) {
+  // Path semantics follow the snapshot's OS, not the generating host, so the
+  // same snapshot + request renders the same prompt on every platform.
+  const p = pathModuleFor(snapshot.os);
   const safeName =
     name
       .normalize("NFKC")
       .replace(/[^\p{L}\p{N}._-]+/gu, "-")
       .replace(/^-+|-+$/g, "") || "skill";
-  const base = path.basename(instance.lexicalPath) || "instance";
-  return path.join(
+  const base = p.basename(instance.lexicalPath) || "instance";
+  return p.join(
     configDir,
     "archive",
     safeName,

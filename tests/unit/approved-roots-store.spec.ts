@@ -2,7 +2,12 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ApprovedRootStore, ApprovedRootsError } from "../../src/core/storage/approved-roots.js";
+import { toSupportedOs } from "../../src/shared/os.js";
 import { makeDir, makeTmpHome, type TmpHome } from "../helpers/tmp-home.js";
+
+// The store must judge real filesystem paths with the real host's path
+// rules — hardcoding an OS breaks containment checks on Windows.
+const HOST_OS = toSupportedOs(process.platform);
 
 describe("ApprovedRootStore", () => {
   const homes: TmpHome[] = [];
@@ -17,7 +22,7 @@ describe("ApprovedRootStore", () => {
     const home = await makeTmpHome();
     homes.push(home);
     const file = path.join(home.homeDir, ".agent-skill-hub", "approved-roots.json");
-    const store = new ApprovedRootStore(file, home.homeDir, "darwin");
+    const store = new ApprovedRootStore(file, home.homeDir, HOST_OS);
     await store.load();
     return { store, home, file };
   }
@@ -50,7 +55,7 @@ describe("ApprovedRootStore", () => {
     // Persisted with schema version; a fresh store over the same file sees it.
     const raw = JSON.parse(await fs.readFile(file, "utf8")) as { schemaVersion: number };
     expect(raw.schemaVersion).toBe(1);
-    const reloaded = new ApprovedRootStore(file, home.homeDir, "darwin");
+    const reloaded = new ApprovedRootStore(file, home.homeDir, HOST_OS);
     await reloaded.load();
     expect(reloaded.list()).toHaveLength(1);
 
@@ -100,7 +105,7 @@ describe("ApprovedRootStore", () => {
     const { home, file } = await newStore();
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, "{not json", "utf8");
-    const store = new ApprovedRootStore(file, home.homeDir, "darwin");
+    const store = new ApprovedRootStore(file, home.homeDir, HOST_OS);
     const result = await store.load();
     expect(result.recoveredFromCorruption).toBe(true);
     expect(store.list()).toEqual([]);

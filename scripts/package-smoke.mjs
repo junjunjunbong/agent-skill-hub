@@ -26,12 +26,24 @@ const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
 const npxCommand = process.platform === "win32" ? "npx.cmd" : "npx";
 // Windows .cmd shims need a shell to execute.
 const useShell = process.platform === "win32";
+/** Every child command gets a hard deadline so CI fails loud, never hangs. */
+const EXEC_TIMEOUT_MS = 10 * 60_000;
 
 const cleanups = [];
 function fail(message) {
   console.error(`\npackage-smoke: FAIL — ${message}`);
   process.exitCode = 1;
 }
+
+// Absolute backstop: if teardown ever wedges (orphaned grandchildren holding
+// pipes kept earlier CI runs alive for an hour), report and exit non-zero.
+const watchdog = setTimeout(
+  () => {
+    console.error("\npackage-smoke: FAIL — global watchdog hit (15 minutes); forcing exit");
+    process.exit(1);
+  },
+  15 * 60_000,
+);
 
 async function main() {
   const packageJson = JSON.parse(
@@ -46,7 +58,7 @@ async function main() {
   const { stdout: packJson } = await execFileAsync(
     npmCommand,
     ["pack", "--json", "--foreground-scripts=false", "--pack-destination", packDestination],
-    { cwd: repoRoot, shell: useShell, maxBuffer: 16 * 1024 * 1024 },
+    { cwd: repoRoot, shell: useShell, maxBuffer: 16 * 1024 * 1024, timeout: EXEC_TIMEOUT_MS },
   );
   // Lifecycle script output can precede the JSON; parse from the first '['.
   const jsonStart = packJson.indexOf("[");
@@ -121,13 +133,14 @@ async function main() {
     cwd: tempProject,
     shell: useShell,
     maxBuffer: 16 * 1024 * 1024,
+    timeout: EXEC_TIMEOUT_MS,
   });
 
   // --- 3. --version through the installed bin. ---------------------------
   const { stdout: versionOut } = await execFileAsync(
     npxCommand,
     ["--no-install", "agent-skill-hub", "--version"],
-    { cwd: tempProject, shell: useShell },
+    { cwd: tempProject, shell: useShell, timeout: EXEC_TIMEOUT_MS },
   );
   if (versionOut.trim() !== version) {
     return fail(`--version printed "${versionOut.trim()}", expected "${version}"`);
@@ -139,12 +152,17 @@ async function main() {
   cleanups.push(() => fs.rm(tempHome, { recursive: true, force: true }));
   const port = await freePort();
   console.log(`package-smoke: starting server on 127.0.0.1:${port}...`);
+  // detached on POSIX puts npx + the sh shim + the node server into one
+  // process group we can kill as a tree; earlier CI runs orphaned the server
+  // (npx does not always forward signals), which kept our stdout pipe open
+  // and the job alive for an hour. Windows uses taskkill /T for the same.
   const child = spawn(
     npxCommand,
     ["--no-install", "agent-skill-hub", "start", "--no-open", "--port", String(port)],
     {
       cwd: tempProject,
       shell: useShell,
+      detached: process.platform !== "win32",
       env: { ...process.env, AGENT_SKILL_HUB_HOME: tempHome },
       stdio: ["ignore", "pipe", "pipe"],
     },
@@ -156,19 +174,40 @@ async function main() {
   child.stderr.on("data", (chunk) => {
     childOutput += String(chunk);
   });
+  const killTree = (signal) => {
+    if (child.pid === undefined) {
+      return;
+    }
+    try {
+      if (process.platform === "win32") {
+        execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], () => {});
+      } else {
+        process.kill(-child.pid, signal);
+      }
+    } catch {
+      // Tree already gone.
+    }
+  };
   const stopChild = () =>
     new Promise((resolve) => {
-      if (child.exitCode !== null) {
+      const finish = () => {
+        // Destroy our pipe read ends: even a surviving grandchild writer can
+        // then no longer keep this process's event loop alive.
+        child.stdout.destroy();
+        child.stderr.destroy();
         resolve(undefined);
+      };
+      if (child.exitCode !== null) {
+        killTree("SIGKILL");
+        finish();
         return;
       }
-      child.once("exit", () => resolve(undefined));
-      child.kill();
-      setTimeout(() => {
-        if (child.exitCode === null) {
-          child.kill("SIGKILL");
-        }
-      }, 3000).unref();
+      child.once("exit", () => {
+        killTree("SIGKILL");
+        finish();
+      });
+      killTree("SIGTERM");
+      setTimeout(() => killTree("SIGKILL"), 3000).unref();
     });
   cleanups.push(stopChild);
 
@@ -251,4 +290,5 @@ try {
       // Best-effort cleanup of temp directories.
     }
   }
+  clearTimeout(watchdog);
 }

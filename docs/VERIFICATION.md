@@ -295,3 +295,72 @@ Additional checks:
   verification.
 - **Milestone:** package and UI version advanced to `0.2.0-dev.0`, the plan
   §20 Diagnostics release line.
+
+## Phase 5 — Prompt Center (verified 2026-07-17)
+
+Environment: macOS (darwin arm64), Node v22.22.3, pnpm 10.33.2.
+
+| Command          | Result                                       |
+| ---------------- | -------------------------------------------- |
+| `pnpm lint`      | OK, 0 problems                               |
+| `pnpm typecheck` | OK (node + web + test tsconfigs)             |
+| `pnpm test`      | OK — 30 files, 157 tests passed              |
+| `pnpm build`     | OK — 345 web modules + Node production build |
+
+Exit criteria from plan §17 Phase 5:
+
+1. **Prompts contain exact paths, link types, and platform relationships.**
+   `generatePrompt()` accepts server-issued current-snapshot IDs, rejects
+   unknown or cross-variant instances and unobserved platform scopes, and
+   derives lexical/real paths, link targets, source roots, read-only flags,
+   all observing platforms, and selected platform scope from the snapshot
+   graph. Unit and API tests assert exact projections; raw path request fields
+   are rejected by the strict schema.
+2. **Delete on a shared root shows a high-risk warning.** A generated
+   `.agents/skills` integration fixture is observed by eight platforms. Its
+   Delete preview returns `riskLevel: high`, the complete platform set, and a
+   shared-root warning even when only Codex is selected. A narrower selection
+   cannot hide the wider actual impact.
+3. **Delete defaults to archive-first.** The Delete objective is to archive,
+   renders a collision-resistant source-to-archive mapping, says `Do not
+permanently delete in this task`, forbids recursive deletion on unresolved
+   paths/globs/shared roots/targets, and requires separate confirmation only
+   after a successful rescan.
+4. **Generation is deterministic and snapshot-tested.** The pure generator has
+   no clock, model, network, or live filesystem input; two calls with the same
+   snapshot and request are deeply equal. The seven-action template registry
+   has an inline snapshot, while focused assertions lock archive-first text,
+   affected paths/platforms, warnings, and risk.
+
+Additional checks:
+
+- **Complete action/template surface:** strict schemas and
+  `GET /api/v1/prompt-templates` expose Inspect, Edit, Disable, Unlink,
+  Archive, Delete, and Repair link across Generic, Codex, and Claude Code
+  flavors. Edit requires a non-empty instruction. Safe/advanced mode changes
+  ambiguity handling without removing path, recovery, or verification guards.
+- **Optional metadata history:** `saveHistory` defaults false. When enabled,
+  `prompt-history.json` is schema-validated, atomically written, corruption
+  recovering, and bounded to 50 newest entries. Integration tests inspect the
+  persisted bytes and prove that prompt text and a sentinel user instruction
+  are absent; only `userInstructionProvided: true` is retained.
+- **Prompt Center UI:** the active navigation route supports variant, instance,
+  platform, action, flavor, mode, instruction, and history selection; shows
+  path/platform impact, risk, warnings, read-only prompt preview, and Rescan ->
+  Changes guidance. Variant and instance details deep-link with the relevant
+  IDs/actions. Browser clipboard dispatch is covered with a stubbed
+  `navigator.clipboard.writeText`; failure gets an explicit `Copy failed`
+  state rather than a false success.
+- **Production browser run:** a throwaway home served the production build at
+  `127.0.0.1:4421`. The real `.agents/skills` fixture rendered all eight
+  observations; a Codex Delete preview showed HIGH RISK, both lexical/real
+  paths, shared-root and archive-first warnings, a 4,170-character prompt,
+  and one metadata-history row. All Skills -> skill detail exposed `Edit
+prompt` and `Archive or delete prompt` deep links. Browser warning/error logs
+  were empty. The throwaway home was moved to Trash after verification.
+- **Read-only boundary:** prompt generation performs no skill filesystem writes,
+  invokes no shell or external model, includes no automatic SKILL.md/scripts
+  content, and leaves application of the prompt to a separately supervised
+  development agent. The only in-app post-action flow is Rescan and Changes.
+- **Milestone:** package and UI version advanced to `0.3.0-dev.0`, the plan
+  §20 Agent Actions release line.

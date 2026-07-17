@@ -4,12 +4,16 @@ A **localhost-only** web app for browsing every Agent Skill installed on your
 machine and in your projects — per platform, per path, per instance — and for
 generating safe, agent-ready prompts to edit or clean them up.
 
-> Status: **Phase 0 (scaffold) and Phase 1 (platform registry) are implemented.**
-> Scanning, skill inventory, health checks, and the Prompt Center arrive in
-> later phases. See
+> Status: **Phases 0–5 are implemented (`0.3.0-dev.0`).** Inventory,
+> diagnostics, snapshot changes, and the read-only Prompt Center are available.
+> See
 > [AGENT_SKILL_HUB_DEVELOPMENT_PLAN_KO.md](AGENT_SKILL_HUB_DEVELOPMENT_PLAN_KO.md)
 > for the full plan and [docs/VERIFICATION.md](docs/VERIFICATION.md) for
 > recorded exit-criteria runs.
+
+The next milestone is documented in
+[Phase 6 Security & Release Plan](docs/PHASE6_SECURITY_RELEASE_PLAN.md); its
+implementation has not started.
 
 ## What works today
 
@@ -26,7 +30,17 @@ generating safe, agent-ready prompts to edit or clean them up.
   `$HOME/.agent-skill-hub/platforms.custom.json` (atomic writes, corrupted
   files are backed up and recovered).
 - **Web UI**: Dashboard (registry stats, shared-root table) and Platforms
-  (search, filters, per-root status badges, custom platform form).
+  plus All Skills, All Instances, Projects, Problems, Changes, details, search,
+  combined filters, virtualized lists, and JSON/CSV export.
+- **Diagnostics**: H001–H015 health rules, bounded snapshot history, conservative
+  move inference, complete diff categories, Rescan progress, and optional
+  `start --watch` automatic rescans.
+- **Prompt Center**: deterministic Generic/Codex/Claude Code prompts for
+  Inspect, Edit, Disable, Unlink, Archive, Delete, and Repair link. Impact and
+  risk are calculated from current snapshot paths, links, roots, and platform
+  observations; Delete is always archive-first.
+- **Private prompt history**: optional bounded metadata only. Prompt bodies and
+  user instructions are never persisted.
 
 ## Requirements
 
@@ -54,7 +68,8 @@ pnpm build      # builds dist/web (UI) and dist/node (server + CLI)
 pnpm start      # serves UI + API on http://127.0.0.1:4317 (next free port on conflict)
 ```
 
-CLI options: `--port <n>`, `--no-open`, `--home <dir>` (testing/demos).
+CLI options: `--port <n>`, `--no-open`, `--watch`, `--home <dir>`
+(testing/demos).
 
 ## Quality gates
 
@@ -66,7 +81,7 @@ pnpm build
 pnpm verify:registry   # standalone builtin-registry sanity check
 ```
 
-## Security model (Phase 0/1 scope)
+## Security model (Phase 0–5 scope)
 
 - Binds to `127.0.0.1` **only**; binding to other interfaces is not supported.
 - Host-header allowlist (DNS-rebinding guard) and local-Origin check on every
@@ -74,12 +89,15 @@ pnpm verify:registry   # standalone builtin-registry sanity check
 - Only `$HOME`-rooted path templates can enter the registry; symlinks that
   resolve outside the home directory are reported as `external-symlink` and
   their contents are **not** read.
-- No file-write APIs, no shell execution, no telemetry, and no external
-  network requests at runtime.
+- No skill file-write APIs, no shell execution, no telemetry, and no external
+  network requests at runtime. The app writes only its own config, snapshots,
+  cache, and optional prompt metadata under `$HOME/.agent-skill-hub`.
+- Prompt APIs accept current-snapshot IDs, never raw filesystem paths. Generated
+  text includes exact impact, preflight, recovery, and post-action verification.
 
 Session tokens and CSRF hardening land in Phase 6 per the plan.
 
-## API (v1, Phase 1 surface)
+## API (v1, main surfaces)
 
 | Method | Path                                   | Purpose                                 |
 | ------ | -------------------------------------- | --------------------------------------- |
@@ -89,6 +107,14 @@ Session tokens and CSRF hardening land in Phase 6 per the plan.
 | POST   | `/api/v1/custom-platforms`             | add a custom platform                   |
 | PATCH  | `/api/v1/custom-platforms/:platformId` | update a custom platform                |
 | DELETE | `/api/v1/custom-platforms/:platformId` | remove a custom platform                |
+| POST   | `/api/v1/scans`                        | run and persist a scan                  |
+| GET    | `/api/v1/skill-variants`               | list logical content variants           |
+| GET    | `/api/v1/instances`                    | list filesystem instances               |
+| GET    | `/api/v1/problems`                     | H001–H015 and operational findings      |
+| GET    | `/api/v1/changes`                      | latest or selected snapshot diff        |
+| GET    | `/api/v1/prompt-templates`             | list deterministic action templates     |
+| POST   | `/api/v1/prompts/preview`              | calculate impact and generate a prompt  |
+| GET    | `/api/v1/prompts/history`              | optional prompt metadata history        |
 
 ## License
 

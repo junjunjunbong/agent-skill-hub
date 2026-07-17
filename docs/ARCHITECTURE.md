@@ -1,4 +1,4 @@
-# Architecture (Phase 0–4)
+# Architecture (Phase 0–5)
 
 ## Layout
 
@@ -16,6 +16,7 @@ src/
 │   │                       Observation assembly (plan §7 id rules)
 │   ├── health/             canonical H001-H015 evaluation + Problems feed
 │   ├── diff/               snapshot comparison and conservative move inference
+│   ├── prompt-engine/      deterministic action templates, impact + risk analysis
 │   ├── snapshots/          versioned JSON snapshot store (current + history)
 │   ├── storage/            app context ($HOME/.agent-skill-hub), custom
 │   │                       platform store, config store, projects manager
@@ -199,17 +200,59 @@ src/
 - **Diagnostics milestone version**: the package and UI identify the completed
   Phase 4 surface as `0.2.0-dev.0`, corresponding to plan §20 v0.2 Diagnostics.
 
+### Prompt Center and agent actions (Phase 5)
+
+- **The server owns prompt truth**: `shared/schemas/prompt.ts` accepts only the
+  current snapshot's variant/instance/platform ids. The prompt route rejects
+  unknown ids, cross-variant instances, unobserved platform scopes, raw path
+  fields, and Edit requests without a user instruction before generation.
+- **Templates are deterministic and flavor-specific**: the seven Phase 5
+  actions (Inspect, Edit, Disable, Unlink, Archive, Delete, Repair link) share
+  action rules while `generic`, `codex`, and `claude-code` preambles live in
+  separate template modules. No clock, filesystem read, model call, or prompt
+  body content enters the pure generator; identical request + snapshot inputs
+  produce identical output.
+- **Impact is graph-derived, not user-asserted**: selected instances are joined
+  to roots and observations to expose lexical/real paths, links and targets,
+  every observing platform, selected platform scope, read-only state, and
+  shared-root status. A narrow platform selection cannot hide the wider actual
+  impact of changing a shared path.
+- **Risk and warnings preserve safety invariants**: mutation prompts become high
+  risk for Delete, shared roots, read-only/managed sources, external targets,
+  or path escapes. Unlink/Repair warn and stop on non-links. Delete always
+  instructs archive-first and explicitly withholds permanent-delete authority.
+  Every mutating prompt contains preflight, minimal scope, verification,
+  recovery, and Rescan -> Changes instructions.
+- **Archive destinations are exact and collision-resistant**:
+  `$HOME/.agent-skill-hub/archive/<skill>/<snapshot>/<basename>-<instance-id>`
+  is rendered once per selected instance. The prompt forbids overwriting an
+  existing destination and records the reverse mapping.
+- **History is opt-in metadata only**: `prompt-history.json` is schema-validated,
+  atomic, corruption-recovering, newest-first, and bounded to 50 records.
+  Its schema has no prompt-body or user-instruction field; the UI keeps saving
+  off by default and states this boundary beside the checkbox.
+- **Prompt Center remains read-only**: the UI selects variants, instances,
+  platforms, action, agent flavor, and safety mode; previews affected paths,
+  platforms, warnings, and risk; and copies the generated text in the browser.
+  Variant/instance detail routes deep-link into the workspace. The only action
+  after agent work is the existing Rescan followed by Changes inspection.
+- **Agent Actions milestone version**: package and UI identify this surface as
+  `0.3.0-dev.0`, corresponding to plan §20 v0.3 Agent Actions.
+
 ## Testing
 
 - `tests/unit/` — registry data, path expansion, root status, scan-plan
   merging, SKILL.md parser, walker behaviors (depth, exclusions, cycles,
   broken/external links, unreadable dirs), identity assembly, parse/hash
   cache, config store + projects manager, snapshot store, H001–H015 rules,
-  complete snapshot diff categories, and automatic-rescan debounce behavior.
+  complete snapshot diff categories, automatic-rescan debounce behavior,
+  PromptAction validation, deterministic prompt templates/risk, and bounded
+  metadata-only prompt history.
 - `tests/integration/` — Fastify API via `inject()` on throwaway homes
   (platform CRUD, scans, inventory, projects, restart persistence,
   skill-md boundary enforcement, history/diff endpoints, move inference,
-  broken-link problem introduction/resolution), full-fixture `runScan()` runs asserting
+  broken-link problem introduction/resolution, prompt preview/template/history
+  endpoints and ID-scope rejection), full-fixture `runScan()` runs asserting
   the Phase 2 exit criteria, and a generated 1,000-skill library.
 - `fixtures/` — committed content fixtures (plan §16); symlink-based and
   large fixtures are generated at test time by
@@ -225,4 +268,5 @@ combined inventory filters, content-hash joins, 1,000-row sorting and
 virtualization, inert raw HTML in Markdown, frontmatter/body separation, and
 download-link dispatch. Phase 4 coverage adds Problems routing/filters and the
 Changes history selectors, category/search model, virtualized comparison table,
-and current-instance links.
+and current-instance links. Phase 5 coverage adds Prompt Center routing,
+selection, Edit requirements, impact preview, and browser clipboard dispatch.

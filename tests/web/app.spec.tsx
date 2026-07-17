@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PlatformsResponse } from "../../src/shared/contracts/platforms.js";
+import type { ProblemsResponse } from "../../src/shared/contracts/problems.js";
 import type {
   InstanceDetailResponse,
   InstancesResponse,
@@ -177,6 +178,30 @@ const instancesPayload: InstancesResponse = {
   observations: [observation],
 };
 
+const problemsPayload: ProblemsResponse = {
+  scanId: scanPayload.summary.scanId,
+  generatedAt: scanPayload.summary.generatedAt,
+  summary: { total: 1, errorCount: 0, warningCount: 1, infoCount: 0, byRule: { H004: 1 } },
+  problems: [
+    {
+      id: "problem-1",
+      ruleId: "H004",
+      code: "missing-name",
+      title: "Missing name",
+      severity: "warning",
+      message: "frontmatter has no name field",
+      target: {
+        kind: "instance",
+        id: instance.id,
+        label: variant.name,
+        path: instance.lexicalPath,
+        variantId: variant.id,
+        platformIds: ["claude-code"],
+      },
+    },
+  ],
+};
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -218,6 +243,24 @@ function stubApi({ withScan = false, fail = false } = {}) {
           withScan
             ? instancesPayload
             : { scanId: null, generatedAt: null, instances: [], observations: [] },
+        );
+      }
+      if (url === "/api/v1/problems") {
+        return jsonResponse(
+          withScan
+            ? problemsPayload
+            : {
+                scanId: null,
+                generatedAt: null,
+                summary: {
+                  total: 0,
+                  errorCount: 0,
+                  warningCount: 0,
+                  infoCount: 0,
+                  byRule: {},
+                },
+                problems: [],
+              },
         );
       }
       if (url === `/api/v1/instances/${instance.id}`) {
@@ -313,6 +356,16 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("link", { name: "Projects" }));
     expect(await screen.findByRole("heading", { name: "Projects" })).toBeDefined();
     expect(screen.getByText("No approved projects")).toBeDefined();
+  });
+
+  it("routes to the Phase 4 Problems screen and links findings to instances", async () => {
+    stubApi({ withScan: true });
+    renderApp();
+
+    fireEvent.click(screen.getByRole("link", { name: "Problems" }));
+    expect(await screen.findByRole("heading", { name: "Problems" })).toBeDefined();
+    expect(screen.getByText(/1 findings/)).toBeDefined();
+    expect(screen.getByRole("table", { name: "Health problems" })).toBeDefined();
   });
 
   it("supports deep links to skill and instance details", async () => {

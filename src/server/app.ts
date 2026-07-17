@@ -16,6 +16,7 @@ import { registerCustomPlatformRoutes } from "./routes/custom-platforms.js";
 import { registerScanRoutes } from "./routes/scans.js";
 import { registerInventoryRoutes } from "./routes/inventory.js";
 import { registerProjectRoutes } from "./routes/projects.js";
+import { registerProblemRoutes } from "./routes/problems.js";
 import { ScanService } from "./scan-service.js";
 import type { ServerState } from "./state.js";
 
@@ -77,6 +78,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
   registerScanRoutes(app, state);
   registerInventoryRoutes(app, state);
   registerProjectRoutes(app, state);
+  registerProblemRoutes(app, state);
 
   if (opts.serveStatic === true) {
     const webRoot = path.join(findPackageRoot(import.meta.url), "dist", "web");

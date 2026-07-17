@@ -6,10 +6,12 @@ import { AllSkillsPage } from "./pages/AllSkillsPage.js";
 import { InstancePage } from "./pages/InstancePage.js";
 import { PlatformDetailPage } from "./pages/PlatformDetailPage.js";
 import { PlatformsPage } from "./pages/PlatformsPage.js";
+import { ProblemsPage } from "./pages/ProblemsPage.js";
 import { ProjectDetailPage } from "./pages/ProjectDetailPage.js";
 import { ProjectsPage } from "./pages/ProjectsPage.js";
 import { SkillVariantPage } from "./pages/SkillVariantPage.js";
 import { hrefTo, useHashRoute, type Route } from "./lib/router.js";
+import type { ProblemFilters, ProblemRuleFilter } from "./features/problems/model.js";
 
 function routePageId(route: Route): PageId | null {
   if (route.page === "" || route.page === "dashboard") {
@@ -19,11 +21,26 @@ function routePageId(route: Route): PageId | null {
     route.page === "skills" ||
     route.page === "instances" ||
     route.page === "platforms" ||
-    route.page === "projects"
+    route.page === "projects" ||
+    route.page === "problems"
   ) {
     return route.page;
   }
   return null;
+}
+
+function problemFiltersFrom(route: Route): Partial<ProblemFilters> {
+  const severity = route.query.get("severity");
+  const target = route.query.get("target");
+  const rule = route.query.get("rule") ?? "";
+  return {
+    search: route.query.get("q") ?? "",
+    severity: severity === "error" || severity === "warning" || severity === "info" ? severity : "",
+    targetKind: target === "instance" || target === "root" ? target : "",
+    ruleId: (/^H0(?:0[1-9]|1[0-5])$/.test(rule) || rule === "operational"
+      ? rule
+      : "") as ProblemRuleFilter,
+  };
 }
 
 function inventoryFiltersFrom(route: Route): Partial<InventoryFilters> {
@@ -93,6 +110,9 @@ function RouteView({ route }: { route: Route }) {
   if (route.page === "projects") {
     const projectId = route.params[0];
     return projectId === undefined ? <ProjectsPage /> : <ProjectDetailPage projectId={projectId} />;
+  }
+  if (route.page === "problems") {
+    return <ProblemsPage key={route.query.toString()} initialFilters={problemFiltersFrom(route)} />;
   }
   return (
     <div className="p-6">

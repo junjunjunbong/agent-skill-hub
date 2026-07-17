@@ -1,6 +1,6 @@
 import { hrefTo } from "../lib/router.js";
 
-export type PageId = "dashboard" | "skills" | "instances" | "platforms" | "projects";
+export type PageId = "dashboard" | "skills" | "instances" | "platforms" | "projects" | "problems";
 
 interface NavEntry {
   id: PageId | null;
@@ -16,7 +16,7 @@ const NAV_ENTRIES: NavEntry[] = [
   { id: "instances", label: "All Instances" },
   { id: "platforms", label: "Platforms" },
   { id: "projects", label: "Projects" },
-  { id: null, label: "Problems", phase: "Phase 4" },
+  { id: "problems", label: "Problems" },
   { id: null, label: "Changes", phase: "Phase 4" },
   { id: null, label: "Prompt Center", phase: "Phase 5" },
   { id: null, label: "Settings", phase: "Phase 2+" },

@@ -14,6 +14,7 @@ import type {
   SkillGroupsResponse,
   SkillVariantsResponse,
 } from "../../src/shared/contracts/scans.js";
+import type { ProblemsResponse } from "../../src/shared/contracts/problems.js";
 import { installFixture } from "../helpers/skill-fixtures.js";
 import { makeDir, makeTmpHome, type TmpHome } from "../helpers/tmp-home.js";
 
@@ -56,6 +57,13 @@ describe("scan + inventory + project APIs", () => {
     ).json()) as SkillGroupsResponse;
     expect(groups.scanId).toBeNull();
     expect(groups.groups).toEqual([]);
+
+    const problems = (await (
+      await app.inject({ method: "GET", url: "/api/v1/problems" })
+    ).json()) as ProblemsResponse;
+    expect(problems.scanId).toBeNull();
+    expect(problems.summary.total).toBe(0);
+    expect(problems.problems).toEqual([]);
   });
 
   it("runs a scan and serves groups, variants, instances and details", async () => {
@@ -112,6 +120,21 @@ describe("scan + inventory + project APIs", () => {
       await app.inject({ method: "GET", url: "/api/v1/instances" })
     ).json()) as InstancesResponse;
     expect(instances.instances).toHaveLength(4);
+
+    const problems = (await (
+      await app.inject({ method: "GET", url: "/api/v1/problems" })
+    ).json()) as ProblemsResponse;
+    expect(problems.scanId).toBe(summary.scanId);
+    expect(problems.summary.total).toBe(3);
+    expect(problems.problems.filter((problem) => problem.ruleId === "H005")).toHaveLength(2);
+    expect(problems.problems).toContainEqual(
+      expect.objectContaining({
+        ruleId: "H003",
+        code: "invalid-frontmatter",
+        severity: "warning",
+        target: expect.objectContaining({ kind: "instance" }),
+      }),
+    );
 
     const validInstance = instances.instances.find((instance) =>
       instance.lexicalPath.endsWith("valid-skill"),

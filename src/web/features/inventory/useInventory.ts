@@ -8,6 +8,7 @@ import type {
   SkillVariantDetailResponse,
   SkillVariantsResponse,
 } from "../../../shared/contracts/scans.js";
+import type { ProblemsResponse } from "../../../shared/contracts/problems.js";
 import { apiGet, apiSend, ApiError } from "../../api/client.js";
 
 /** Everything derived from one snapshot invalidates together after a scan. */
@@ -41,6 +42,13 @@ export function useInstancesQuery() {
   return useQuery({
     queryKey: [...INVENTORY_KEY, "instances"],
     queryFn: () => apiGet<InstancesResponse>("/api/v1/instances"),
+  });
+}
+
+export function useProblemsQuery() {
+  return useQuery({
+    queryKey: [...INVENTORY_KEY, "problems"],
+    queryFn: () => apiGet<ProblemsResponse>("/api/v1/problems"),
   });
 }
 

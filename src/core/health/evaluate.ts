@@ -257,7 +257,7 @@ export function evaluateHealth(input: HealthEvaluationInput): HealthEvaluationRe
   // H014: mutating one merged root can affect every observing platform.
   for (const root of roots) {
     const platformIds = [...new Set(root.platformIds)].sort();
-    if (platformIds.length > 1) {
+    if (root.scanned && platformIds.length > 1) {
       addRuleIssue(
         root,
         "H014",

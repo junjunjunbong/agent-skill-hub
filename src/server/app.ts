@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import fastify, { type FastifyInstance } from "fastify";
+import fastify, { type FastifyError, type FastifyInstance } from "fastify";
 import fastifyStatic from "@fastify/static";
 import { loadBuiltinPlatforms } from "../core/platform-registry/load-builtin.js";
 import { PlatformRegistry } from "../core/platform-registry/registry.js";
@@ -14,6 +14,7 @@ import { findPackageRoot } from "../core/packaging/package-root.js";
 import type { AppContext } from "../core/storage/app-context.js";
 import { registerLocalOnlyGuard } from "./security/local-only.js";
 import { registerMutationGuard } from "./security/mutation-guard.js";
+import { buildLoggerOptions, createHomeMasker } from "./security/sanitize.js";
 import { registerSessionGate } from "./security/session-gate.js";
 import { SessionManager, type SessionManagerOptions } from "./security/sessions.js";
 import { registerPlatformRoutes } from "./routes/platforms.js";
@@ -32,6 +33,8 @@ import type { ServerState } from "./state.js";
 export interface BuildServerOptions {
   context: AppContext;
   logger?: boolean;
+  /** Test-only: capture the sanitized log output. */
+  loggerStream?: NodeJS.WritableStream;
   /** Serve the built UI from dist/web (production mode). Dev mode uses Vite instead. */
   serveStatic?: boolean;
   /** Debounced automatic rescans for existing roots (`start --watch`). */
@@ -58,7 +61,33 @@ declare module "fastify" {
 }
 
 export async function buildServer(opts: BuildServerOptions): Promise<FastifyInstance> {
-  const app = fastify({ logger: opts.logger ?? false });
+  // Phase 6 §3.4: one shared sanitation policy — the logger masks the home
+  // directory and redacts secret-bearing fields on every log call.
+  const mask = await createHomeMasker(opts.context.homeDir);
+  const app = fastify({
+    logger: opts.logger === true ? buildLoggerOptions(mask, opts.loggerStream) : false,
+  });
+
+  // Client-facing errors carry a stable code and a safe description only —
+  // never a stack, token, cookie, or full user path (Phase 6 §3.4). Expected
+  // framework 4xx errors (bad JSON, oversized body) keep their static
+  // messages; everything else becomes an opaque 500.
+  app.setErrorHandler(async (error: FastifyError, request, reply) => {
+    const statusCode = error.statusCode ?? 500;
+    if (statusCode >= 500) {
+      request.log.error({ err: error }, "request failed");
+      await reply.code(500).send({
+        error: "internal-error",
+        message: "unexpected server error; details are in the server log",
+      });
+      return;
+    }
+    await reply.code(statusCode).send({
+      error: error.code ?? "bad-request",
+      message: error.message,
+    });
+  });
+
   registerLocalOnlyGuard(app, { allowedOrigins: opts.security?.allowedOrigins ?? [] });
   const sessions = new SessionManager(opts.security?.sessions);
   app.decorate("sessions", sessions);

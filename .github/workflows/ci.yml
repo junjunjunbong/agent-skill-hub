@@ -21,3 +21,18 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       - run: pnpm verify:registry
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Production dependencies must be free of high/critical advisories
+      # (Phase 6 §P6-D); dev-only advisories do not block a release by
+      # themselves but should be reviewed when they appear.
+      - run: pnpm audit --prod --audit-level high

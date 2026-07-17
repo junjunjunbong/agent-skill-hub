@@ -123,6 +123,9 @@ export interface InstancesResponse {
   scanId: string | null;
   generatedAt: string | null;
   instances: SkillInstanceDto[];
+  /** All observations of the snapshot, so list views can join platform
+   * visibility client-side without one request per instance. */
+  observations: PlatformObservationDto[];
 }
 
 export interface InstanceDetailResponse {

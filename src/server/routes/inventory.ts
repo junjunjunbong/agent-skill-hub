@@ -68,6 +68,7 @@ export function registerInventoryRoutes(app: FastifyInstance, state: ServerState
       scanId: snapshot?.scanId ?? null,
       generatedAt: snapshot?.generatedAt ?? null,
       instances: snapshot?.instances ?? [],
+      observations: snapshot?.observations ?? [],
     };
   });
 
@@ -183,10 +184,7 @@ async function notFound(reply: FastifyReply, message: string): Promise<void> {
   await reply.code(404).send({ error: "not-found", message });
 }
 
-async function approvedBoundaries(
-  state: ServerState,
-  snapshot: ScanSnapshot,
-): Promise<string[]> {
+async function approvedBoundaries(state: ServerState, snapshot: ScanSnapshot): Promise<string[]> {
   let realHome = state.context.homeDir;
   try {
     realHome = await fs.realpath(state.context.homeDir);

@@ -3,6 +3,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PlatformsResponse } from "../../src/shared/contracts/platforms.js";
+import type {
+  InstanceDetailResponse,
+  InstancesResponse,
+  ProjectsResponse,
+  ScanResponse,
+  SkillVariantDetailResponse,
+  SkillVariantsResponse,
+} from "../../src/shared/contracts/scans.js";
+import type {
+  PlatformObservationDto,
+  SkillGroupDto,
+  SkillInstanceDto,
+  SkillVariantDto,
+} from "../../src/shared/contracts/skills.js";
 import { App } from "../../src/web/App.js";
 
 const payload: PlatformsResponse = {
@@ -59,6 +73,193 @@ const payload: PlatformsResponse = {
   ],
 };
 
+const group: SkillGroupDto = {
+  id: "g".repeat(64),
+  normalizedName: "test-skill",
+  displayName: "Test Skill",
+  variantIds: ["v".repeat(64)],
+  instanceCount: 1,
+  platformIds: ["claude-code"],
+};
+
+const variant: SkillVariantDto = {
+  id: "v".repeat(64),
+  groupId: group.id,
+  skillMdHash: "c".repeat(64),
+  manifestHash: "m".repeat(64),
+  name: "Test Skill",
+  description: "A fixture skill",
+  frontmatter: { name: "Test Skill", description: "A fixture skill" },
+  rawFrontmatterPreview: null,
+  instanceIds: ["i".repeat(64)],
+  health: { errorCount: 0, warningCount: 0, infoCount: 0 },
+};
+
+const instance: SkillInstanceDto = {
+  id: "i".repeat(64),
+  variantId: variant.id,
+  lexicalPath: "/Users/test/.claude/skills/test-skill",
+  resolvedPath: "/Users/test/.claude/skills/test-skill",
+  skillMdPath: "/Users/test/.claude/skills/test-skill/SKILL.md",
+  scope: "global",
+  linkType: "directory",
+  symlinkTarget: null,
+  readOnly: false,
+  projectId: null,
+  sourceRootId: "b".repeat(64),
+  modifiedAt: "2026-07-17T00:00:00.000Z",
+  sizeBytes: 128,
+  fileCount: 1,
+  treeTruncated: false,
+  nestedSkillDirs: [],
+  issues: [],
+};
+
+const observation: PlatformObservationDto = {
+  id: "o".repeat(64),
+  platformId: "claude-code",
+  instanceId: instance.id,
+  rootId: instance.sourceRootId,
+  sourceKind: "native",
+  effectiveScope: "global",
+  readOnly: false,
+  detectedAt: "2026-07-17T00:00:00.000Z",
+};
+
+const scanPayload: ScanResponse = {
+  summary: {
+    scanId: "20260717T000000000Z-abcdef",
+    generatedAt: "2026-07-17T00:00:00.000Z",
+    os: "darwin",
+    homeDir: "/Users/test",
+    projects: [],
+    roots: [
+      {
+        rootId: instance.sourceRootId,
+        path: "/Users/test/.claude/skills",
+        realPath: "/Users/test/.claude/skills",
+        scope: "global",
+        projectId: null,
+        platformIds: ["claude-code"],
+        status: "exists-with-skills",
+        scanned: true,
+        instanceCount: 1,
+        sourceLabel: null,
+        issues: [],
+      },
+    ],
+    stats: {
+      startedAt: "2026-07-17T00:00:00.000Z",
+      durationMs: 12,
+      rootsResolved: 1,
+      rootsScanned: 1,
+      groupCount: 1,
+      variantCount: 1,
+      instanceCount: 1,
+      observationCount: 1,
+      issueCount: 0,
+      hashCacheHits: 0,
+      hashCacheMisses: 1,
+    },
+  },
+};
+
+const variantsPayload: SkillVariantsResponse = {
+  scanId: scanPayload.summary.scanId,
+  generatedAt: scanPayload.summary.generatedAt,
+  variants: [variant],
+};
+
+const instancesPayload: InstancesResponse = {
+  scanId: scanPayload.summary.scanId,
+  generatedAt: scanPayload.summary.generatedAt,
+  instances: [instance],
+  observations: [observation],
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function stubApi({ withScan = false, fail = false } = {}) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL | Request) => {
+      if (fail) {
+        return jsonResponse({ error: "boom", message: "backend unavailable" }, 500);
+      }
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "/api/v1/platforms") {
+        return jsonResponse(payload);
+      }
+      if (url === "/api/v1/scans/current") {
+        return withScan
+          ? jsonResponse(scanPayload)
+          : jsonResponse({ error: "no-scan", message: "no scan" }, 404);
+      }
+      if (url === "/api/v1/skill-variants") {
+        return jsonResponse(
+          withScan ? variantsPayload : { scanId: null, generatedAt: null, variants: [] },
+        );
+      }
+      if (url === `/api/v1/skill-variants/${variant.id}`) {
+        return jsonResponse({
+          scanId: scanPayload.summary.scanId,
+          variant,
+          group,
+          instances: [instance],
+        } satisfies SkillVariantDetailResponse);
+      }
+      if (url === "/api/v1/instances") {
+        return jsonResponse(
+          withScan
+            ? instancesPayload
+            : { scanId: null, generatedAt: null, instances: [], observations: [] },
+        );
+      }
+      if (url === `/api/v1/instances/${instance.id}`) {
+        return jsonResponse({
+          scanId: scanPayload.summary.scanId,
+          instance,
+          variant,
+          group,
+          observations: [observation],
+        } satisfies InstanceDetailResponse);
+      }
+      if (url === `/api/v1/instances/${instance.id}/skill-md`) {
+        return jsonResponse({
+          instanceId: instance.id,
+          path: instance.skillMdPath,
+          sizeBytes: 46,
+          truncated: false,
+          content: "---\nname: Test Skill\n---\n\n# Test Skill",
+        });
+      }
+      if (url === `/api/v1/instances/${instance.id}/tree`) {
+        return jsonResponse({
+          instanceId: instance.id,
+          entries: [
+            {
+              path: "SKILL.md",
+              kind: "file",
+              sizeBytes: 46,
+              modifiedAt: "2026-07-17T00:00:00.000Z",
+            },
+          ],
+          truncated: false,
+        });
+      }
+      if (url === "/api/v1/projects") {
+        return jsonResponse({ projects: [] } satisfies ProjectsResponse);
+      }
+      return jsonResponse({ error: "not-found", message: `unmocked ${url}` }, 404);
+    }),
+  );
+}
+
 function renderApp() {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -74,57 +275,62 @@ describe("App", () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+    window.location.hash = "";
   });
 
   it("renders the dashboard with registry stats and shared roots", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        async () =>
-          new Response(JSON.stringify(payload), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          }),
-      ),
-    );
+    stubApi();
 
     renderApp();
-    expect(await screen.findByText("Unique scan roots")).toBeDefined();
+    expect(await screen.findByRole("heading", { name: "Dashboard" })).toBeDefined();
     expect(await screen.findByText("Central Skills")).toBeDefined();
     expect(screen.getByText(/codex, warp/)).toBeDefined();
   });
 
   it("navigates to Platforms and renders one card per platform", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        async () =>
-          new Response(JSON.stringify(payload), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          }),
-      ),
-    );
+    stubApi();
 
     renderApp();
-    fireEvent.click(screen.getByRole("button", { name: "Platforms" }));
+    fireEvent.click(screen.getByRole("link", { name: "Platforms" }));
     expect(await screen.findByText("Claude Code")).toBeDefined();
     expect(screen.getByText("My Agent")).toBeDefined();
     expect(screen.getByText("Delete custom platform")).toBeDefined();
     expect(screen.getByText("$HOME/.claude/skills")).toBeDefined();
   });
 
+  it("routes to every Phase 3 inventory index", async () => {
+    stubApi({ withScan: true });
+    renderApp();
+
+    fireEvent.click(screen.getByRole("link", { name: "All Skills" }));
+    expect(await screen.findByRole("heading", { name: "All Skills" })).toBeDefined();
+    expect(screen.getByText(/1 skill variants/)).toBeDefined();
+
+    fireEvent.click(screen.getByRole("link", { name: "All Instances" }));
+    expect(await screen.findByRole("heading", { name: "All Instances" })).toBeDefined();
+    expect(screen.getByText(/1 filesystem entries/)).toBeDefined();
+
+    fireEvent.click(screen.getByRole("link", { name: "Projects" }));
+    expect(await screen.findByRole("heading", { name: "Projects" })).toBeDefined();
+    expect(screen.getByText("No approved projects")).toBeDefined();
+  });
+
+  it("supports deep links to skill and instance details", async () => {
+    stubApi({ withScan: true });
+    window.location.hash = `#/skills/${variant.id}`;
+    renderApp();
+
+    expect(await screen.findByRole("heading", { name: "Test Skill" })).toBeDefined();
+    expect(await screen.findByRole("heading", { name: "SKILL.md preview" })).toBeDefined();
+
+    window.location.hash = `#/instances/${instance.id}`;
+    fireEvent(window, new HashChangeEvent("hashchange"));
+    expect(await screen.findByRole("heading", { name: "File tree" })).toBeDefined();
+    expect(await screen.findByText("Platform visibility (1)")).toBeDefined();
+  });
+
   it("shows the API error instead of hiding failures", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        async () =>
-          new Response(JSON.stringify({ error: "boom", message: "backend unavailable" }), {
-            status: 500,
-            headers: { "content-type": "application/json" },
-          }),
-      ),
-    );
+    stubApi({ fail: true });
 
     renderApp();
     expect(await screen.findByRole("alert")).toBeDefined();

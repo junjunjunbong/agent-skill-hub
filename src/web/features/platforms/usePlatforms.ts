@@ -1,5 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { PlatformsResponse } from "../../../shared/contracts/platforms.js";
+import type {
+  PlatformDetailResponse,
+  PlatformsResponse,
+} from "../../../shared/contracts/platforms.js";
 import { apiGet, apiSend } from "../../api/client.js";
 
 export const PLATFORMS_QUERY_KEY = ["platforms"] as const;
@@ -8,6 +11,14 @@ export function usePlatformsQuery() {
   return useQuery({
     queryKey: PLATFORMS_QUERY_KEY,
     queryFn: () => apiGet<PlatformsResponse>("/api/v1/platforms"),
+  });
+}
+
+export function usePlatformDetailQuery(platformId: string) {
+  return useQuery({
+    queryKey: [...PLATFORMS_QUERY_KEY, platformId],
+    queryFn: () =>
+      apiGet<PlatformDetailResponse>(`/api/v1/platforms/${encodeURIComponent(platformId)}`),
   });
 }
 

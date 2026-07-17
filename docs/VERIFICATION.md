@@ -463,3 +463,23 @@ Release-readiness notes:
 - Intermittent pre-existing test-worker OOM was root-caused to an unbounded
   Prompt Center re-render loop while queries load and fixed
   (`51f7943`); the full suite now completes in seconds.
+
+## v0.3.0 public release (published 2026-07-17)
+
+- Release flow: `main` fast-forwarded `7de7735` (Phase 2) → `4464520`
+  (Phase 6 complete) and pushed; main CI run 29576089641 green on all seven
+  jobs; annotated tag `v0.3.0` → `4464520` pushed; `npm publish` executed by
+  the maintainer from that commit (npm now requires account 2FA — the first
+  attempt failed with E403 until 2FA was enabled); GitHub Release
+  `v0.3.0 — first public release` created from the tag.
+- Published artifact (`npm view agent-skill-hub@0.3.0 dist`):
+  - tarball: `https://registry.npmjs.org/agent-skill-hub/-/agent-skill-hub-0.3.0.tgz`
+  - shasum: `21af7fbeb8bf75df21b098b25c365860f84598f6`
+  - integrity: `sha512-taBnGRQho9oilUYFLH7xJjSPZYHKvRud/SaoZ1IB5zpivoD0MNHEV5m+1CWiuQ1/STYIoK0QCxr9qtcK1yXC8w==`
+- Post-publish re-verification against the live registry with a fresh npm
+  cache in a fresh temp directory: `npx --yes agent-skill-hub@0.3.0
+  --version` printed `0.3.0`, and `npx --yes agent-skill-hub@0.3.0 scan
+  --home <fresh temp home>` completed (49ms, 0/53 roots on the empty home)
+  writing its snapshot under the temp home only. The real user home was
+  never touched.
+- Release URL: <https://github.com/junjunjunbong/agent-skill-hub/releases/tag/v0.3.0>

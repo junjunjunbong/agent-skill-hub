@@ -7,11 +7,13 @@ import { InstancePage } from "./pages/InstancePage.js";
 import { PlatformDetailPage } from "./pages/PlatformDetailPage.js";
 import { PlatformsPage } from "./pages/PlatformsPage.js";
 import { ProblemsPage } from "./pages/ProblemsPage.js";
+import { ChangesPage } from "./pages/ChangesPage.js";
 import { ProjectDetailPage } from "./pages/ProjectDetailPage.js";
 import { ProjectsPage } from "./pages/ProjectsPage.js";
 import { SkillVariantPage } from "./pages/SkillVariantPage.js";
 import { hrefTo, useHashRoute, type Route } from "./lib/router.js";
 import type { ProblemFilters, ProblemRuleFilter } from "./features/problems/model.js";
+import type { ChangeFilter } from "./features/changes/model.js";
 
 function routePageId(route: Route): PageId | null {
   if (route.page === "" || route.page === "dashboard") {
@@ -22,11 +24,25 @@ function routePageId(route: Route): PageId | null {
     route.page === "instances" ||
     route.page === "platforms" ||
     route.page === "projects" ||
-    route.page === "problems"
+    route.page === "problems" ||
+    route.page === "changes"
   ) {
     return route.page;
   }
   return null;
+}
+
+function changeFilterFrom(route: Route): ChangeFilter {
+  const kind = route.query.get("kind") ?? "";
+  return kind === "added" ||
+    kind === "removed" ||
+    kind === "modified" ||
+    kind === "moved" ||
+    kind === "links" ||
+    kind === "problems" ||
+    kind === "visibility"
+    ? kind
+    : "";
 }
 
 function problemFiltersFrom(route: Route): Partial<ProblemFilters> {
@@ -113,6 +129,16 @@ function RouteView({ route }: { route: Route }) {
   }
   if (route.page === "problems") {
     return <ProblemsPage key={route.query.toString()} initialFilters={problemFiltersFrom(route)} />;
+  }
+  if (route.page === "changes") {
+    return (
+      <ChangesPage
+        key={route.query.toString()}
+        initialFrom={route.query.get("from") ?? ""}
+        initialTo={route.query.get("to") ?? ""}
+        initialFilter={changeFilterFrom(route)}
+      />
+    );
   }
   return (
     <div className="p-6">

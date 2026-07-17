@@ -34,6 +34,7 @@ Usage:
 start options:
   --port <number>   Preferred port (default ${DEFAULT_PORT}; next free port on conflict)
   --no-open         Do not open the browser automatically
+  --watch           Debounce file changes in scanned roots into automatic rescans
   --home <dir>      Override the home directory (testing/demos)
 
 scan options:
@@ -90,6 +91,7 @@ async function runStart(argv: string[]): Promise<void> {
     options: {
       port: { type: "string" },
       open: { type: "boolean", default: true },
+      watch: { type: "boolean", default: false },
       home: { type: "string" },
     },
     allowNegative: true,
@@ -107,7 +109,12 @@ async function runStart(argv: string[]): Promise<void> {
   }
 
   const context = createAppContext({ homeDir: values.home });
-  const app = await buildServer({ context, logger: false, serveStatic: true });
+  const app = await buildServer({
+    context,
+    logger: false,
+    serveStatic: true,
+    autoWatch: values.watch,
+  });
   const chosenPort = await findAvailablePort(port, LOOPBACK_HOST);
   const address = await listenLocalOnly(app, chosenPort);
   if (chosenPort !== port) {
@@ -115,6 +122,9 @@ async function runStart(argv: string[]): Promise<void> {
   }
   console.log(`agent-skill-hub ${packageVersion()}`);
   console.log(`listening on ${address} (localhost only)`);
+  if (values.watch) {
+    console.log("automatic rescans enabled for discovered roots (--watch)");
+  }
   console.log("press Ctrl+C to stop");
 
   const shutdown = () => {

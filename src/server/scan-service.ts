@@ -2,8 +2,10 @@ import type { PlatformRegistry } from "../core/platform-registry/registry.js";
 import { runScan } from "../core/scanner/scan.js";
 import { SkillMdCache } from "../core/scanner/skill-md-cache.js";
 import type { SnapshotStore } from "../core/snapshots/store.js";
+import { diffSnapshots, historyItem } from "../core/diff/snapshots.js";
 import type { AppContext } from "../core/storage/app-context.js";
 import type { ProjectsManager } from "../core/storage/projects.js";
+import type { ScanHistoryItemDto, SnapshotDiffDto } from "../shared/contracts/changes.js";
 import type { ScanSnapshot } from "../shared/contracts/scans.js";
 import type {
   PlatformObservationDto,
@@ -28,6 +30,7 @@ export class ScanService {
   private current: ScanSnapshot | null = null;
   private indexes: SnapshotIndexes | null = null;
   private running: Promise<ScanSnapshot> | null = null;
+  private readonly listeners = new Set<(snapshot: ScanSnapshot) => void>();
 
   constructor(
     private readonly deps: {
@@ -52,6 +55,11 @@ export class ScanService {
 
   getIndexes(): SnapshotIndexes | null {
     return this.indexes;
+  }
+
+  subscribe(listener: (snapshot: ScanSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
   }
 
   /** Runs a scan. Calls while one is in flight await the same run. */
@@ -84,6 +92,35 @@ export class ScanService {
     return this.deps.snapshots.loadById(scanId);
   }
 
+  async listHistory(): Promise<ScanHistoryItemDto[]> {
+    const ids = await this.deps.snapshots.listHistory();
+    const snapshots = await Promise.all(ids.map((scanId) => this.deps.snapshots.loadById(scanId)));
+    return snapshots
+      .filter((snapshot): snapshot is ScanSnapshot => snapshot !== null)
+      .map((snapshot) => historyItem(snapshot, this.current?.scanId ?? null));
+  }
+
+  async diff(scanId: string, otherScanId: string): Promise<SnapshotDiffDto | null> {
+    const [base, target] = await Promise.all([
+      this.deps.snapshots.loadById(scanId),
+      this.deps.snapshots.loadById(otherScanId),
+    ]);
+    return base === null || target === null
+      ? null
+      : diffSnapshots(base, target, this.current?.scanId ?? null);
+  }
+
+  /** Latest complete comparison, or null until two snapshots exist. */
+  async latestDiff(): Promise<SnapshotDiffDto | null> {
+    const ids = await this.deps.snapshots.listHistory();
+    const targetId = ids[0];
+    const baseId = ids[1];
+    if (baseId === undefined || targetId === undefined) {
+      return null;
+    }
+    return this.diff(baseId, targetId);
+  }
+
   private setCurrent(snapshot: ScanSnapshot): void {
     const observationsByInstance = new Map<string, PlatformObservationDto[]>();
     for (const observation of snapshot.observations) {
@@ -101,5 +138,8 @@ export class ScanService {
       groupById: new Map(snapshot.groups.map((group) => [group.id, group])),
       observationsByInstance,
     };
+    for (const listener of this.listeners) {
+      listener(snapshot);
+    }
   }
 }

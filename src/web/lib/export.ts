@@ -19,8 +19,8 @@ function downloadBlob(filename: string, mime: string, content: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
-export function downloadJson(filename: string, rows: unknown[]): void {
-  downloadBlob(filename, "application/json", `${JSON.stringify(rows, null, 2)}\n`);
+export function downloadJson(filename: string, value: unknown): void {
+  downloadBlob(filename, "application/json", `${JSON.stringify(value, null, 2)}\n`);
 }
 
 function csvEscape(value: unknown): string {

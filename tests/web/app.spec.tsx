@@ -19,6 +19,7 @@ import type {
   SkillVariantDto,
 } from "../../src/shared/contracts/skills.js";
 import { App } from "../../src/web/App.js";
+import { changesFixture, scanHistoryFixture } from "../helpers/change-fixtures.js";
 
 const payload: PlatformsResponse = {
   os: "darwin",
@@ -225,6 +226,12 @@ function stubApi({ withScan = false, fail = false } = {}) {
           ? jsonResponse(scanPayload)
           : jsonResponse({ error: "no-scan", message: "no scan" }, 404);
       }
+      if (url === "/api/v1/scans") {
+        return jsonResponse(withScan ? scanHistoryFixture : { currentScanId: null, scans: [] });
+      }
+      if (url.startsWith("/api/v1/changes?")) {
+        return jsonResponse(changesFixture);
+      }
       if (url === "/api/v1/skill-variants") {
         return jsonResponse(
           withScan ? variantsPayload : { scanId: null, generatedAt: null, variants: [] },
@@ -366,6 +373,16 @@ describe("App", () => {
     expect(await screen.findByRole("heading", { name: "Problems" })).toBeDefined();
     expect(screen.getByText(/1 findings/)).toBeDefined();
     expect(screen.getByRole("table", { name: "Health problems" })).toBeDefined();
+  });
+
+  it("routes to the Phase 4 Changes screen with snapshot history", async () => {
+    stubApi({ withScan: true });
+    renderApp();
+
+    fireEvent.click(screen.getByRole("link", { name: "Changes" }));
+    expect(await screen.findByRole("heading", { name: "Changes" })).toBeDefined();
+    expect(await screen.findByRole("table", { name: "Snapshot changes" })).toBeDefined();
+    expect(screen.getByRole("list", { name: "Snapshot history" }).children).toHaveLength(2);
   });
 
   it("supports deep links to skill and instance details", async () => {

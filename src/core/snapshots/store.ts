@@ -59,8 +59,10 @@ export class SnapshotStore {
     }
     const body = JSON.stringify(snapshot);
     await fs.mkdir(this.historyDir, { recursive: true });
-    await this.writeAtomic(this.currentFile, body);
+    // Publish history first so current.json can never point at a snapshot
+    // that is unavailable to the History/Diff API after an interrupted save.
     await this.writeAtomic(path.join(this.historyDir, `${snapshot.scanId}.json`), body);
+    await this.writeAtomic(this.currentFile, body);
     await this.prune();
   }
 

@@ -17,7 +17,9 @@ import { registerScanRoutes } from "./routes/scans.js";
 import { registerInventoryRoutes } from "./routes/inventory.js";
 import { registerProjectRoutes } from "./routes/projects.js";
 import { registerProblemRoutes } from "./routes/problems.js";
+import { registerChangeRoutes } from "./routes/changes.js";
 import { ScanService } from "./scan-service.js";
+import { AutoRescanController } from "./auto-rescan.js";
 import type { ServerState } from "./state.js";
 
 export interface BuildServerOptions {
@@ -25,6 +27,8 @@ export interface BuildServerOptions {
   logger?: boolean;
   /** Serve the built UI from dist/web (production mode). Dev mode uses Vite instead. */
   serveStatic?: boolean;
+  /** Debounced automatic rescans for existing roots (`start --watch`). */
+  autoWatch?: boolean;
 }
 
 export async function buildServer(opts: BuildServerOptions): Promise<FastifyInstance> {
@@ -60,6 +64,23 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
   // Serve the last persisted snapshot right away after a restart (plan §19).
   await scans.init();
 
+  let autoRescan: AutoRescanController | null = null;
+  let unsubscribeAutoRescan: (() => void) | null = null;
+  if (opts.autoWatch === true) {
+    autoRescan = new AutoRescanController(() => scans.scan(), {
+      onError: (error) => app.log.warn({ error }, "automatic rescan watcher failed"),
+    });
+    unsubscribeAutoRescan = scans.subscribe((snapshot) => autoRescan?.updateSnapshot(snapshot));
+    const current = scans.getCurrent();
+    if (current !== null) {
+      autoRescan.updateSnapshot(current);
+    }
+    app.addHook("onClose", async () => {
+      unsubscribeAutoRescan?.();
+      autoRescan?.close();
+    });
+  }
+
   const state: ServerState = {
     context: opts.context,
     registry,
@@ -79,6 +100,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
   registerInventoryRoutes(app, state);
   registerProjectRoutes(app, state);
   registerProblemRoutes(app, state);
+  registerChangeRoutes(app, state);
 
   if (opts.serveStatic === true) {
     const webRoot = path.join(findPackageRoot(import.meta.url), "dist", "web");

@@ -9,6 +9,7 @@ import type {
   SkillVariantsResponse,
 } from "../../../shared/contracts/scans.js";
 import type { ProblemsResponse } from "../../../shared/contracts/problems.js";
+import type { ChangesResponse, ScanHistoryResponse } from "../../../shared/contracts/changes.js";
 import { apiGet, apiSend, ApiError } from "../../api/client.js";
 
 /** Everything derived from one snapshot invalidates together after a scan. */
@@ -49,6 +50,24 @@ export function useProblemsQuery() {
   return useQuery({
     queryKey: [...INVENTORY_KEY, "problems"],
     queryFn: () => apiGet<ProblemsResponse>("/api/v1/problems"),
+  });
+}
+
+export function useScanHistoryQuery() {
+  return useQuery({
+    queryKey: [...INVENTORY_KEY, "history"],
+    queryFn: () => apiGet<ScanHistoryResponse>("/api/v1/scans"),
+  });
+}
+
+export function useChangesQuery(from: string, to: string) {
+  return useQuery({
+    queryKey: [...INVENTORY_KEY, "changes", from, to],
+    enabled: from !== "" && to !== "",
+    queryFn: () =>
+      apiGet<ChangesResponse>(
+        `/api/v1/changes?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
+      ),
   });
 }
 

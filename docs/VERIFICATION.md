@@ -411,12 +411,21 @@ Exit criteria from `docs/PHASE6_SECURITY_RELEASE_PLAN.md` §1:
    assert the bootstrap token, session cookie value, and raw temp-home path
    never appear in captured logs, and that unexpected route errors return an
    opaque `internal-error` body while framework 4xx messages stay static.
-5. **macOS/Windows/Linux install–scan–test–build.** CI now runs the full
-   verify pipeline plus a temp-home scan smoke and the packaged smoke on
-   ubuntu-latest, macos-latest, and windows-latest. Executed and green
-   locally on macOS in this session; the Ubuntu/Windows jobs are configured
-   but await the first push of this branch (release checklist blocks
-   publishing until all three are green).
+5. **macOS/Windows/Linux install–scan–test–build.** CI runs the full verify
+   pipeline plus a temp-home scan smoke and the packaged smoke on
+   ubuntu-latest, macos-latest, and windows-latest. After the branch push,
+   run 29575633748 completed **all seven jobs green** — verify 68s/49s/122s
+   and package 28s/34s/123s on Ubuntu/macOS/Windows plus audit — on commit
+   `229c29b`. The first Windows execution surfaced three failures, all fixed
+   and re-verified: two spec bugs (the approved-roots store spec judged real
+   Windows paths with a hardcoded darwin path module) and one product fix
+   (prompt-engine archive paths now follow the snapshot's OS instead of the
+   generating host, so identical snapshots render identical prompts on every
+   platform). Two earlier hour-long package-job hangs were teardown-only —
+   the smoke logic itself passed on all three OSes — caused by npx not
+   forwarding signals; the smoke now kills the whole process tree, bounds
+   every wait, and exits deterministically, and CI jobs carry
+   timeout-minutes.
 6. **The npm tarball runs via `npx` from a clean temp directory.**
    `scripts/package-smoke.mjs` (also `pnpm smoke:package`): `npm pack`
    allowlist check (only `dist/`, `package.json`, `README.md`, `LICENSE`,

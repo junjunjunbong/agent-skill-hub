@@ -7,6 +7,7 @@ import { PlatformRegistry } from "../core/platform-registry/registry.js";
 import { runScan } from "../core/scanner/scan.js";
 import { SkillMdCache } from "../core/scanner/skill-md-cache.js";
 import { SnapshotStore } from "../core/snapshots/store.js";
+import { ApprovedRootStore } from "../core/storage/approved-roots.js";
 import { ConfigStore } from "../core/storage/config-store.js";
 import { CustomPlatformStore } from "../core/storage/custom-platform-store.js";
 import { createAppContext } from "../core/storage/app-context.js";
@@ -62,12 +63,15 @@ async function runScanCommand(argv: string[]): Promise<void> {
     (await customStore.load()).platforms,
   );
   const config = (await new ConfigStore(context.configFile).load()).config;
+  const approvedRoots = new ApprovedRootStore(context.approvedRootsFile, context.homeDir, context.os);
+  await approvedRoots.load();
   const cache = await SkillMdCache.load(context.skillMdCacheFile);
 
   const snapshot = await runScan({
     context,
     platformDefs: registry.listAll(),
     projects: config.projects,
+    approvedRoots: approvedRoots.list(),
     cache,
   });
   await new SnapshotStore(context.snapshotsDir).save(snapshot);

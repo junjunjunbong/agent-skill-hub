@@ -9,6 +9,7 @@ export interface AppContext {
   configDir: string;
   configFile: string;
   customPlatformsFile: string;
+  approvedRootsFile: string;
   snapshotsDir: string;
   promptHistoryFile: string;
   cacheDir: string;
@@ -35,6 +36,7 @@ export function createAppContext(opts: AppContextOptions = {}): AppContext {
     configDir,
     configFile: path.join(configDir, "config.json"),
     customPlatformsFile: path.join(configDir, "platforms.custom.json"),
+    approvedRootsFile: path.join(configDir, "approved-roots.json"),
     snapshotsDir: path.join(configDir, "snapshots"),
     promptHistoryFile: path.join(configDir, "prompt-history.json"),
     cacheDir,

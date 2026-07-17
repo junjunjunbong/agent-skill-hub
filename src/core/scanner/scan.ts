@@ -21,6 +21,7 @@ import { normalizePathForId, rootIdFor } from "../paths.js";
 import { resolvePlatforms } from "../platform-registry/resolve.js";
 import { evaluateRootPath } from "../platform-registry/status.js";
 import type { AppContext } from "../storage/app-context.js";
+import type { ApprovedRootRecord } from "../storage/approved-roots.js";
 import type { ProjectRecord } from "../storage/config-store.js";
 import { collectSkillDirTree } from "./collect.js";
 import type { SkillMdCache } from "./skill-md-cache.js";
@@ -30,6 +31,8 @@ export interface RunScanOptions {
   context: AppContext;
   platformDefs: readonly PlatformDefinition[];
   projects: readonly ProjectRecord[];
+  /** Extra user-approved scan/read roots (Phase 6 §3.3). */
+  approvedRoots?: readonly ApprovedRootRecord[];
   cache: SkillMdCache;
   maxDepth?: number;
 }
@@ -72,7 +75,7 @@ interface PendingRoot {
   rootId: string;
   path: string;
   realPath: string | null;
-  scope: "global" | "project";
+  scope: "global" | "project" | "custom";
   projectId: string | null;
   platformIds: string[];
   status: RootPathStatus;
@@ -184,7 +187,41 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
     }
   }
 
-  // --- 3. Merge roots sharing a real path (within the same scope). ---
+  // --- 3. Approved extra roots (Phase 6 §3.3): scanned with "custom" scope
+  // and no platform observers — platforms that reach their content through
+  // symlinks observe it via their own roots. A root whose real path is
+  // already a global/project root is skipped so one directory never becomes
+  // two scan walks.
+  const approvedRootRecords: ApprovedRootRecord[] = [];
+  const knownRealKeys = new Set(
+    pendingRoots.map((root) => normalizePathForId(root.realPath ?? root.path, context.os)),
+  );
+  for (const record of opts.approvedRoots ?? []) {
+    const evaluation = await evaluateRootPath(record.path, {
+      homeDir: context.homeDir,
+      os: context.os,
+      boundaryDir: record.path,
+    });
+    const realKey = normalizePathForId(evaluation.realPath ?? record.path, context.os);
+    if (knownRealKeys.has(realKey)) {
+      continue;
+    }
+    knownRealKeys.add(realKey);
+    approvedRootRecords.push(record);
+    pendingRoots.push({
+      rootId: rootIdFor(evaluation.realPath ?? record.path, context.os),
+      path: record.path,
+      realPath: evaluation.realPath,
+      scope: "custom",
+      projectId: null,
+      platformIds: [],
+      status: evaluation.status,
+      scannable: isScannable(evaluation.status),
+      sourceLabel: "Approved Root",
+    });
+  }
+
+  // --- 4. Merge roots sharing a real path (within the same scope). ---
   const mergedByKey = new Map<string, PendingRoot>();
   for (const root of pendingRoots) {
     const key = `${root.scope}\0${normalizePathForId(root.realPath ?? root.path, context.os)}`;
@@ -199,8 +236,18 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
   }
   const roots = [...mergedByKey.values()];
 
-  // --- 4. Walk every scannable unique root. ---
-  const boundaries = [realHome, ...projectRealPaths];
+  // --- 5. Walk every scannable unique root. Approved roots join the symlink
+  // boundary so links from platform roots into them are followed (plan §14.2:
+  // approve the external target, then it becomes readable). ---
+  const approvedRealPaths: string[] = [];
+  for (const record of approvedRootRecords) {
+    try {
+      approvedRealPaths.push(await fs.realpath(record.path));
+    } catch {
+      // A currently-missing approved root guards nothing this scan.
+    }
+  }
+  const boundaries = [realHome, ...projectRealPaths, ...approvedRealPaths];
   const defById = new Map(opts.platformDefs.map((def) => [def.id, def]));
 
   const walkOutcomes = await mapWithConcurrency(roots, ROOT_CONCURRENCY, async (root) => {
@@ -257,7 +304,7 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
     return { root, entries, rootIssues: walk.rootIssues };
   });
 
-  // --- 5. Assemble the identity graph (plan §7). ---
+  // --- 6. Assemble the identity graph (plan §7). ---
   const generatedAt = new Date().toISOString();
   const rootInputs: RootScanInput[] = walkOutcomes.map(({ root, entries }) => {
     const observers: RootObserver[] = root.platformIds.map((platformId) => {
@@ -280,7 +327,7 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
   });
   const inventory = assembleInventory(rootInputs, { os: context.os, detectedAt: generatedAt });
 
-  // --- 6. Snapshot roots, stats, result. ---
+  // --- 7. Snapshot roots, stats, result. ---
   const rootDtos: SnapshotRootDto[] = walkOutcomes.map(({ root, rootIssues }) => ({
     rootId: root.rootId,
     path: root.path,

@@ -34,7 +34,7 @@ export interface ScannedEntry {
 /** One scanned root plus its observers, the assembler's input unit. */
 export interface RootScanInput {
   rootId: string;
-  scope: "global" | "project";
+  scope: "global" | "project" | "custom";
   projectId: string | null;
   observers: RootObserver[];
   entries: ScannedEntry[];
@@ -52,7 +52,7 @@ export interface AssembledInventory {
 
 interface WorkingInstance {
   entry: ScannedEntry;
-  scope: "global" | "project";
+  scope: "global" | "project" | "custom";
   projectId: string | null;
   sourceRootId: string;
   /** Every (root, platform) pair that can reach this instance. */
@@ -263,7 +263,10 @@ export function assembleInventory(
         instanceId,
         rootId: link.rootId,
         sourceKind: link.observer.sourceKind,
-        effectiveScope: working.scope,
+        // Custom-scope (approved) roots have no observers, so no observation
+        // is ever built for them; platforms reaching their content do so via
+        // their own global/project roots.
+        effectiveScope: working.scope === "project" ? "project" : "global",
         readOnly: false,
         detectedAt: opts.detectedAt,
       });

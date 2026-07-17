@@ -4,6 +4,7 @@ import { SkillMdCache } from "../core/scanner/skill-md-cache.js";
 import type { SnapshotStore } from "../core/snapshots/store.js";
 import { diffSnapshots, historyItem } from "../core/diff/snapshots.js";
 import type { AppContext } from "../core/storage/app-context.js";
+import type { ApprovedRootStore } from "../core/storage/approved-roots.js";
 import type { ProjectsManager } from "../core/storage/projects.js";
 import type { ScanHistoryItemDto, SnapshotDiffDto } from "../shared/contracts/changes.js";
 import type { ScanSnapshot } from "../shared/contracts/scans.js";
@@ -37,6 +38,7 @@ export class ScanService {
       context: AppContext;
       registry: PlatformRegistry;
       projects: ProjectsManager;
+      approvedRoots: ApprovedRootStore;
       snapshots: SnapshotStore;
     },
   ) {}
@@ -74,6 +76,7 @@ export class ScanService {
           context: this.deps.context,
           platformDefs: this.deps.registry.listAll(),
           projects: this.deps.projects.list(),
+          approvedRoots: this.deps.approvedRoots.list(),
           cache,
         });
         await this.deps.snapshots.save(snapshot);

@@ -33,7 +33,8 @@ export interface SnapshotRootDto {
   rootId: string;
   path: string;
   realPath: string | null;
-  scope: "global" | "project";
+  /** "custom" = a user-approved extra root (Phase 6 §3.3). */
+  scope: "global" | "project" | "custom";
   projectId: string | null;
   platformIds: string[];
   status: RootPathStatus;

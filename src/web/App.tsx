@@ -12,6 +12,7 @@ import { ProjectDetailPage } from "./pages/ProjectDetailPage.js";
 import { ProjectsPage } from "./pages/ProjectsPage.js";
 import { SkillVariantPage } from "./pages/SkillVariantPage.js";
 import { PromptCenterPage } from "./pages/PromptCenterPage.js";
+import { SettingsPage } from "./pages/SettingsPage.js";
 import { hrefTo, useHashRoute, type Route } from "./lib/router.js";
 import type { ProblemFilters, ProblemRuleFilter } from "./features/problems/model.js";
 import type { ChangeFilter } from "./features/changes/model.js";
@@ -27,7 +28,8 @@ function routePageId(route: Route): PageId | null {
     route.page === "projects" ||
     route.page === "problems" ||
     route.page === "changes" ||
-    route.page === "prompts"
+    route.page === "prompts" ||
+    route.page === "settings"
   ) {
     return route.page;
   }
@@ -151,6 +153,9 @@ function RouteView({ route }: { route: Route }) {
         initialAction={route.query.get("action") ?? "inspect"}
       />
     );
+  }
+  if (route.page === "settings") {
+    return <SettingsPage />;
   }
   return (
     <div className="p-6">

@@ -7,6 +7,7 @@ import { PlatformRegistry } from "../core/platform-registry/registry.js";
 import { SnapshotStore } from "../core/snapshots/store.js";
 import { ConfigStore } from "../core/storage/config-store.js";
 import { CustomPlatformStore } from "../core/storage/custom-platform-store.js";
+import { ApprovedRootStore } from "../core/storage/approved-roots.js";
 import { ProjectsManager } from "../core/storage/projects.js";
 import { PromptHistoryStore } from "../core/storage/prompt-history.js";
 import { findPackageRoot } from "../core/packaging/package-root.js";
@@ -20,6 +21,7 @@ import { registerCustomPlatformRoutes } from "./routes/custom-platforms.js";
 import { registerScanRoutes } from "./routes/scans.js";
 import { registerInventoryRoutes } from "./routes/inventory.js";
 import { registerProjectRoutes } from "./routes/projects.js";
+import { registerApprovedRootRoutes } from "./routes/approved-roots.js";
 import { registerProblemRoutes } from "./routes/problems.js";
 import { registerChangeRoutes } from "./routes/changes.js";
 import { registerPromptRoutes } from "./routes/prompts.js";
@@ -85,6 +87,18 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     );
   }
   const projects = new ProjectsManager(configStore, configLoaded.config, opts.context.os);
+  const approvedRoots = new ApprovedRootStore(
+    opts.context.approvedRootsFile,
+    opts.context.homeDir,
+    opts.context.os,
+  );
+  const approvedRootsLoaded = await approvedRoots.load();
+  if (approvedRootsLoaded.recoveredFromCorruption) {
+    app.log.warn(
+      { file: opts.context.approvedRootsFile },
+      "approved roots file was corrupted; backed it up and restored an empty list",
+    );
+  }
   const promptHistory = new PromptHistoryStore(opts.context.promptHistoryFile);
   const promptHistoryLoaded = await promptHistory.init();
   if (promptHistoryLoaded.recoveredFromCorruption) {
@@ -98,6 +112,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     context: opts.context,
     registry,
     projects,
+    approvedRoots,
     snapshots: new SnapshotStore(opts.context.snapshotsDir),
   });
   // Serve the last persisted snapshot right away after a restart (plan §19).
@@ -126,6 +141,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     registry,
     customStore,
     projects,
+    approvedRoots,
     promptHistory,
     scans,
   };
@@ -140,6 +156,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
   registerScanRoutes(app, state);
   registerInventoryRoutes(app, state);
   registerProjectRoutes(app, state);
+  registerApprovedRootRoutes(app, state);
   registerProblemRoutes(app, state);
   registerChangeRoutes(app, state);
   registerPromptRoutes(app, state);

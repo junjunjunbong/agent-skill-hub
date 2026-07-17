@@ -113,9 +113,11 @@ export function registerInventoryRoutes(app: FastifyInstance, state: ServerState
         return undefined;
       }
 
-      // Plan §14.2: verify at read time that the real file still sits inside
-      // an approved root (home or a registered project) — a path that was
-      // swapped for a symlink since the scan must not leak external content.
+      // Plan §14.2 + Phase 6 §3.3: verify at read time — never only at scan
+      // time — that both the stored lexical path and the live real path sit
+      // inside a currently-approved boundary. A symlink swapped in since the
+      // scan changes the real path; a boundary removed since the scan stops
+      // authorizing immediately (fail closed, before any rescan).
       let realFile: string;
       try {
         realFile = await fs.realpath(instance.skillMdPath);
@@ -123,9 +125,12 @@ export function registerInventoryRoutes(app: FastifyInstance, state: ServerState
         await notFound(reply, "SKILL.md no longer exists on disk; rescan to refresh");
         return undefined;
       }
-      const inside = (await approvedBoundaries(state, snapshot)).some((boundary) =>
-        isPathInside(boundary, realFile, state.context.os),
-      );
+      const boundaries = await approvedBoundaries(state);
+      const os = state.context.os;
+      const inside =
+        boundaries.lexical.some((boundary) =>
+          isPathInside(boundary, instance.skillMdPath ?? "", os),
+        ) && boundaries.real.some((boundary) => isPathInside(boundary, realFile, os));
       if (!inside) {
         await reply.code(403).send({
           error: "outside-approved-roots",
@@ -184,18 +189,42 @@ async function notFound(reply: FastifyReply, message: string): Promise<void> {
   await reply.code(404).send({ error: "not-found", message });
 }
 
-async function approvedBoundaries(state: ServerState, snapshot: ScanSnapshot): Promise<string[]> {
-  let realHome = state.context.homeDir;
+interface ReadBoundaries {
+  /** Approved lexical prefixes: home, project paths, approved-root paths. */
+  lexical: string[];
+  /** The same boundaries realpath-resolved at request time. */
+  real: string[];
+}
+
+/**
+ * The currently-approved read boundary (Phase 6 §3.3). Built from the live
+ * stores — not the snapshot — so removing a project or approved root ends
+ * content access immediately, and each boundary is realpath-resolved per
+ * request so a boundary moved behind a symlink cannot widen reads.
+ */
+async function approvedBoundaries(state: ServerState): Promise<ReadBoundaries> {
+  const lexical: string[] = [state.context.homeDir];
+  const real: string[] = [];
   try {
-    realHome = await fs.realpath(state.context.homeDir);
+    real.push(await fs.realpath(state.context.homeDir));
   } catch {
-    // Unresolvable home: fall back to the lexical path.
+    real.push(state.context.homeDir);
   }
-  const boundaries = [realHome];
-  for (const project of snapshot.projects) {
-    if (project.realPath !== null) {
-      boundaries.push(project.realPath);
+  const extraPaths = [
+    ...state.projects.list().map((record) => record.path),
+    ...state.approvedRoots.list().map((record) => record.path),
+  ];
+  for (const boundaryPath of extraPaths) {
+    try {
+      const stats = await fs.stat(boundaryPath);
+      if (!stats.isDirectory()) {
+        continue;
+      }
+      lexical.push(boundaryPath);
+      real.push(await fs.realpath(boundaryPath));
+    } catch {
+      // A missing boundary authorizes nothing right now.
     }
   }
-  return boundaries;
+  return { lexical, real };
 }

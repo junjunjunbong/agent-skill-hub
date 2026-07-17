@@ -8,7 +8,8 @@ export type PageId =
   | "projects"
   | "problems"
   | "changes"
-  | "prompts";
+  | "prompts"
+  | "settings";
 
 interface NavEntry {
   id: PageId | null;
@@ -26,7 +27,7 @@ const NAV_ENTRIES: NavEntry[] = [
   { id: "problems", label: "Problems" },
   { id: "changes", label: "Changes" },
   { id: "prompts", label: "Prompt Center" },
-  { id: null, label: "Settings", phase: "Phase 2+" },
+  { id: "settings", label: "Settings" },
 ];
 
 export function Sidebar({ current }: { current: PageId | null }) {

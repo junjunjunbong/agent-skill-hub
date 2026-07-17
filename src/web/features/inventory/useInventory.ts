@@ -10,6 +10,12 @@ import type {
 } from "../../../shared/contracts/scans.js";
 import type { ProblemsResponse } from "../../../shared/contracts/problems.js";
 import type { ChangesResponse, ScanHistoryResponse } from "../../../shared/contracts/changes.js";
+import type {
+  PromptHistoryResponse,
+  PromptPreviewResponse,
+  PromptRequest,
+  PromptTemplatesResponse,
+} from "../../../shared/contracts/prompts.js";
 import { apiGet, apiSend, ApiError } from "../../api/client.js";
 
 /** Everything derived from one snapshot invalidates together after a scan. */
@@ -114,6 +120,42 @@ export function useRunScan() {
       // A new snapshot changes every inventory view and the platform stats.
       void queryClient.invalidateQueries({ queryKey: INVENTORY_KEY });
       void queryClient.invalidateQueries({ queryKey: ["platforms"] });
+    },
+  });
+}
+
+export function usePromptTemplatesQuery() {
+  return useQuery({
+    queryKey: ["prompt-templates"],
+    queryFn: () => apiGet<PromptTemplatesResponse>("/api/v1/prompt-templates"),
+  });
+}
+
+export function usePromptHistoryQuery() {
+  return useQuery({
+    queryKey: ["prompt-history"],
+    queryFn: () => apiGet<PromptHistoryResponse>("/api/v1/prompts/history"),
+  });
+}
+
+export function usePromptPreview() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (request: PromptRequest) => {
+      const response = await apiSend<PromptPreviewResponse>(
+        "POST",
+        "/api/v1/prompts/preview",
+        request,
+      );
+      if (response === undefined) {
+        throw new Error("prompt preview returned no response");
+      }
+      return response;
+    },
+    onSuccess: (response) => {
+      if (response.historyEntryId !== null) {
+        void queryClient.invalidateQueries({ queryKey: ["prompt-history"] });
+      }
     },
   });
 }

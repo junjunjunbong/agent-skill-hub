@@ -270,6 +270,23 @@ function stubApi({ withScan = false, fail = false } = {}) {
               },
         );
       }
+      if (url === "/api/v1/prompt-templates") {
+        return jsonResponse({
+          templates: [
+            {
+              action: "inspect",
+              label: "Inspect",
+              description: "Inspect without changes.",
+              requiresInstruction: false,
+              mutation: false,
+              supportedAgentFlavors: ["generic", "codex", "claude-code"],
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/prompts/history") {
+        return jsonResponse({ entries: [] });
+      }
       if (url === `/api/v1/instances/${instance.id}`) {
         return jsonResponse({
           scanId: scanPayload.summary.scanId,
@@ -383,6 +400,16 @@ describe("App", () => {
     expect(await screen.findByRole("heading", { name: "Changes" })).toBeDefined();
     expect(await screen.findByRole("table", { name: "Snapshot changes" })).toBeDefined();
     expect(screen.getByRole("list", { name: "Snapshot history" }).children).toHaveLength(2);
+  });
+
+  it("routes to the Phase 5 Prompt Center", async () => {
+    stubApi({ withScan: true });
+    renderApp();
+
+    fireEvent.click(screen.getByRole("link", { name: "Prompt Center" }));
+    expect(await screen.findByRole("heading", { name: "Prompt Center" })).toBeDefined();
+    expect(screen.getByLabelText("Skill variant")).toBeDefined();
+    expect(screen.getByRole("button", { name: "Generate preview" })).toBeDefined();
   });
 
   it("supports deep links to skill and instance details", async () => {

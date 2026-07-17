@@ -74,7 +74,21 @@ export function SkillVariantPage({ variantId }: { variantId: string }) {
             {group !== null && ` · group ${group.normalizedName}`}
           </p>
         </div>
-        <HealthBadge severity={worst} count={issueCount} />
+        <div className="flex flex-wrap items-center gap-2">
+          <a
+            href={hrefTo(["prompts"], { variant: variant.id, action: "edit" })}
+            className="rounded border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-[12px] font-semibold text-indigo-700 hover:bg-indigo-100"
+          >
+            Edit prompt
+          </a>
+          <a
+            href={hrefTo(["prompts"], { variant: variant.id, action: "archive" })}
+            className="rounded border border-zinc-300 bg-white px-3 py-1.5 text-[12px] font-semibold text-zinc-700 hover:bg-zinc-100"
+          >
+            Archive or delete prompt
+          </a>
+          <HealthBadge severity={worst} count={issueCount} />
+        </div>
       </header>
 
       <Section title="Frontmatter">

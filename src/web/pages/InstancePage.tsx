@@ -151,18 +151,33 @@ export function InstancePage({ instanceId }: { instanceId: string }) {
             </span>
           </p>
         </div>
-        <HealthBadge
-          severity={
-            instance.issues.some((issue) => issue.severity === "error")
-              ? "error"
-              : instance.issues.some((issue) => issue.severity === "warning")
-                ? "warning"
-                : instance.issues.length > 0
-                  ? "info"
-                  : null
-          }
-          count={instance.issues.length}
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          <a
+            href={hrefTo(["prompts"], {
+              variant: instance.variantId,
+              instance: instance.id,
+              action:
+                instance.linkType === "symlink" || instance.linkType === "junction"
+                  ? "repair-link"
+                  : "inspect",
+            })}
+            className="rounded border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-[12px] font-semibold text-indigo-700 hover:bg-indigo-100"
+          >
+            Open in Prompt Center
+          </a>
+          <HealthBadge
+            severity={
+              instance.issues.some((issue) => issue.severity === "error")
+                ? "error"
+                : instance.issues.some((issue) => issue.severity === "warning")
+                  ? "warning"
+                  : instance.issues.length > 0
+                    ? "info"
+                    : null
+            }
+            count={instance.issues.length}
+          />
+        </div>
       </header>
 
       <Section title="Paths">

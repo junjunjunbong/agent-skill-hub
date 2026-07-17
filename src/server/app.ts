@@ -8,6 +8,7 @@ import { SnapshotStore } from "../core/snapshots/store.js";
 import { ConfigStore } from "../core/storage/config-store.js";
 import { CustomPlatformStore } from "../core/storage/custom-platform-store.js";
 import { ProjectsManager } from "../core/storage/projects.js";
+import { PromptHistoryStore } from "../core/storage/prompt-history.js";
 import { findPackageRoot } from "../core/packaging/package-root.js";
 import type { AppContext } from "../core/storage/app-context.js";
 import { registerLocalOnlyGuard } from "./security/local-only.js";
@@ -18,6 +19,7 @@ import { registerInventoryRoutes } from "./routes/inventory.js";
 import { registerProjectRoutes } from "./routes/projects.js";
 import { registerProblemRoutes } from "./routes/problems.js";
 import { registerChangeRoutes } from "./routes/changes.js";
+import { registerPromptRoutes } from "./routes/prompts.js";
 import { ScanService } from "./scan-service.js";
 import { AutoRescanController } from "./auto-rescan.js";
 import type { ServerState } from "./state.js";
@@ -54,6 +56,14 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     );
   }
   const projects = new ProjectsManager(configStore, configLoaded.config, opts.context.os);
+  const promptHistory = new PromptHistoryStore(opts.context.promptHistoryFile);
+  const promptHistoryLoaded = await promptHistory.init();
+  if (promptHistoryLoaded.recoveredFromCorruption) {
+    app.log.warn(
+      { file: opts.context.promptHistoryFile },
+      "prompt history was corrupted; backed it up and restored an empty history",
+    );
+  }
 
   const scans = new ScanService({
     context: opts.context,
@@ -86,6 +96,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     registry,
     customStore,
     projects,
+    promptHistory,
     scans,
   };
 
@@ -101,6 +112,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
   registerProjectRoutes(app, state);
   registerProblemRoutes(app, state);
   registerChangeRoutes(app, state);
+  registerPromptRoutes(app, state);
 
   if (opts.serveStatic === true) {
     const webRoot = path.join(findPackageRoot(import.meta.url), "dist", "web");

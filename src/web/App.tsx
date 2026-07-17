@@ -11,6 +11,7 @@ import { ChangesPage } from "./pages/ChangesPage.js";
 import { ProjectDetailPage } from "./pages/ProjectDetailPage.js";
 import { ProjectsPage } from "./pages/ProjectsPage.js";
 import { SkillVariantPage } from "./pages/SkillVariantPage.js";
+import { PromptCenterPage } from "./pages/PromptCenterPage.js";
 import { hrefTo, useHashRoute, type Route } from "./lib/router.js";
 import type { ProblemFilters, ProblemRuleFilter } from "./features/problems/model.js";
 import type { ChangeFilter } from "./features/changes/model.js";
@@ -25,7 +26,8 @@ function routePageId(route: Route): PageId | null {
     route.page === "platforms" ||
     route.page === "projects" ||
     route.page === "problems" ||
-    route.page === "changes"
+    route.page === "changes" ||
+    route.page === "prompts"
   ) {
     return route.page;
   }
@@ -137,6 +139,16 @@ function RouteView({ route }: { route: Route }) {
         initialFrom={route.query.get("from") ?? ""}
         initialTo={route.query.get("to") ?? ""}
         initialFilter={changeFilterFrom(route)}
+      />
+    );
+  }
+  if (route.page === "prompts") {
+    return (
+      <PromptCenterPage
+        key={route.query.toString()}
+        initialVariantId={route.query.get("variant") ?? ""}
+        initialInstanceId={route.query.get("instance") ?? ""}
+        initialAction={route.query.get("action") ?? "inspect"}
       />
     );
   }

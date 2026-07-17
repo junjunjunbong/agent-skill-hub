@@ -1,7 +1,14 @@
 import { hrefTo } from "../lib/router.js";
 
 export type PageId =
-  "dashboard" | "skills" | "instances" | "platforms" | "projects" | "problems" | "changes";
+  | "dashboard"
+  | "skills"
+  | "instances"
+  | "platforms"
+  | "projects"
+  | "problems"
+  | "changes"
+  | "prompts";
 
 interface NavEntry {
   id: PageId | null;
@@ -9,8 +16,7 @@ interface NavEntry {
   phase?: string;
 }
 
-// Full navigation from plan §6.1; screens for later phases are visible but
-// disabled so the product shape stays honest about what exists today.
+// Full navigation from plan §6.1; later screens remain visibly disabled.
 const NAV_ENTRIES: NavEntry[] = [
   { id: "dashboard", label: "Dashboard" },
   { id: "skills", label: "All Skills" },
@@ -19,7 +25,7 @@ const NAV_ENTRIES: NavEntry[] = [
   { id: "projects", label: "Projects" },
   { id: "problems", label: "Problems" },
   { id: "changes", label: "Changes" },
-  { id: null, label: "Prompt Center", phase: "Phase 5" },
+  { id: "prompts", label: "Prompt Center" },
   { id: null, label: "Settings", phase: "Phase 2+" },
 ];
 
@@ -66,7 +72,7 @@ export function Sidebar({ current }: { current: PageId | null }) {
         </ul>
       </nav>
       <div className="hidden px-4 py-3 text-[10px] text-zinc-600 md:block">
-        v0.2.0-dev · Apache-2.0
+        v0.3.0-dev · Apache-2.0
       </div>
     </aside>
   );

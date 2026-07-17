@@ -259,7 +259,7 @@ describe("scan + inventory + project APIs", () => {
       (await restartedInject({ method: "DELETE", url: `/api/v1/projects/${projectId}`, payload: {} }))
         .statusCode,
     ).toBe(404);
-    await restartedInject({ method: "POST", url: "/api/v1/scans" });
+    await restartedInject({ method: "POST", url: "/api/v1/scans", payload: {} });
     const afterRemove = (await (
       await restartedInject({ method: "GET", url: "/api/v1/instances" })
     ).json()) as InstancesResponse;

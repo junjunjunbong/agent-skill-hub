@@ -26,7 +26,17 @@ function isPermissionError(error: unknown): boolean {
  */
 export async function evaluateRootPath(
   expandedPath: string,
-  opts: { homeDir: string; os: SupportedOs; disabled?: boolean },
+  opts: {
+    homeDir: string;
+    os: SupportedOs;
+    disabled?: boolean;
+    /**
+     * Approved base the real path must stay inside. Defaults to the home
+     * directory; project roots pass the (approved) project directory so a
+     * project outside $HOME is not misreported as external (plan §14.2).
+     */
+    boundaryDir?: string;
+  },
 ): Promise<RootEvaluation> {
   if (opts.disabled === true) {
     return { status: "user-disabled", linkType: "missing", realPath: null, skillDirCount: null };
@@ -60,16 +70,16 @@ export async function evaluateRootPath(
   }
 
   // Covers both symlinked roots and roots under symlinked ancestors: if the
-  // real location escapes the home directory, do not read its contents.
-  // The home directory itself is realpath-resolved first, otherwise a home
-  // behind a symlink (e.g. /var -> /private/var) would flag everything.
-  let realHomeDir = opts.homeDir;
+  // real location escapes the approved boundary, do not read its contents.
+  // The boundary itself is realpath-resolved first, otherwise a home behind
+  // a symlink (e.g. /var -> /private/var) would flag everything.
+  let realBoundaryDir = opts.boundaryDir ?? opts.homeDir;
   try {
-    realHomeDir = await fs.realpath(opts.homeDir);
+    realBoundaryDir = await fs.realpath(realBoundaryDir);
   } catch {
-    // Unresolvable home: fall back to the lexical comparison.
+    // Unresolvable boundary: fall back to the lexical comparison.
   }
-  if (!isPathInside(realHomeDir, realPath, opts.os)) {
+  if (!isPathInside(realBoundaryDir, realPath, opts.os)) {
     return { status: "external-symlink", linkType, realPath, skillDirCount: null };
   }
 

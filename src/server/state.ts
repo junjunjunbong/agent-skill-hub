@@ -1,9 +1,13 @@
 import type { PlatformRegistry } from "../core/platform-registry/registry.js";
-import type { CustomPlatformStore } from "../core/storage/custom-platform-store.js";
 import type { AppContext } from "../core/storage/app-context.js";
+import type { CustomPlatformStore } from "../core/storage/custom-platform-store.js";
+import type { ProjectsManager } from "../core/storage/projects.js";
+import type { ScanService } from "./scan-service.js";
 
 export interface ServerState {
   context: AppContext;
   registry: PlatformRegistry;
   customStore: CustomPlatformStore;
+  projects: ProjectsManager;
+  scans: ScanService;
 }

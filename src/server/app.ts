@@ -4,12 +4,19 @@ import fastify, { type FastifyInstance } from "fastify";
 import fastifyStatic from "@fastify/static";
 import { loadBuiltinPlatforms } from "../core/platform-registry/load-builtin.js";
 import { PlatformRegistry } from "../core/platform-registry/registry.js";
+import { SnapshotStore } from "../core/snapshots/store.js";
+import { ConfigStore } from "../core/storage/config-store.js";
 import { CustomPlatformStore } from "../core/storage/custom-platform-store.js";
+import { ProjectsManager } from "../core/storage/projects.js";
 import { findPackageRoot } from "../core/packaging/package-root.js";
 import type { AppContext } from "../core/storage/app-context.js";
 import { registerLocalOnlyGuard } from "./security/local-only.js";
 import { registerPlatformRoutes } from "./routes/platforms.js";
 import { registerCustomPlatformRoutes } from "./routes/custom-platforms.js";
+import { registerScanRoutes } from "./routes/scans.js";
+import { registerInventoryRoutes } from "./routes/inventory.js";
+import { registerProjectRoutes } from "./routes/projects.js";
+import { ScanService } from "./scan-service.js";
 import type { ServerState } from "./state.js";
 
 export interface BuildServerOptions {
@@ -31,10 +38,33 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
       "custom platform file was corrupted; backed it up and restored defaults",
     );
   }
+  const registry = new PlatformRegistry(loadBuiltinPlatforms(), loaded.platforms);
+
+  const configStore = new ConfigStore(opts.context.configFile);
+  const configLoaded = await configStore.load();
+  if (configLoaded.recoveredFromCorruption) {
+    app.log.warn(
+      { file: opts.context.configFile },
+      "config file was corrupted; backed it up and restored defaults",
+    );
+  }
+  const projects = new ProjectsManager(configStore, configLoaded.config, opts.context.os);
+
+  const scans = new ScanService({
+    context: opts.context,
+    registry,
+    projects,
+    snapshots: new SnapshotStore(opts.context.snapshotsDir),
+  });
+  // Serve the last persisted snapshot right away after a restart (plan §19).
+  await scans.init();
+
   const state: ServerState = {
     context: opts.context,
-    registry: new PlatformRegistry(loadBuiltinPlatforms(), loaded.platforms),
+    registry,
     customStore,
+    projects,
+    scans,
   };
 
   app.get("/api/v1/health", async () => ({
@@ -44,6 +74,9 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
   }));
   registerPlatformRoutes(app, state);
   registerCustomPlatformRoutes(app, state);
+  registerScanRoutes(app, state);
+  registerInventoryRoutes(app, state);
+  registerProjectRoutes(app, state);
 
   if (opts.serveStatic === true) {
     const webRoot = path.join(findPackageRoot(import.meta.url), "dist", "web");

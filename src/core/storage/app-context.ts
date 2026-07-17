@@ -9,6 +9,9 @@ export interface AppContext {
   configDir: string;
   configFile: string;
   customPlatformsFile: string;
+  snapshotsDir: string;
+  cacheDir: string;
+  skillMdCacheFile: string;
 }
 
 export interface AppContextOptions {
@@ -24,11 +27,15 @@ export interface AppContextOptions {
 export function createAppContext(opts: AppContextOptions = {}): AppContext {
   const homeDir = opts.homeDir ?? process.env["AGENT_SKILL_HUB_HOME"] ?? os.homedir();
   const configDir = path.join(homeDir, ".agent-skill-hub");
+  const cacheDir = path.join(configDir, "cache");
   return {
     homeDir,
     os: opts.os ?? toSupportedOs(process.platform),
     configDir,
     configFile: path.join(configDir, "config.json"),
     customPlatformsFile: path.join(configDir, "platforms.custom.json"),
+    snapshotsDir: path.join(configDir, "snapshots"),
+    cacheDir,
+    skillMdCacheFile: path.join(cacheDir, "skill-md.json"),
   };
 }

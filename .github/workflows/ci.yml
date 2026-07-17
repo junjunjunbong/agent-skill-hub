@@ -2,8 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # codex/** so phase branches get the full matrix before any PR exists.
+    branches: [main, "codex/**"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   # Full verification on every supported OS (Phase 6 §P6-E). fail-fast is off

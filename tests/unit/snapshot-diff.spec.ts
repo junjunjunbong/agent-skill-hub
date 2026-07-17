@@ -290,4 +290,30 @@ describe("snapshot diff", () => {
     expect(diff.newProblems).toEqual([]);
     expect(diff.resolvedProblems).toEqual([]);
   });
+
+  it("detects an instance file change even when variant identity stays stable", () => {
+    const before = snapshot(
+      "20260717T010000000Z-aaaaaa",
+      [variant("v", "g", "Skill", "hash")],
+      [
+        instance("i", "v", "/skills/one", {
+          modifiedAt: "2026-07-17T01:00:00.000Z",
+        }),
+      ],
+      [],
+    );
+    const after = snapshot(
+      "20260717T020000000Z-bbbbbb",
+      [variant("v", "g", "Skill", "hash")],
+      [
+        instance("i", "v", "/skills/one", {
+          modifiedAt: "2026-07-17T02:00:00.000Z",
+        }),
+      ],
+      [],
+    );
+    expect(diffSnapshots(before, after).modified).toEqual([
+      expect.objectContaining({ fields: ["files"] }),
+    ]);
+  });
 });

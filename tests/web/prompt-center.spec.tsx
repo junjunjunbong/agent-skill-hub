@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { PromptCenterPage } from "../../src/web/pages/PromptCenterPage.js";
 import type { InstancesResponse, SkillVariantsResponse } from "../../src/shared/contracts/scans.js";
@@ -161,7 +161,12 @@ describe("Prompt Center", () => {
     expect(screen.getByText("/Users/test/.agents/skills/test-skill")).toBeDefined();
     expect(screen.getByText("codex")).toBeDefined();
 
-    fireEvent.click(screen.getByRole("button", { name: "Generate preview" }));
+    // Platform auto-selection settles over an effect cascade after data
+    // arrives; a user clicks once the button is enabled, so the test waits
+    // for exactly that.
+    const genButton = screen.getByRole("button", { name: "Generate preview" }) as HTMLButtonElement;
+    await waitFor(() => expect(genButton.disabled).toBe(false));
+    fireEvent.click(genButton);
     expect(await screen.findByRole("region", { name: "Prompt preview" })).toBeDefined();
     expect(screen.getByText("low risk")).toBeDefined();
     expect((screen.getByLabelText("Generated agent prompt") as HTMLTextAreaElement).value).toBe(

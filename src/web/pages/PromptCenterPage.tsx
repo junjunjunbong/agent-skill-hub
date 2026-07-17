@@ -163,7 +163,13 @@ export function PromptCenterPage({
       ),
     [activeVariantId, instancesQuery.data?.instances],
   );
-  const observations = instancesQuery.data?.observations ?? [];
+  // Memoized so the pending-data fallback keeps one stable [] identity:
+  // a fresh array here would re-fire the platform-reset effect every render
+  // and spin the page into an unbounded re-render loop while loading.
+  const observations = useMemo(
+    () => instancesQuery.data?.observations ?? [],
+    [instancesQuery.data?.observations],
+  );
   const selectedSet = new Set(instanceIds);
   const availablePlatforms = useMemo(
     () =>
@@ -187,7 +193,14 @@ export function PromptCenterPage({
   }, [activeVariantId, instancesQuery.data?.scanId, initialInstanceId, variantInstances]);
 
   useEffect(() => {
-    setPlatformIds(availablePlatforms);
+    // Identity-stable no-op when the content is unchanged, so a recomputed
+    // but equal platform list can never feed a setState/render cycle.
+    setPlatformIds((previous) =>
+      previous.length === availablePlatforms.length &&
+      previous.every((id, index) => id === availablePlatforms[index])
+        ? previous
+        : availablePlatforms,
+    );
   }, [availablePlatforms]);
 
   const templates = templatesQuery.data?.templates ?? [];

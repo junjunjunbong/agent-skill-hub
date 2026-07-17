@@ -188,23 +188,41 @@ async function main() {
       // Tree already gone.
     }
   };
+  let childStopped = false;
   const stopChild = () =>
     new Promise((resolve) => {
-      const finish = () => {
-        // Destroy our pipe read ends: even a surviving grandchild writer can
-        // then no longer keep this process's event loop alive.
+      if (childStopped) {
+        resolve(undefined);
+        return;
+      }
+      const finish = (how) => {
+        if (childStopped) {
+          return;
+        }
+        childStopped = true;
+        // Destroy our pipe read ends: a surviving grandchild writer can then
+        // no longer keep this process's event loop alive.
         child.stdout.destroy();
         child.stderr.destroy();
+        console.log(`package-smoke: server stopped (${how}, exitCode=${String(child.exitCode)})`);
         resolve(undefined);
       };
-      if (child.exitCode !== null) {
+      // Never wait on the child forever — npx signal forwarding differs per
+      // OS; after 10s we hard-kill the tree and move on regardless.
+      const deadline = setTimeout(() => {
         killTree("SIGKILL");
-        finish();
+        finish("deadline");
+      }, 10_000);
+      if (child.exitCode !== null) {
+        clearTimeout(deadline);
+        killTree("SIGKILL");
+        finish("already-exited");
         return;
       }
       child.once("exit", () => {
+        clearTimeout(deadline);
         killTree("SIGKILL");
-        finish();
+        finish("exit-event");
       });
       killTree("SIGTERM");
       setTimeout(() => killTree("SIGKILL"), 3000).unref();
@@ -291,4 +309,7 @@ try {
     }
   }
   clearTimeout(watchdog);
+  // Deterministic exit: leftover handles (orphaned pipes, pooled fetch
+  // sockets) must never keep a finished smoke run alive on any OS.
+  process.exit(process.exitCode ?? 0);
 }

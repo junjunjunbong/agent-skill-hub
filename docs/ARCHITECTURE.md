@@ -1,4 +1,4 @@
-# Architecture (Phase 0–2)
+# Architecture (Phase 0–3)
 
 ## Layout
 
@@ -51,7 +51,7 @@ src/
   lstat-first link detection, real-path visited set against symlink cycles,
   depth cap 6, excluded directory names, deterministic ordering. Broken
   symlinks, unreadable directories, external symlink targets and immediate
-  children without any skill beneath them become *entries with issues*, not
+  children without any skill beneath them become _entries with issues_, not
   errors — nothing is dropped (Phase 2 exit criteria). Directories whose
   subtree was cut by the depth cap are never flagged "empty".
 - **A SKILL.md directory is one skill root**; recursion stops there. Deeper
@@ -66,7 +66,7 @@ src/
   `instanceId = sha256(normalized lexical path)`,
   `observationId = sha256(platformId:instanceId:rootId)`.
 - **Manifest hash deliberately excludes mtime.** Plan §9.5 lists relative
-  path, size *and mtime*, but an mtime-bearing manifest would make
+  path, size _and mtime_, but an mtime-bearing manifest would make
   byte-identical copies distinct variants, contradicting the Phase 2 exit
   criterion "same name + same content = one variant". The manifest hashes
   the sorted (relative path, size) file list; mtime only drives cache
@@ -74,7 +74,7 @@ src/
 - **One real path = one instance; a leaf symlink is its own instance.**
   Plain directories reached through different lexical paths (aliased
   containers, overlapping roots) merge into the canonical instance with all
-  observations unioned. A symlink that *is* the skill directory stays a
+  observations unioned. A symlink that _is_ the skill directory stays a
   separate instance (`linkType: "symlink"`) — that link is exactly what an
   Unlink prompt needs to target (plan §7.3).
 - **Parse/hash cache** (plan §9.5): `SkillMdCache` persists the parsed
@@ -100,7 +100,7 @@ src/
   restart serves data immediately (plan §19).
 - **APIs take server-issued ids only** (plan §13.2, §14.2): no endpoint
   accepts a raw path. `GET /instances/:id/skill-md` re-validates at read
-  time that the file's *real* path still sits inside an approved root — a
+  time that the file's _real_ path still sits inside an approved root — a
   file swapped for an escaping symlink after the scan is refused (403).
 - **Projects** (plan §13.3): `POST /api/v1/projects` is the user's approval
   act for scanning a directory; paths must be absolute, existing
@@ -117,6 +117,43 @@ src/
   Both bind `127.0.0.1` only.
 - **Read-only by design**: no file-write APIs beyond the app's own state
   directory, no shell execution, no raw-path query parameters (plan §13, §14).
+
+### Web inventory UI (Phase 3)
+
+- **Dependency-free hash routing** keeps the localhost server path-agnostic
+  while supporting deep links and browser back/forward:
+  `#/skills/:variantId`, `#/instances/:instanceId`,
+  `#/platforms/:platformId`, and `#/projects/:projectId`. Inventory filter
+  links encode their initial state in the hash query string.
+- **One snapshot, client-side joins**: `/api/v1/instances` includes the
+  snapshot's observations. `features/inventory/joins.ts` combines variants,
+  instances, and observations once per query result so list filtering never
+  fans out into one request per row.
+- **The two inventory indexes preserve different units**: All Skills renders
+  one `SkillVariant` per row; All Instances renders every `SkillInstance`.
+  All path, platform, scope, project, issue, link, and source filters compose.
+- **Large lists are virtualized** with `@tanstack/react-virtual`. A fixed row
+  height and local scroll container keep only the visible window mounted;
+  the 1,000-row component test verifies the full spacer without 1,000 DOM
+  rows.
+- **Details remain ID-addressed and read-only**: variant pages show preserved
+  frontmatter, instances, and a Markdown body; instance pages show lexical,
+  real, link, and SKILL.md paths, issues, observations, and the capped file
+  tree. No UI sends raw paths to a file-reading API.
+- **Markdown is inert by default**: `react-markdown` + `remark-gfm` are used
+  without `rehype-raw`; leading YAML frontmatter is stripped from the body
+  preview because it already has a dedicated raw/structured section.
+- **Export is local and snapshot-derived**: JSON and CSV are generated in the
+  browser from the current filtered rows, dispatched through a temporary
+  attached download link, and never sent to a server.
+- **Projects and platforms are first-class browse routes**. Their cards and
+  detail pages derive counts from the same inventory graph and link back into
+  pre-filtered skill/instance lists. Project add/remove remains the existing
+  config API; inventory changes still require a scan.
+- **Responsive and keyboard-accessible shell**: the sidebar becomes a
+  horizontally scrollable navigation strip below the desktop breakpoint,
+  wide data grids scroll inside their own container, all active navigation
+  entries are links, filters are labelled, and state badges always carry text.
 
 ## Testing
 
@@ -136,3 +173,8 @@ src/
 Tests always run against temp home directories, never the real `$HOME`
 (plan §23.3). `AGENT_SKILL_HUB_HOME` overrides the home directory for manual
 testing.
+
+`tests/web/` additionally covers Phase 3 route indexes and deep links,
+combined inventory filters, content-hash joins, 1,000-row sorting and
+virtualization, inert raw HTML in Markdown, frontmatter/body separation, and
+download-link dispatch.

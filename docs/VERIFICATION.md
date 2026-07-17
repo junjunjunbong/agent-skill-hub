@@ -94,12 +94,12 @@ rendering + error surfacing).
 
 Environment: macOS (darwin arm64), Node v22.22.3, pnpm 10.33.2.
 
-| Command          | Result                                                     |
-| ---------------- | ---------------------------------------------------------- |
-| `pnpm lint`      | OK, 0 problems                                             |
-| `pnpm typecheck` | OK (node + web + test tsconfigs)                           |
-| `pnpm test`      | OK — 17 files, 112 tests passed (58 new in Phase 2)        |
-| `pnpm build`     | OK — `dist/web` (Vite) + `dist/node` (tsc)                 |
+| Command          | Result                                              |
+| ---------------- | --------------------------------------------------- |
+| `pnpm lint`      | OK, 0 problems                                      |
+| `pnpm typecheck` | OK (node + web + test tsconfigs)                    |
+| `pnpm test`      | OK — 17 files, 112 tests passed (58 new in Phase 2) |
+| `pnpm build`     | OK — `dist/web` (Vite) + `dist/node` (tsc)          |
 
 Exit criteria from the plan (§17 Phase 2), each backed by an integration
 test in `tests/integration/scan-engine.spec.ts` over the §16 fixtures:
@@ -164,3 +164,59 @@ Additional checks:
   `skill-groups` (162), `instances` (188), instance detail with
   observations, `skill-md` (8,536 bytes, not truncated), `tree`, and 404s
   for unknown ids. Port 4317 was left to the other local dev server.
+
+## Phase 3 — full inventory UI (verified 2026-07-17)
+
+Environment: macOS (darwin arm64), Node v22.22.3, pnpm 10.33.2.
+
+| Command          | Result                                     |
+| ---------------- | ------------------------------------------ |
+| `pnpm lint`      | OK, 0 problems                             |
+| `pnpm typecheck` | OK (node + web + test tsconfigs)           |
+| `pnpm test`      | OK — 18 files, 121 tests passed            |
+| `pnpm build`     | OK — `dist/web` (Vite) + `dist/node` (tsc) |
+
+Exit criteria from plan §17 Phase 3:
+
+1. **Every logical skill and real instance has a UI route.** All Skills uses
+   `SkillVariant` rows and All Instances uses `SkillInstance` rows; both link
+   to ID-addressed detail pages. Hash deep links and back/forward navigation
+   cover skills, instances, platforms, and projects. Automated app tests
+   exercise every index plus skill/instance deep links.
+2. **All 59 platforms remain reachable.** The real-home Platforms page
+   rendered 59 cards, each with detection, candidate-path status, global,
+   project, shared, read-only and problem counts, last-scan time, and a detail
+   route. Claude Code detail showed all 7 observed real-home instances split
+   by root.
+3. **Large inventories stay usable.** A 1,000-row helper/component test sorts
+   without loss and verifies a 40,000px virtual spacer without mounting all
+   rows. On the real 169-row All Skills list, browser inspection measured 38
+   mounted rows; filtering to one result mounted one row.
+4. **Filters compose.** Unit coverage combines path text, platform, scope,
+   project, status, link type and source type in one predicate. A browser deep
+   link combining `claude-code + global + ok + directory + native` reduced
+   the real 193-instance snapshot to the expected 7 rows, with every select
+   reflecting the URL state.
+
+Additional checks:
+
+- **Real-home run:** production mode on a fallback local port completed the
+  initial scan in 141ms and rendered 169 variants / 193 instances / 193
+  observations across 4 scanned roots, 59 platforms (7 detected), and 9
+  scan-time issues.
+- **Detail completeness:** the `diagnosing-bugs` variant showed raw and
+  structured frontmatter, two instances, and the SKILL.md Markdown body.
+  Its instance detail showed lexical/real/SKILL.md paths, platform
+  observation, file tree, size, modified time, and Markdown. Leading YAML is
+  removed only from the body preview; raw HTML remains inert.
+- **Path copy:** clicking the real instance's copy button put its exact
+  lexical path on the browser clipboard.
+- **JSON/CSV export:** both filtered-list buttons render; tests cover flat CSV
+  serialization and temporary attached-link dispatch, including delayed
+  object-URL revocation for Safari/WebKit reliability.
+- **Responsive/keyboard UI:** narrow-viewport inspection showed the sidebar
+  as a horizontal scroll strip and the wide data grid in its own horizontal
+  scroller. Navigation and row targets are real links, filters and headers
+  are labelled, and status remains textual rather than color-only.
+- **Browser runtime:** all main routes loaded from the production build with
+  the real snapshot and no console warnings or errors.

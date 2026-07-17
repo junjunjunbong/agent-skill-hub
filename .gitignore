@@ -1,0 +1,20 @@
+# dependencies
+node_modules/
+
+# build output
+dist/
+
+# test artifacts
+coverage/
+*.tsbuildinfo
+
+# logs
+*.log
+logs/
+
+# OS noise
+.DS_Store
+
+# local tooling state
+.vite/
+.eslintcache

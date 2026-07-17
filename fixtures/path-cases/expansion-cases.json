@@ -1,0 +1,68 @@
+{
+  "description": "Cross-OS $HOME template expansion cases consumed by tests/unit/path-expansion.spec.ts",
+  "cases": [
+    {
+      "name": "darwin basic",
+      "os": "darwin",
+      "homeDir": "/Users/test",
+      "template": "$HOME/.claude/skills",
+      "expected": "/Users/test/.claude/skills"
+    },
+    {
+      "name": "linux basic",
+      "os": "linux",
+      "homeDir": "/home/test",
+      "template": "$HOME/.agents/skills",
+      "expected": "/home/test/.agents/skills"
+    },
+    {
+      "name": "win32 basic",
+      "os": "win32",
+      "homeDir": "C:\\Users\\test",
+      "template": "$HOME/.claude/skills",
+      "expected": "C:\\Users\\test\\.claude\\skills"
+    },
+    {
+      "name": "win32 deep path",
+      "os": "win32",
+      "homeDir": "C:\\Users\\test",
+      "template": "$HOME/.workbuddy/skills-marketplace/skills",
+      "expected": "C:\\Users\\test\\.workbuddy\\skills-marketplace\\skills"
+    },
+    {
+      "name": "win32 forward-slash home input",
+      "os": "win32",
+      "homeDir": "C:/Users/test",
+      "template": "$HOME/.roo/skills",
+      "expected": "C:\\Users\\test\\.roo\\skills"
+    },
+    {
+      "name": "win32 UNC home",
+      "os": "win32",
+      "homeDir": "\\\\server\\share\\home",
+      "template": "$HOME/.claude/skills",
+      "expected": "\\\\server\\share\\home\\.claude\\skills"
+    },
+    {
+      "name": "braced home token",
+      "os": "linux",
+      "homeDir": "/home/test",
+      "template": "${HOME}/.codex/skills",
+      "expected": "/home/test/.codex/skills"
+    },
+    {
+      "name": "tilde token",
+      "os": "darwin",
+      "homeDir": "/Users/test",
+      "template": "~/.gemini/skills",
+      "expected": "/Users/test/.gemini/skills"
+    },
+    {
+      "name": "bare home token",
+      "os": "linux",
+      "homeDir": "/home/test",
+      "template": "$HOME",
+      "expected": "/home/test"
+    }
+  ]
+}

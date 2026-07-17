@@ -1,0 +1,5 @@
+node_modules/
+dist/
+coverage/
+pnpm-lock.yaml
+AGENT_SKILL_HUB_DEVELOPMENT_PLAN_KO.md

@@ -1,22 +1,30 @@
-# Architecture (Phase 0–1)
+# Architecture (Phase 0–2)
 
 ## Layout
 
 ```text
 src/
-├── cli/        agent-skill-hub CLI (start command, port fallback, browser open)
-├── server/     Fastify app: routes, localhost-only guard, static UI serving
+├── cli/        agent-skill-hub CLI (start with initial scan, scan, port fallback)
+├── server/     Fastify app: routes, localhost-only guard, static UI serving,
+│               ScanService (in-memory snapshot + serialized scan runs)
 ├── core/
 │   ├── platform-registry/  builtin data file, loader, CRUD registry,
 │   │                       root-path status evaluation, real-path merging
-│   ├── storage/            app context ($HOME/.agent-skill-hub) + custom
-│   │                       platform store (atomic JSON writes)
+│   ├── scanner/            recursive walker, SKILL.md parser, file-tree +
+│   │                       manifest collection, parse/hash cache, runScan()
+│   ├── identity/           name normalization + Group/Variant/Instance/
+│   │                       Observation assembly (plan §7 id rules)
+│   ├── snapshots/          versioned JSON snapshot store (current + history)
+│   ├── storage/            app context ($HOME/.agent-skill-hub), custom
+│   │                       platform store, config store, projects manager
 │   └── packaging/          package-root discovery for dist assets
 ├── shared/     Zod schemas + API contracts used by server AND web
 └── web/        React UI (Vite, Tailwind, TanStack Query)
 ```
 
 ## Key decisions
+
+### Platform registry (Phase 1)
 
 - **One data file for the registry** (plan §23.2):
   `src/core/platform-registry/builtin-platforms.data.ts` holds all 59
@@ -30,27 +38,100 @@ src/
 - **Shared roots merge by real path** (plan §8.3): `resolvePlatforms()`
   evaluates each unique lexical path once, groups candidates by
   `realpath ?? lexical path`, and emits one `ScanRootDto` per unique
-  directory with the full list of observing platforms. This is the Phase 2
-  scanner's input, and it guarantees a shared directory is never scanned once
-  per platform.
+  directory with the full list of observing platforms.
+
+### Scan engine (Phase 2)
+
+- **Pipeline** (plan §9.2): `runScan()` consumes the registry's merged
+  `scanRoots`, expands every platform's `projectRootPatterns` against the
+  approved project directories, merges all roots by real path (per scope),
+  walks each unique scannable root, parses/hashes what it finds, and hands
+  the per-root results to `assembleInventory()`.
+- **The walker never throws for expected filesystem states** (plan §9.3):
+  lstat-first link detection, real-path visited set against symlink cycles,
+  depth cap 6, excluded directory names, deterministic ordering. Broken
+  symlinks, unreadable directories, external symlink targets and immediate
+  children without any skill beneath them become *entries with issues*, not
+  errors — nothing is dropped (Phase 2 exit criteria). Directories whose
+  subtree was cut by the depth cap are never flagged "empty".
+- **A SKILL.md directory is one skill root**; recursion stops there. Deeper
+  SKILL.md files are recorded on the instance (`nestedSkillDirs`) as input
+  for the Phase 4 nested-shadowing check (H009), not as separate instances.
+- **Symlink targets outside every approved root are reported, never read**
+  (plan §14.2). Boundaries are the real home directory plus the approved
+  project roots; `evaluateRootPath()` takes a `boundaryDir` so projects
+  outside `$HOME` are not misreported as external.
+- **Identity rules** (plan §7.6): `groupId = sha256(normalized name)`,
+  `variantId = sha256(groupId:skillMdHash:manifestHash)`,
+  `instanceId = sha256(normalized lexical path)`,
+  `observationId = sha256(platformId:instanceId:rootId)`.
+- **Manifest hash deliberately excludes mtime.** Plan §9.5 lists relative
+  path, size *and mtime*, but an mtime-bearing manifest would make
+  byte-identical copies distinct variants, contradicting the Phase 2 exit
+  criterion "same name + same content = one variant". The manifest hashes
+  the sorted (relative path, size) file list; mtime only drives cache
+  invalidation.
+- **One real path = one instance; a leaf symlink is its own instance.**
+  Plain directories reached through different lexical paths (aliased
+  containers, overlapping roots) merge into the canonical instance with all
+  observations unioned. A symlink that *is* the skill directory stays a
+  separate instance (`linkType: "symlink"`) — that link is exactly what an
+  Unlink prompt needs to target (plan §7.3).
+- **Parse/hash cache** (plan §9.5): `SkillMdCache` persists the parsed
+  frontmatter + full-file SHA-256 per SKILL.md path, validated by size +
+  mtime, under `$HOME/.agent-skill-hub/cache/skill-md.json`. An unchanged
+  file is never re-read on rescan (1,000-skill rescan ≈ 0.2s). A corrupt
+  cache silently resets — it is a pure accelerator.
+- **Snapshots** (plan §15): `SnapshotStore` writes `snapshots/current.json`
+  plus `snapshots/history/<scanId>.json` (default 20 kept) with atomic
+  tmp+rename writes; a corrupted current snapshot is backed up and reported
+  as absent. Scan ids (`<compact-UTC>-<6 hex>`) are strictly validated
+  before any filesystem use.
+- **Read caps** (plan §9.3): SKILL.md content reads stop at 1 MiB (the hash
+  still covers the full file via streaming); file trees stop at 500 entries
+  with a truncation marker. Invalid frontmatter keeps the directory name as
+  a fallback and a raw preview for the UI (plan §9.4).
+
+### Server (Phase 2 surface)
+
+- **`ScanService`** holds the current snapshot in memory with id indexes,
+  serializes scan runs (concurrent POSTs share the in-flight run), persists
+  through the snapshot store, and reloads the last snapshot on startup so a
+  restart serves data immediately (plan §19).
+- **APIs take server-issued ids only** (plan §13.2, §14.2): no endpoint
+  accepts a raw path. `GET /instances/:id/skill-md` re-validates at read
+  time that the file's *real* path still sits inside an approved root — a
+  file swapped for an escaping symlink after the scan is refused (403).
+- **Projects** (plan §13.3): `POST /api/v1/projects` is the user's approval
+  act for scanning a directory; paths must be absolute, existing
+  directories, deduplicated by real path. Records persist in
+  `config.json` (schema-versioned, atomic writes, corruption recovery).
+- `agent-skill-hub scan` runs the same engine headless; `start` kicks an
+  initial background scan after listening (plan §12.3).
+
+### Cross-cutting
+
 - **Two-process dev, one-process prod** (plan §12.2): dev runs Vite (5173) +
-  Fastify (4317) with a `/api` proxy; production Fastify serves `dist/web`
-  and the API from one port. Both bind `127.0.0.1` only.
-- **Custom platforms persist as JSON** under `$HOME/.agent-skill-hub/`
-  with schema-versioned payloads, atomic tmp+rename writes, and
-  backup-then-recover handling for corrupted files (plan §15, §19).
-- **Read-only by design**: no file-write APIs beyond the app's own config
-  file, no shell execution, no raw-path query parameters (plan §13, §14).
+  Fastify (4317, movable via `AGENT_SKILL_HUB_API_PORT`) with a `/api/v1`
+  proxy; production Fastify serves `dist/web` and the API from one port.
+  Both bind `127.0.0.1` only.
+- **Read-only by design**: no file-write APIs beyond the app's own state
+  directory, no shell execution, no raw-path query parameters (plan §13, §14).
 
 ## Testing
 
-- `tests/unit/` — registry data, path expansion (darwin/linux/win32 fixtures
-  in `fixtures/path-cases/`), root status evaluation, scan-plan merging,
-  custom platform store.
-- `tests/integration/` — Fastify API via `inject()` on throwaway home
-  directories: CRUD, restart persistence, error mapping, localhost guard.
-- `tests/web/` — jsdom smoke tests for Dashboard/Platforms rendering and
-  error surfacing.
+- `tests/unit/` — registry data, path expansion, root status, scan-plan
+  merging, SKILL.md parser, walker behaviors (depth, exclusions, cycles,
+  broken/external links, unreadable dirs), identity assembly, parse/hash
+  cache, config store + projects manager, snapshot store.
+- `tests/integration/` — Fastify API via `inject()` on throwaway homes
+  (platform CRUD, scans, inventory, projects, restart persistence,
+  skill-md boundary enforcement), full-fixture `runScan()` runs asserting
+  the Phase 2 exit criteria, and a generated 1,000-skill library.
+- `fixtures/` — committed content fixtures (plan §16); symlink-based and
+  large fixtures are generated at test time by
+  `tests/helpers/skill-fixtures.ts` (committed symlinks would break
+  Windows checkouts).
 
 Tests always run against temp home directories, never the real `$HOME`
 (plan §23.3). `AGENT_SKILL_HUB_HOME` overrides the home directory for manual

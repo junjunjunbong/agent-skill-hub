@@ -89,3 +89,78 @@ darwin/linux/win32, root status incl. permission-denied / external-symlink /
 broken-symlink, scan-plan merging, custom store corruption recovery),
 integration (API CRUD + persistence + localhost guard), and web (jsdom
 rendering + error surfacing).
+
+## Phase 2 — scan engine and inventory (verified 2026-07-17)
+
+Environment: macOS (darwin arm64), Node v22.22.3, pnpm 10.33.2.
+
+| Command          | Result                                                     |
+| ---------------- | ---------------------------------------------------------- |
+| `pnpm lint`      | OK, 0 problems                                             |
+| `pnpm typecheck` | OK (node + web + test tsconfigs)                           |
+| `pnpm test`      | OK — 17 files, 112 tests passed (58 new in Phase 2)        |
+| `pnpm build`     | OK — `dist/web` (Vite) + `dist/node` (tsc)                 |
+
+Exit criteria from the plan (§17 Phase 2), each backed by an integration
+test in `tests/integration/scan-engine.spec.ts` over the §16 fixtures:
+
+1. **Every valid and problem fixture appears without omission.**
+   One scan over `valid-skill`, `invalid-frontmatter`, `missing-skill-md`,
+   `nested-skills`, a generated broken symlink and a generated symlink
+   cycle yields an instance for each — problem entries carry issues
+   (`invalid-frontmatter` + raw preview, `missing-skill-md`,
+   `broken-symlink`, `symlink-cycle`) instead of being dropped. The nested
+   SKILL.md stays inside ONE instance (`nestedSkillDirs`, H009 input).
+2. **The same real path is one instance.**
+   `$HOME/.agents/skills` plus a symlinked Codex candidate
+   (`.codex/skills → .agents/skills`) produce ONE instance observed by all
+   8 sharing platforms (8 `shared` observations, one instance id).
+   Container aliases merge into the canonical lexical path; a leaf symlink
+   remains its own instance with `linkType: "symlink"` (what an Unlink
+   prompt targets).
+3. **Same name + same content = one variant.**
+   The two byte-identical `duplicate-copy` installs collapse into one
+   variant with two instance ids (group: 1 variant, 2 instances,
+   2 platforms). Note: the manifest hash deliberately excludes mtime —
+   see docs/ARCHITECTURE.md — otherwise identical copies could never
+   collapse.
+4. **Same name + different content = separate variants.**
+   The two `conflicting-variants` installs stay two variants (distinct
+   `skillMdHash`) under one group.
+5. **A broken link does not abort the scan.**
+   Broken-symlink and cycle fixtures coexist with healthy skills in one
+   root; the scan completes and reports everything (unit-level: unreadable
+   directories and depth-capped subtrees likewise become issues).
+
+Additional checks:
+
+- **Project roots API** (`tests/integration/server-scans.spec.ts`):
+  `POST /api/v1/projects` validates absolute/existing/directory paths
+  (400), dedupes by real path incl. symlink aliases (409), persists across
+  restarts; scans produce `scope: "project"` instances with the project id
+  and per-platform observations; `DELETE` drops the project's instances on
+  the next scan (404 on unknown id).
+- **Snapshot persistence:** a fresh server over the same home serves the
+  last snapshot from `snapshots/current.json` without rescanning; history
+  is pruned to 20; corrupt `current.json` is backed up (`*.corrupt-*.bak`)
+  and reported as absent; scan ids are validated against a strict pattern
+  before any filesystem use (traversal-shaped ids rejected).
+- **skill-md read boundary (plan §14.2):** after swapping a scanned
+  SKILL.md for a symlink to `/etc/hosts`, `GET /instances/:id/skill-md`
+  returns 403 `outside-approved-roots`; a deleted file returns 404. All
+  inventory endpoints take server-issued ids only.
+- **Large library (plan §19):** a generated 1,000-skill root scans
+  completely (1,000 groups/variants/instances) in **415ms** first run and
+  **201ms** cached rescan (targets: 3s / 1s) on this machine.
+- **Manual run on the real home:** `node dist/node/cli/index.js scan`
+  found 188 instances / 162 groups across 4 scannable roots
+  (`.claude/skills` 7, `.codex/skills` 8 — matching the Phase 1 record —
+  `.hermes/skills` 173, `.qwen/skills` 0) in 208ms; rescan 102ms with
+  179/179 cache hits; 9 `missing-skill-md` candidates surfaced (dot-dirs
+  like `.curator_backups` in skills roots). Duplicated skills across roots
+  collapsed to 1 variant / 2 instances (e.g. `diagnosing-bugs`).
+- **Production server:** `start --port 4407 --no-open` kicked the initial
+  background scan (plan §12.3) and served `/api/v1/scans/current`,
+  `skill-groups` (162), `instances` (188), instance detail with
+  observations, `skill-md` (8,536 bytes, not truncated), `tree`, and 404s
+  for unknown ids. Port 4317 was left to the other local dev server.

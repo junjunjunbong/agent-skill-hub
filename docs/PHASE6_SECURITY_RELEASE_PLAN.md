@@ -1,6 +1,8 @@
 # Phase 6 보안 강화와 공개 릴리스 실행 계획
 
-상태: 계획 완료, 구현 미착수
+상태: P6-A~F 구현 완료 (2026-07-17). 실제 publish 전 절차는
+`docs/RELEASE_CHECKLIST.md`를 따른다. 종료 근거는 `docs/VERIFICATION.md`의
+Phase 6 절에 기록했다.
 
 기준: `AGENT_SKILL_HUB_DEVELOPMENT_PLAN_KO.md` §14, §17 Phase 6, §18.4, §22
 

@@ -239,6 +239,62 @@ src/
 - **Agent Actions milestone version**: package and UI identify this surface as
   `0.3.0-dev.0`, corresponding to plan §20 v0.3 Agent Actions.
 
+### Security hardening and release packaging (Phase 6)
+
+- **Guard order is a contract**: every request passes host/exact-origin →
+  session → CSRF, in that registration order (`src/server/app.ts`). A foreign
+  origin sees `forbidden-origin` before any session probe, so other local
+  pages get no authentication oracle. The origin allowlist holds exactly this
+  instance's loopback origins (CLI picks the port first, then configures the
+  server) plus the explicit Vite origin in dev — merely being localhost no
+  longer passes.
+- **Sessions are single-bootstrap and memory-only**
+  (`src/server/security/sessions.ts`): one `crypto.randomBytes(32)` bootstrap
+  token per process, delivered in the URL fragment (never query strings,
+  requests, or logs), printed only with `--no-open`, exchanged exactly once
+  for an `HttpOnly; SameSite=Strict; Path=/` cookie and a per-session CSRF
+  token. Wrong, expired, and replayed tokens are indistinguishable. Sessions
+  slide-expire and die with the process; `GET /api/v1/session` recovers the
+  CSRF token after a refresh. The unauthenticated surface is exactly: static
+  UI assets, health, session exchange, and the session status probe.
+- **Mutations prove page provenance**
+  (`src/server/security/mutation-guard.ts`): every non-GET API request except
+  the exchange requires the session's `X-Agent-Skill-Hub-CSRF` header —
+  length-checked then `timingSafeEqual` — plus an `application/json` content
+  type, which HTML forms cannot send. Scans and optional prompt-history
+  writes are deliberately not exempt. The UI client attaches the header and a
+  `{}` body to bodyless mutations.
+- **Approved roots are the one raw-path approval**
+  (`src/core/storage/approved-roots.ts`): schema-versioned, atomically
+  written, corruption-recovering storage validates absolute/NUL/exists/
+  directory/realpath, refuses filesystem roots, the home directory and its
+  ancestors, duplicates, and overlapping approvals. Approved roots scan as
+  `custom`-scope roots with no platform observers and join the walker's
+  symlink boundary, so a platform-root symlink into an approved directory
+  resolves only after approval. Removal ends read authorization immediately
+  and scan visibility on the next scan.
+- **Content reads re-earn authorization per request**
+  (`src/server/routes/inventory.ts`): the stored lexical path and the live
+  realpath must both sit inside the live boundary set (home + project +
+  approved stores, each re-`stat`ed and re-`realpath`ed at request time).
+  Snapshot-time approval is never sufficient: symlink swaps (TOCTOU) and
+  just-removed boundaries are refused with 403.
+- **Logs cannot carry secrets or home paths**
+  (`src/server/security/sanitize.ts`): a pino `logMethod` hook masks the
+  lexical and real home directory to `~` (either separator, case-insensitive
+  on Windows) and redacts token/cookie/authorization/csrf/session/password
+  fields in every log call; request serialization redacts the cookie and
+  CSRF headers. Unexpected route errors return an opaque `internal-error`
+  body while the masked cause goes to the server log.
+- **The package ships dist only**: `files` allowlists `dist`, license and
+  notice documents; `prepack` rebuilds; `scripts/package-smoke.mjs` fails the
+  build if the tarball strays from the allowlist or if a clean temp-project
+  `npx agent-skill-hub` cannot serve the gated UI and finish an initial scan
+  against a fresh temp home. CI runs verification and the packaged smoke on
+  Ubuntu, macOS, and Windows, plus a production dependency audit.
+- **Release milestone version**: `0.3.0` — the first publish-ready surface;
+  the actual publish follows `docs/RELEASE_CHECKLIST.md` stop conditions.
+
 ## Testing
 
 - `tests/unit/` — registry data, path expansion, root status, scan-plan

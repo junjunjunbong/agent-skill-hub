@@ -73,7 +73,7 @@ export function Sidebar({ current }: { current: PageId | null }) {
         </ul>
       </nav>
       <div className="hidden px-4 py-3 text-[10px] text-zinc-600 md:block">
-        v0.3.0-dev · Apache-2.0
+        v0.3.0 · Apache-2.0
       </div>
     </aside>
   );

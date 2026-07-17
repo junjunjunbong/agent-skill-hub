@@ -364,3 +364,93 @@ prompt` and `Archive or delete prompt` deep links. Browser warning/error logs
   development agent. The only in-app post-action flow is Rescan and Changes.
 - **Milestone:** package and UI version advanced to `0.3.0-dev.0`, the plan
   §20 Agent Actions release line.
+
+## Phase 6 — Security hardening and release packaging (verified 2026-07-17)
+
+Environment: macOS (darwin arm64), Node v22.22.3, pnpm 10.33.2.
+
+| Command                                | Result                                                    |
+| -------------------------------------- | --------------------------------------------------------- |
+| `pnpm lint`                            | OK, 0 problems                                             |
+| `pnpm typecheck`                       | OK (node + web + test tsconfigs)                           |
+| `pnpm test`                            | OK — 39 files, 211 passed + 1 skipped (Windows junction)   |
+| `pnpm build`                           | OK — web bundle + Node production build                    |
+| `pnpm verify:registry`                 | OK — 60 global candidates, 53 unique templates             |
+| `pnpm audit --prod --audit-level high` | OK — no known vulnerabilities                              |
+| `pnpm smoke:package`                   | PASS — tarball 75 files / 218,678 bytes, clean `npx` smoke |
+
+Exit criteria from `docs/PHASE6_SECURITY_RELEASE_PLAN.md` §1:
+
+1. **Only correct Host + Origin + local session can read inventory
+   metadata.** The server still binds `127.0.0.1` only. Integration tests
+   prove: every inventory/prompt/settings route answers 401 without the
+   session cookie; foreign Origins — including other localhost ports — get
+   403 `forbidden-origin` before any session probe; the bootstrap token
+   exchanges exactly once (replay/expired/wrong are indistinguishable 403s);
+   sessions expire and recover via `GET /api/v1/session`.
+2. **Every state change validates CSRF + JSON content type.** All non-GET
+   routes except the session exchange require the per-session
+   `X-Agent-Skill-Hub-CSRF` header (length check + `timingSafeEqual`) and an
+   `application/json` content type. Tests cover missing/wrong/foreign-session
+   tokens (403), form and missing content types (415), and the full happy
+   path across custom platforms, projects, approved roots, scans, and prompt
+   preview.
+3. **No content outside home/projects/approved roots is readable, under
+   symlink and TOCTOU conditions.** Approved-root approval rejects
+   relative/NUL/missing/non-directory paths, filesystem roots, the home
+   directory and its ancestors, duplicates, and overlaps. Before approval an
+   external symlink target is reported and unread; after approval the target
+   scans as a `custom`-scope root. Content reads re-validate the stored
+   lexical path AND the live realpath per request: post-scan symlink swaps
+   and just-removed roots are refused (403) before any rescan. Encoded
+   traversal in instance ids stays a 404. Windows junction coverage runs
+   conditionally on win32 (skipped on POSIX).
+4. **Logs and error bodies expose no secrets or home paths.** The pino
+   logMethod hook masks the home directory (lexical + real) to `~` and
+   redacts token/cookie/authorization/csrf/session/password fields; tests
+   assert the bootstrap token, session cookie value, and raw temp-home path
+   never appear in captured logs, and that unexpected route errors return an
+   opaque `internal-error` body while framework 4xx messages stay static.
+5. **macOS/Windows/Linux install–scan–test–build.** CI now runs the full
+   verify pipeline plus a temp-home scan smoke and the packaged smoke on
+   ubuntu-latest, macos-latest, and windows-latest. Executed and green
+   locally on macOS in this session; the Ubuntu/Windows jobs are configured
+   but await the first push of this branch (release checklist blocks
+   publishing until all three are green).
+6. **The npm tarball runs via `npx` from a clean temp directory.**
+   `scripts/package-smoke.mjs` (also `pnpm smoke:package`): `npm pack`
+   allowlist check (only `dist/`, `package.json`, `README.md`, `LICENSE`,
+   `NOTICE`, `THIRD_PARTY_NOTICES.md`; no src/tests/fixtures/docs/HANDOFF or
+   local state), install into a fresh temp project, `npx agent-skill-hub
+   --version` prints `0.3.0`, and a real server start against a fresh temp
+   home serves the UI shell and health, keeps `/api/v1/platforms` at 401
+   pre-session, exchanges the printed bootstrap token, and completes the
+   initial scan.
+7. **Docs match behavior.** README (npm/`npx` install, first run, one-time
+   session link, `--no-open`, `--watch`, data locations, uninstall/recovery),
+   SECURITY.md (supported versions, private reporting, localhost threat
+   model, data boundary), CONTRIBUTING.md (environment, gates, fixture
+   safety, security-change checklist), CHANGELOG.md, and
+   docs/RELEASE_CHECKLIST.md (stop conditions + publish steps) were written
+   against the implemented behavior in this session.
+
+Production browser run (real Chromium against the built app, fresh temp
+home): opening the printed one-time link authenticated and rendered the
+Dashboard; `window.location.hash` was scrubbed to `#/` and `document.cookie`
+was empty (HttpOnly). Settings approved an external sibling directory —
+the CSRF-protected mutation succeeded from the real page — Rescan then listed
+the external skill as a `custom`-scope instance with 0 platform observations
+next to the 8-platform shared-root fixture, and its SKILL.md was served
+(200) with the fixture content. The server output contained zero occurrences
+of the temp home path. Temp homes were moved to Trash afterwards.
+
+Release-readiness notes:
+
+- npm package name `agent-skill-hub` was unclaimed on 2026-07-17
+  (registry returned 404 for the package document).
+- Version advanced `0.3.0-dev.0` → `0.3.0`. `npm publish`, git tag, GitHub
+  Release, and any PR/merge were deliberately **not** performed; they follow
+  `docs/RELEASE_CHECKLIST.md` on a pushed, CI-green commit.
+- Intermittent pre-existing test-worker OOM was root-caused to an unbounded
+  Prompt Center re-render loop while queries load and fixed
+  (`51f7943`); the full suite now completes in seconds.

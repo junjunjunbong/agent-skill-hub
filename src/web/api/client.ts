@@ -1,3 +1,5 @@
+import { getCsrfToken, notifyUnauthorized } from "./session-store.js";
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -23,6 +25,11 @@ async function toApiError(response: Response): Promise<ApiError> {
   } catch {
     // Non-JSON error body; keep the generic message.
   }
+  if (response.status === 401) {
+    // The in-memory server session is gone (restart/expiry): flip the UI
+    // into its session-expired state instead of surfacing raw errors.
+    notifyUnauthorized();
+  }
   return new ApiError(response.status, code, message);
 }
 
@@ -40,10 +47,17 @@ export async function apiSend<T>(
   path: string,
   body?: unknown,
 ): Promise<T | undefined> {
+  // Phase 6 §3.2: every mutation carries the session CSRF token and a JSON
+  // content type; bodyless mutations send {} so the content type is honest.
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  const csrfToken = getCsrfToken();
+  if (csrfToken !== null) {
+    headers["x-agent-skill-hub-csrf"] = csrfToken;
+  }
   const response = await fetch(path, {
     method,
-    headers: body === undefined ? undefined : { "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers,
+    body: JSON.stringify(body ?? {}),
   });
   if (!response.ok) {
     throw await toApiError(response);

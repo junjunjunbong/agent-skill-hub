@@ -15,6 +15,7 @@ import type {
   SkillVariantsResponse,
 } from "../../src/shared/contracts/scans.js";
 import type { ProblemsResponse } from "../../src/shared/contracts/problems.js";
+import { authedInject, type Inject } from "../helpers/session.js";
 import { installFixture } from "../helpers/skill-fixtures.js";
 import { makeDir, makeTmpHome, type TmpHome } from "../helpers/tmp-home.js";
 
@@ -33,7 +34,9 @@ describe("scan + inventory + project APIs", () => {
     }
   });
 
-  async function newServer(homeDir?: string): Promise<{ app: FastifyInstance; homeDir: string }> {
+  async function newServer(
+    homeDir?: string,
+  ): Promise<{ app: FastifyInstance; homeDir: string; inject: Inject }> {
     let dir = homeDir;
     if (dir === undefined) {
       const home = await makeTmpHome();
@@ -42,24 +45,24 @@ describe("scan + inventory + project APIs", () => {
     }
     const app = await buildServer({ context: createAppContext({ homeDir: dir }) });
     servers.push(app);
-    return { app, homeDir: dir };
+    return { app, homeDir: dir, inject: await authedInject(app) };
   }
 
   it("serves empty inventory and 404 current scan before the first run", async () => {
-    const { app } = await newServer();
+    const { inject } = await newServer();
 
-    const current = await app.inject({ method: "GET", url: "/api/v1/scans/current" });
+    const current = await inject({ method: "GET", url: "/api/v1/scans/current" });
     expect(current.statusCode).toBe(404);
     expect(current.json().error).toBe("no-scan");
 
     const groups = (await (
-      await app.inject({ method: "GET", url: "/api/v1/skill-groups" })
+      await inject({ method: "GET", url: "/api/v1/skill-groups" })
     ).json()) as SkillGroupsResponse;
     expect(groups.scanId).toBeNull();
     expect(groups.groups).toEqual([]);
 
     const problems = (await (
-      await app.inject({ method: "GET", url: "/api/v1/problems" })
+      await inject({ method: "GET", url: "/api/v1/problems" })
     ).json()) as ProblemsResponse;
     expect(problems.scanId).toBeNull();
     expect(problems.summary.total).toBe(0);
@@ -67,32 +70,32 @@ describe("scan + inventory + project APIs", () => {
   });
 
   it("runs a scan and serves groups, variants, instances and details", async () => {
-    const { app, homeDir } = await newServer();
+    const { homeDir, inject } = await newServer();
     await installFixture(homeDir, ".claude/skills", "valid-skill");
     await installFixture(homeDir, ".claude/skills", "invalid-frontmatter");
     await installFixture(homeDir, ".cursor/skills", "duplicate-copy/first/dup-skill");
     await installFixture(homeDir, ".claude/skills", "duplicate-copy/second/dup-skill");
 
-    const scanned = await app.inject({ method: "POST", url: "/api/v1/scans" });
+    const scanned = await inject({ method: "POST", url: "/api/v1/scans", payload: {} });
     expect(scanned.statusCode).toBe(201);
     const { summary } = scanned.json() as ScanResponse;
     expect(summary.stats.instanceCount).toBe(4);
     expect(summary.stats.rootsScanned).toBeGreaterThanOrEqual(2);
 
-    const current = await app.inject({ method: "GET", url: "/api/v1/scans/current" });
+    const current = await inject({ method: "GET", url: "/api/v1/scans/current" });
     expect(current.statusCode).toBe(200);
     expect((current.json() as ScanResponse).summary.scanId).toBe(summary.scanId);
 
-    const byId = await app.inject({ method: "GET", url: `/api/v1/scans/${summary.scanId}` });
+    const byId = await inject({ method: "GET", url: `/api/v1/scans/${summary.scanId}` });
     expect(byId.statusCode).toBe(200);
-    const unknownScan = await app.inject({
+    const unknownScan = await inject({
       method: "GET",
       url: "/api/v1/scans/20260101T000000000Z-abcdef",
     });
     expect(unknownScan.statusCode).toBe(404);
 
     const groups = (await (
-      await app.inject({ method: "GET", url: "/api/v1/skill-groups" })
+      await inject({ method: "GET", url: "/api/v1/skill-groups" })
     ).json()) as SkillGroupsResponse;
     expect(groups.scanId).toBe(summary.scanId);
     expect(groups.groups.map((group) => group.normalizedName).sort()).toEqual([
@@ -102,27 +105,27 @@ describe("scan + inventory + project APIs", () => {
     ]);
 
     const variants = (await (
-      await app.inject({ method: "GET", url: "/api/v1/skill-variants" })
+      await inject({ method: "GET", url: "/api/v1/skill-variants" })
     ).json()) as SkillVariantsResponse;
     expect(variants.variants).toHaveLength(3);
     const dupVariant = variants.variants.find((variant) => variant.name === "dup-skill");
     expect(dupVariant?.instanceIds).toHaveLength(2);
 
-    const variantDetail = await app.inject({
+    const variantDetail = await inject({
       method: "GET",
       url: `/api/v1/skill-variants/${dupVariant?.id}`,
     });
     expect(variantDetail.statusCode).toBe(200);
     expect(variantDetail.json().instances).toHaveLength(2);
-    expect((await app.inject({ method: "GET", url: "/api/v1/skill-variants/nope" })).statusCode).toBe(404);
+    expect((await inject({ method: "GET", url: "/api/v1/skill-variants/nope" })).statusCode).toBe(404);
 
     const instances = (await (
-      await app.inject({ method: "GET", url: "/api/v1/instances" })
+      await inject({ method: "GET", url: "/api/v1/instances" })
     ).json()) as InstancesResponse;
     expect(instances.instances).toHaveLength(4);
 
     const problems = (await (
-      await app.inject({ method: "GET", url: "/api/v1/problems" })
+      await inject({ method: "GET", url: "/api/v1/problems" })
     ).json()) as ProblemsResponse;
     expect(problems.scanId).toBe(summary.scanId);
     expect(problems.summary.total).toBe(3);
@@ -139,7 +142,7 @@ describe("scan + inventory + project APIs", () => {
     const validInstance = instances.instances.find((instance) =>
       instance.lexicalPath.endsWith("valid-skill"),
     );
-    const detail = await app.inject({
+    const detail = await inject({
       method: "GET",
       url: `/api/v1/instances/${validInstance?.id}`,
     });
@@ -148,7 +151,7 @@ describe("scan + inventory + project APIs", () => {
     expect(detailBody.variant?.name).toBe("valid-skill");
     expect(detailBody.observations.map((obs) => obs.platformId)).toEqual(["claude-code"]);
 
-    const skillMd = await app.inject({
+    const skillMd = await inject({
       method: "GET",
       url: `/api/v1/instances/${validInstance?.id}/skill-md`,
     });
@@ -157,7 +160,7 @@ describe("scan + inventory + project APIs", () => {
     expect(skillMdBody.content).toContain("name: valid-skill");
     expect(skillMdBody.truncated).toBe(false);
 
-    const tree = await app.inject({
+    const tree = await inject({
       method: "GET",
       url: `/api/v1/instances/${validInstance?.id}/tree`,
     });
@@ -166,41 +169,41 @@ describe("scan + inventory + project APIs", () => {
     expect(treeBody.entries.map((entry) => entry.path)).toContain("scripts/run.sh");
 
     expect(
-      (await app.inject({ method: "GET", url: "/api/v1/instances/nope" })).statusCode,
+      (await inject({ method: "GET", url: "/api/v1/instances/nope" })).statusCode,
     ).toBe(404);
   });
 
   it("restores the last snapshot after a restart without rescanning", async () => {
-    const { app, homeDir } = await newServer();
+    const { homeDir, inject } = await newServer();
     await installFixture(homeDir, ".claude/skills", "valid-skill");
-    const scanned = await app.inject({ method: "POST", url: "/api/v1/scans" });
+    const scanned = await inject({ method: "POST", url: "/api/v1/scans", payload: {} });
     const { summary } = scanned.json() as ScanResponse;
 
-    const { app: restarted } = await newServer(homeDir);
-    const current = await restarted.inject({ method: "GET", url: "/api/v1/scans/current" });
+    const { inject: restartedInject } = await newServer(homeDir);
+    const current = await restartedInject({ method: "GET", url: "/api/v1/scans/current" });
     expect(current.statusCode).toBe(200);
     expect((current.json() as ScanResponse).summary.scanId).toBe(summary.scanId);
 
     const instances = (await (
-      await restarted.inject({ method: "GET", url: "/api/v1/instances" })
+      await restartedInject({ method: "GET", url: "/api/v1/instances" })
     ).json()) as InstancesResponse;
     expect(instances.instances).toHaveLength(1);
   });
 
   it("manages projects over the API and scans them", async () => {
-    const { app, homeDir } = await newServer();
+    const { homeDir, inject } = await newServer();
     const projectDir = await makeDir(homeDir, "work/acme");
     await installFixture(homeDir, "work/acme/.claude/skills", "valid-skill", "proj-skill");
 
     // Validation errors first.
     expect(
       (
-        await app.inject({ method: "POST", url: "/api/v1/projects", payload: { path: "rel" } })
+        await inject({ method: "POST", url: "/api/v1/projects", payload: { path: "rel" } })
       ).statusCode,
     ).toBe(400);
     expect(
       (
-        await app.inject({
+        await inject({
           method: "POST",
           url: "/api/v1/projects",
           payload: { path: path.join(homeDir, "does-not-exist") },
@@ -208,7 +211,7 @@ describe("scan + inventory + project APIs", () => {
       ).statusCode,
     ).toBe(400);
 
-    const created = await app.inject({
+    const created = await inject({
       method: "POST",
       url: "/api/v1/projects",
       payload: { path: projectDir },
@@ -216,7 +219,7 @@ describe("scan + inventory + project APIs", () => {
     expect(created.statusCode).toBe(201);
     const projectId = created.json().project.id as string;
 
-    const duplicate = await app.inject({
+    const duplicate = await inject({
       method: "POST",
       url: "/api/v1/projects",
       payload: { path: projectDir },
@@ -224,40 +227,41 @@ describe("scan + inventory + project APIs", () => {
     expect(duplicate.statusCode).toBe(409);
 
     const listed = (await (
-      await app.inject({ method: "GET", url: "/api/v1/projects" })
+      await inject({ method: "GET", url: "/api/v1/projects" })
     ).json()) as ProjectsResponse;
     expect(listed.projects).toHaveLength(1);
     expect(listed.projects[0]?.exists).toBe(true);
 
     // Scan picks the project up; instances carry the project id.
-    await app.inject({ method: "POST", url: "/api/v1/scans" });
+    await inject({ method: "POST", url: "/api/v1/scans", payload: {} });
     const instances = (await (
-      await app.inject({ method: "GET", url: "/api/v1/instances" })
+      await inject({ method: "GET", url: "/api/v1/instances" })
     ).json()) as InstancesResponse;
     const projInstance = instances.instances.find((i) => i.lexicalPath.endsWith("proj-skill"));
     expect(projInstance?.scope).toBe("project");
     expect(projInstance?.projectId).toBe(projectId);
 
     // Projects persist across restarts.
-    const { app: restarted } = await newServer(homeDir);
+    const { inject: restartedInject } = await newServer(homeDir);
     const relisted = (await (
-      await restarted.inject({ method: "GET", url: "/api/v1/projects" })
+      await restartedInject({ method: "GET", url: "/api/v1/projects" })
     ).json()) as ProjectsResponse;
     expect(relisted.projects).toHaveLength(1);
 
     // Removing the project drops its instances on the next scan.
-    const deleted = await restarted.inject({
+    const deleted = await restartedInject({
       method: "DELETE",
       url: `/api/v1/projects/${projectId}`,
+      payload: {},
     });
     expect(deleted.statusCode).toBe(204);
     expect(
-      (await restarted.inject({ method: "DELETE", url: `/api/v1/projects/${projectId}` }))
+      (await restartedInject({ method: "DELETE", url: `/api/v1/projects/${projectId}`, payload: {} }))
         .statusCode,
     ).toBe(404);
-    await restarted.inject({ method: "POST", url: "/api/v1/scans" });
+    await restartedInject({ method: "POST", url: "/api/v1/scans" });
     const afterRemove = (await (
-      await restarted.inject({ method: "GET", url: "/api/v1/instances" })
+      await restartedInject({ method: "GET", url: "/api/v1/instances" })
     ).json()) as InstancesResponse;
     expect(afterRemove.instances.some((i) => i.lexicalPath.endsWith("proj-skill"))).toBe(false);
   });
@@ -265,12 +269,12 @@ describe("scan + inventory + project APIs", () => {
   it.skipIf(!isPosix)(
     "refuses to serve SKILL.md whose real path escaped the approved roots",
     async () => {
-      const { app, homeDir } = await newServer();
+      const { homeDir, inject } = await newServer();
       const skillDir = await installFixture(homeDir, ".claude/skills", "valid-skill");
-      await app.inject({ method: "POST", url: "/api/v1/scans" });
+      await inject({ method: "POST", url: "/api/v1/scans", payload: {} });
 
       const instances = (await (
-        await app.inject({ method: "GET", url: "/api/v1/instances" })
+        await inject({ method: "GET", url: "/api/v1/instances" })
       ).json()) as InstancesResponse;
       const instanceId = instances.instances[0]?.id;
 
@@ -280,7 +284,7 @@ describe("scan + inventory + project APIs", () => {
       await fs.rm(skillMdPath);
       await fs.symlink("/etc/hosts", skillMdPath);
 
-      const response = await app.inject({
+      const response = await inject({
         method: "GET",
         url: `/api/v1/instances/${instanceId}/skill-md`,
       });
@@ -289,7 +293,7 @@ describe("scan + inventory + project APIs", () => {
 
       // A deleted file is reported as gone, not as an error.
       await fs.rm(skillMdPath);
-      const missing = await app.inject({
+      const missing = await inject({
         method: "GET",
         url: `/api/v1/instances/${instanceId}/skill-md`,
       });

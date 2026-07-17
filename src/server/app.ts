@@ -12,6 +12,8 @@ import { PromptHistoryStore } from "../core/storage/prompt-history.js";
 import { findPackageRoot } from "../core/packaging/package-root.js";
 import type { AppContext } from "../core/storage/app-context.js";
 import { registerLocalOnlyGuard } from "./security/local-only.js";
+import { registerSessionGate } from "./security/session-gate.js";
+import { SessionManager, type SessionManagerOptions } from "./security/sessions.js";
 import { registerPlatformRoutes } from "./routes/platforms.js";
 import { registerCustomPlatformRoutes } from "./routes/custom-platforms.js";
 import { registerScanRoutes } from "./routes/scans.js";
@@ -31,11 +33,33 @@ export interface BuildServerOptions {
   serveStatic?: boolean;
   /** Debounced automatic rescans for existing roots (`start --watch`). */
   autoWatch?: boolean;
+  security?: {
+    /**
+     * Exact origins this instance serves (Phase 6 §3.2). The CLI passes the
+     * chosen port's loopback origins; dev adds the Vite origin. Default is
+     * an empty allowlist: only Origin-less (non-browser) requests pass.
+     */
+    allowedOrigins?: readonly string[];
+    /** Session/bootstrap TTL overrides for tests. */
+    sessions?: SessionManagerOptions;
+  };
+}
+
+declare module "fastify" {
+  interface FastifyInstance {
+    /** Bootstrap/session state for the CLI and dev entrypoints. */
+    sessions: SessionManager;
+    /** Direct scan access for the CLI's initial scan (bypasses no guards — it is not HTTP). */
+    scanService: ScanService;
+  }
 }
 
 export async function buildServer(opts: BuildServerOptions): Promise<FastifyInstance> {
   const app = fastify({ logger: opts.logger ?? false });
-  registerLocalOnlyGuard(app);
+  registerLocalOnlyGuard(app, { allowedOrigins: opts.security?.allowedOrigins ?? [] });
+  const sessions = new SessionManager(opts.security?.sessions);
+  app.decorate("sessions", sessions);
+  registerSessionGate(app, sessions);
 
   const customStore = new CustomPlatformStore(opts.context.customPlatformsFile);
   const loaded = await customStore.load();
@@ -73,6 +97,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
   });
   // Serve the last persisted snapshot right away after a restart (plan §19).
   await scans.init();
+  app.decorate("scanService", scans);
 
   let autoRescan: AutoRescanController | null = null;
   let unsubscribeAutoRescan: (() => void) | null = null;

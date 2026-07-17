@@ -5,6 +5,7 @@ import type { FastifyInstance } from "fastify";
 import { buildServer } from "../../src/server/app.js";
 import { createAppContext } from "../../src/core/storage/app-context.js";
 import type { PlatformsResponse } from "../../src/shared/contracts/platforms.js";
+import { authedInject, type Inject } from "../helpers/session.js";
 import { makeTmpHome, type TmpHome } from "../helpers/tmp-home.js";
 
 describe("platform API", () => {
@@ -20,7 +21,9 @@ describe("platform API", () => {
     }
   });
 
-  async function newServer(homeDir?: string): Promise<{ app: FastifyInstance; homeDir: string }> {
+  async function newServer(
+    homeDir?: string,
+  ): Promise<{ app: FastifyInstance; homeDir: string; inject: Inject }> {
     let dir = homeDir;
     if (dir === undefined) {
       const home = await makeTmpHome();
@@ -29,7 +32,7 @@ describe("platform API", () => {
     }
     const app = await buildServer({ context: createAppContext({ homeDir: dir }) });
     servers.push(app);
-    return { app, homeDir: dir };
+    return { app, homeDir: dir, inject: await authedInject(app) };
   }
 
   const customBody = {
@@ -49,8 +52,8 @@ describe("platform API", () => {
   });
 
   it("lists all 59 builtin platforms; missing paths are statuses, not errors", async () => {
-    const { app } = await newServer();
-    const response = await app.inject({ method: "GET", url: "/api/v1/platforms" });
+    const { inject } = await newServer();
+    const response = await inject({ method: "GET", url: "/api/v1/platforms" });
     expect(response.statusCode).toBe(200);
     const body = response.json() as PlatformsResponse;
     expect(body.platforms).toHaveLength(59);
@@ -64,19 +67,19 @@ describe("platform API", () => {
   });
 
   it("returns platform details and 404 for unknown platforms", async () => {
-    const { app } = await newServer();
-    const found = await app.inject({ method: "GET", url: "/api/v1/platforms/claude-code" });
+    const { inject } = await newServer();
+    const found = await inject({ method: "GET", url: "/api/v1/platforms/claude-code" });
     expect(found.statusCode).toBe(200);
     expect(found.json().platform.displayName).toBe("Claude Code");
 
-    const missing = await app.inject({ method: "GET", url: "/api/v1/platforms/does-not-exist" });
+    const missing = await inject({ method: "GET", url: "/api/v1/platforms/does-not-exist" });
     expect(missing.statusCode).toBe(404);
   });
 
   it("creates, persists, updates and deletes a custom platform across restarts", async () => {
-    const { app, homeDir } = await newServer();
+    const { homeDir, inject } = await newServer();
 
-    const created = await app.inject({
+    const created = await inject({
       method: "POST",
       url: "/api/v1/custom-platforms",
       payload: customBody,
@@ -85,7 +88,7 @@ describe("platform API", () => {
     expect(created.json().platform.category).toBe("custom");
 
     const afterCreate = (await (
-      await app.inject({ method: "GET", url: "/api/v1/platforms" })
+      await inject({ method: "GET", url: "/api/v1/platforms" })
     ).json()) as PlatformsResponse;
     expect(afterCreate.platforms).toHaveLength(60);
 
@@ -95,14 +98,14 @@ describe("platform API", () => {
     expect(stored.platforms).toHaveLength(1);
 
     // "Restart": a brand-new server over the same home sees the custom platform.
-    const { app: restarted } = await newServer(homeDir);
+    const { inject: restartedInject } = await newServer(homeDir);
     const afterRestart = (await (
-      await restarted.inject({ method: "GET", url: "/api/v1/platforms" })
+      await restartedInject({ method: "GET", url: "/api/v1/platforms" })
     ).json()) as PlatformsResponse;
     expect(afterRestart.platforms).toHaveLength(60);
     expect(afterRestart.platforms.some((p) => p.id === "my-agent")).toBe(true);
 
-    const patched = await restarted.inject({
+    const patched = await restartedInject({
       method: "PATCH",
       url: "/api/v1/custom-platforms/my-agent",
       payload: { displayName: "Renamed Agent" },
@@ -110,23 +113,24 @@ describe("platform API", () => {
     expect(patched.statusCode).toBe(200);
     expect(patched.json().platform.displayName).toBe("Renamed Agent");
 
-    const deleted = await restarted.inject({
+    const deleted = await restartedInject({
       method: "DELETE",
       url: "/api/v1/custom-platforms/my-agent",
+      payload: {},
     });
     expect(deleted.statusCode).toBe(204);
 
     // And the deletion also survives a restart.
-    const { app: third } = await newServer(homeDir);
+    const { inject: thirdInject } = await newServer(homeDir);
     const afterDelete = (await (
-      await third.inject({ method: "GET", url: "/api/v1/platforms" })
+      await thirdInject({ method: "GET", url: "/api/v1/platforms" })
     ).json()) as PlatformsResponse;
     expect(afterDelete.platforms).toHaveLength(59);
   });
 
   it("rejects invalid bodies with 400 and validation details", async () => {
-    const { app } = await newServer();
-    const response = await app.inject({
+    const { inject } = await newServer();
+    const response = await inject({
       method: "POST",
       url: "/api/v1/custom-platforms",
       payload: {
@@ -140,17 +144,17 @@ describe("platform API", () => {
   });
 
   it("rejects duplicate and builtin-colliding ids with 409", async () => {
-    const { app } = await newServer();
-    await app.inject({ method: "POST", url: "/api/v1/custom-platforms", payload: customBody });
+    const { inject } = await newServer();
+    await inject({ method: "POST", url: "/api/v1/custom-platforms", payload: customBody });
 
-    const duplicate = await app.inject({
+    const duplicate = await inject({
       method: "POST",
       url: "/api/v1/custom-platforms",
       payload: customBody,
     });
     expect(duplicate.statusCode).toBe(409);
 
-    const builtinCollision = await app.inject({
+    const builtinCollision = await inject({
       method: "POST",
       url: "/api/v1/custom-platforms",
       payload: { ...customBody, id: "claude-code" },
@@ -159,22 +163,23 @@ describe("platform API", () => {
   });
 
   it("refuses to modify or delete builtin platforms", async () => {
-    const { app } = await newServer();
-    const patched = await app.inject({
+    const { inject } = await newServer();
+    const patched = await inject({
       method: "PATCH",
       url: "/api/v1/custom-platforms/claude-code",
       payload: { displayName: "nope" },
     });
     expect(patched.statusCode).toBe(403);
 
-    const deleted = await app.inject({
+    const deleted = await inject({
       method: "DELETE",
       url: "/api/v1/custom-platforms/claude-code",
+      payload: {},
     });
     expect(deleted.statusCode).toBe(403);
 
     const list = (await (
-      await app.inject({ method: "GET", url: "/api/v1/platforms" })
+      await inject({ method: "GET", url: "/api/v1/platforms" })
     ).json()) as PlatformsResponse;
     expect(list.platforms).toHaveLength(59);
   });

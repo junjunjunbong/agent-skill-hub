@@ -12,7 +12,8 @@ import { CustomPlatformStore } from "../core/storage/custom-platform-store.js";
 import { createAppContext } from "../core/storage/app-context.js";
 import { findPackageRoot } from "../core/packaging/package-root.js";
 import { buildServer, listenLocalOnly, LOOPBACK_HOST } from "../server/app.js";
-import type { ScanResponse } from "../shared/contracts/scans.js";
+import { loopbackOrigins } from "../server/security/local-only.js";
+import { BOOTSTRAP_FRAGMENT_PARAM } from "../server/security/sessions.js";
 import { findAvailablePort } from "./find-port.js";
 import { openBrowser } from "./open-browser.js";
 
@@ -109,13 +110,16 @@ async function runStart(argv: string[]): Promise<void> {
   }
 
   const context = createAppContext({ homeDir: values.home });
+  // Phase 6 §3.2: pick the port first so the server can be configured with
+  // its exact production origin instead of trusting every localhost port.
+  const chosenPort = await findAvailablePort(port, LOOPBACK_HOST);
   const app = await buildServer({
     context,
     logger: false,
     serveStatic: true,
     autoWatch: values.watch,
+    security: { allowedOrigins: loopbackOrigins(chosenPort) },
   });
-  const chosenPort = await findAvailablePort(port, LOOPBACK_HOST);
   const address = await listenLocalOnly(app, chosenPort);
   if (chosenPort !== port) {
     console.log(`port ${port} is busy; using ${chosenPort} instead`);
@@ -133,25 +137,30 @@ async function runStart(argv: string[]): Promise<void> {
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 
+  // Phase 6 §3.1: the single-use bootstrap token travels in the URL fragment,
+  // which never appears in HTTP requests or server logs. It is either handed
+  // to the browser or, with --no-open, printed exactly once.
+  const bootstrapUrl = `${address}/#${BOOTSTRAP_FRAGMENT_PARAM}=${app.sessions.bootstrapToken}`;
   if (values.open) {
-    openBrowser(address);
+    console.log("opening the browser with a one-time session link...");
+    console.log("(if no browser opens, restart with --no-open to print the link instead)");
+    openBrowser(bootstrapUrl);
+  } else {
+    console.log("open this one-time link to start your session (valid ~15 minutes):");
+    console.log(`  ${bootstrapUrl}`);
   }
 
   // Initial scan (plan §12.3): kicked off in the background so the UI is
-  // reachable immediately; results land in the snapshot when done.
+  // reachable immediately; results land in the snapshot when done. This is a
+  // direct service call — HTTP scans require the browser session.
   console.log("running initial scan...");
-  void app
-    .inject({ method: "POST", url: "/api/v1/scans" })
-    .then((response) => {
-      if (response.statusCode === 201) {
-        const { summary } = response.json() as ScanResponse;
-        console.log(
-          `initial scan done: ${summary.stats.instanceCount} instances across ` +
-            `${summary.stats.rootsScanned} roots (${summary.stats.durationMs}ms)`,
-        );
-      } else {
-        console.error(`initial scan failed with status ${response.statusCode}`);
-      }
+  void app.scanService
+    .scan()
+    .then((snapshot) => {
+      console.log(
+        `initial scan done: ${snapshot.stats.instanceCount} instances across ` +
+          `${snapshot.stats.rootsScanned} roots (${snapshot.stats.durationMs}ms)`,
+      );
     })
     .catch((error: unknown) => {
       console.error("initial scan failed:", error);

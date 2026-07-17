@@ -10,6 +10,7 @@ import type {
   SnapshotDiffResponse,
 } from "../../src/shared/contracts/changes.js";
 import type { ScanResponse } from "../../src/shared/contracts/scans.js";
+import { authedInject, type Inject } from "../helpers/session.js";
 import { installFixture, makeBrokenSymlink } from "../helpers/skill-fixtures.js";
 import { makeTmpHome, type TmpHome } from "../helpers/tmp-home.js";
 
@@ -28,37 +29,37 @@ describe("snapshot history + changes APIs", () => {
     }
   });
 
-  async function setup(): Promise<{ app: FastifyInstance; homeDir: string }> {
+  async function setup(): Promise<{ app: FastifyInstance; homeDir: string; inject: Inject }> {
     const home = await makeTmpHome();
     homes.push(home);
     const app = await buildServer({ context: createAppContext({ homeDir: home.homeDir }) });
     servers.push(app);
-    return { app, homeDir: home.homeDir };
+    return { app, homeDir: home.homeDir, inject: await authedInject(app) };
   }
 
-  async function scan(app: FastifyInstance): Promise<string> {
-    const response = await app.inject({ method: "POST", url: "/api/v1/scans" });
+  async function scan(inject: Inject): Promise<string> {
+    const response = await inject({ method: "POST", url: "/api/v1/scans", payload: {} });
     expect(response.statusCode).toBe(201);
     return (response.json() as ScanResponse).summary.scanId;
   }
 
   it("serves an empty history and no default comparison before two scans", async () => {
-    const { app } = await setup();
+    const { inject } = await setup();
     const history = (await (
-      await app.inject({ method: "GET", url: "/api/v1/scans" })
+      await inject({ method: "GET", url: "/api/v1/scans" })
     ).json()) as ScanHistoryResponse;
     expect(history).toEqual({ currentScanId: null, scans: [] });
 
     const changes = (await (
-      await app.inject({ method: "GET", url: "/api/v1/changes" })
+      await inject({ method: "GET", url: "/api/v1/changes" })
     ).json()) as ChangesResponse;
     expect(changes.diff).toBeNull();
-    expect((await app.inject({ method: "GET", url: "/api/v1/changes?from=only" })).statusCode).toBe(
+    expect((await inject({ method: "GET", url: "/api/v1/changes?from=only" })).statusCode).toBe(
       400,
     );
     expect(
       (
-        await app.inject({
+        await inject({
           method: "GET",
           url: "/api/v1/scans/20260717T000000000Z-aaaaaa/diff/20260717T000000000Z-bbbbbb",
         })
@@ -67,23 +68,23 @@ describe("snapshot history + changes APIs", () => {
   });
 
   it("lists history and reports modified plus high-confidence moved instances", async () => {
-    const { app, homeDir } = await setup();
+    const { homeDir, inject } = await setup();
     const modifyDir = await installFixture(homeDir, ".claude/skills", "valid-skill", "modify-me");
     const moveDir = await installFixture(homeDir, ".claude/skills", "valid-skill", "move-me");
-    const firstId = await scan(app);
+    const firstId = await scan(inject);
 
     await fs.appendFile(path.join(modifyDir, "SKILL.md"), "\nModified body.\n", "utf8");
     await fs.rename(moveDir, path.join(path.dirname(moveDir), "moved-skill"));
-    const secondId = await scan(app);
+    const secondId = await scan(inject);
 
     const history = (await (
-      await app.inject({ method: "GET", url: "/api/v1/scans" })
+      await inject({ method: "GET", url: "/api/v1/scans" })
     ).json()) as ScanHistoryResponse;
     expect(history.currentScanId).toBe(secondId);
     expect(history.scans.map((entry) => entry.scanId)).toEqual([secondId, firstId]);
     expect(history.scans.map((entry) => entry.isCurrent)).toEqual([true, false]);
 
-    const explicit = await app.inject({
+    const explicit = await inject({
       method: "GET",
       url: `/api/v1/scans/${firstId}/diff/${secondId}`,
     });
@@ -107,13 +108,13 @@ describe("snapshot history + changes APIs", () => {
     expect(diff.removed).toEqual([]);
 
     const latest = (await (
-      await app.inject({ method: "GET", url: "/api/v1/changes" })
+      await inject({ method: "GET", url: "/api/v1/changes" })
     ).json()) as ChangesResponse;
     expect(latest.diff?.base.scanId).toBe(firstId);
     expect(latest.diff?.target.scanId).toBe(secondId);
 
     const selected = (await (
-      await app.inject({
+      await inject({
         method: "GET",
         url: `/api/v1/changes?from=${firstId}&to=${secondId}`,
       })
@@ -124,14 +125,14 @@ describe("snapshot history + changes APIs", () => {
   it.skipIf(!isPosix)(
     "shows a new broken link problem and later shows it as resolved",
     async () => {
-      const { app, homeDir } = await setup();
-      const cleanId = await scan(app);
+      const { homeDir, inject } = await setup();
+      const cleanId = await scan(inject);
       const brokenPath = await makeBrokenSymlink(homeDir, ".claude/skills", "broken-added");
-      const brokenId = await scan(app);
+      const brokenId = await scan(inject);
 
       const introduced = (
         (
-          await app.inject({
+          await inject({
             method: "GET",
             url: `/api/v1/scans/${cleanId}/diff/${brokenId}`,
           })
@@ -148,10 +149,10 @@ describe("snapshot history + changes APIs", () => {
       ]);
 
       await fs.rm(brokenPath);
-      const fixedId = await scan(app);
+      const fixedId = await scan(inject);
       const resolved = (
         (
-          await app.inject({
+          await inject({
             method: "GET",
             url: `/api/v1/scans/${brokenId}/diff/${fixedId}`,
           })

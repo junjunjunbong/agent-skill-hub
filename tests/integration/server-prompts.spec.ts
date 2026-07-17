@@ -9,6 +9,7 @@ import type {
   PromptTemplatesResponse,
 } from "../../src/shared/contracts/prompts.js";
 import type { InstancesResponse, SkillVariantsResponse } from "../../src/shared/contracts/scans.js";
+import { authedInject } from "../helpers/session.js";
 import { installFixture } from "../helpers/skill-fixtures.js";
 import { makeTmpHome, type TmpHome } from "../helpers/tmp-home.js";
 
@@ -28,20 +29,21 @@ describe("Prompt Center API", () => {
     const context = createAppContext({ homeDir: home.homeDir });
     const app = await buildServer({ context });
     servers.push(app);
-    await app.inject({ method: "POST", url: "/api/v1/scans" });
+    const inject = await authedInject(app);
+    await inject({ method: "POST", url: "/api/v1/scans", payload: {} });
     const variants = (await (
-      await app.inject({ method: "GET", url: "/api/v1/skill-variants" })
+      await inject({ method: "GET", url: "/api/v1/skill-variants" })
     ).json()) as SkillVariantsResponse;
     const instances = (await (
-      await app.inject({ method: "GET", url: "/api/v1/instances" })
+      await inject({ method: "GET", url: "/api/v1/instances" })
     ).json()) as InstancesResponse;
-    return { app, context, variant: variants.variants[0]!, instance: instances.instances[0]! };
+    return { inject, context, variant: variants.variants[0]!, instance: instances.instances[0]! };
   }
 
   it("lists all seven templates and validates prompt requests", async () => {
-    const { app, variant, instance } = await setup();
+    const { inject, variant, instance } = await setup();
     const templates = (await (
-      await app.inject({ method: "GET", url: "/api/v1/prompt-templates" })
+      await inject({ method: "GET", url: "/api/v1/prompt-templates" })
     ).json()) as PromptTemplatesResponse;
     expect(templates.templates.map((template) => template.action)).toEqual([
       "inspect",
@@ -53,7 +55,7 @@ describe("Prompt Center API", () => {
       "repair-link",
     ]);
 
-    const missingInstruction = await app.inject({
+    const missingInstruction = await inject({
       method: "POST",
       url: "/api/v1/prompts/preview",
       payload: {
@@ -67,7 +69,7 @@ describe("Prompt Center API", () => {
     expect(missingInstruction.statusCode).toBe(400);
     expect(missingInstruction.json().error).toBe("invalid-prompt-request");
 
-    const unknown = await app.inject({
+    const unknown = await inject({
       method: "POST",
       url: "/api/v1/prompts/preview",
       payload: {
@@ -83,8 +85,8 @@ describe("Prompt Center API", () => {
   });
 
   it("grounds a high-risk shared-root delete prompt and stores metadata only", async () => {
-    const { app, context, variant, instance } = await setup();
-    const response = await app.inject({
+    const { inject, context, variant, instance } = await setup();
+    const response = await inject({
       method: "POST",
       url: "/api/v1/prompts/preview",
       payload: {
@@ -110,7 +112,7 @@ describe("Prompt Center API", () => {
     expect(body.generated.prompt).toContain("SECRET-INSTRUCTION-MUST-NOT-BE-STORED");
 
     const history = (await (
-      await app.inject({ method: "GET", url: "/api/v1/prompts/history" })
+      await inject({ method: "GET", url: "/api/v1/prompts/history" })
     ).json()) as PromptHistoryResponse;
     expect(history.entries).toHaveLength(1);
     expect(history.entries[0]).toMatchObject({
@@ -126,8 +128,8 @@ describe("Prompt Center API", () => {
   });
 
   it("does not save history unless explicitly requested", async () => {
-    const { app, variant, instance } = await setup();
-    const response = await app.inject({
+    const { inject, variant, instance } = await setup();
+    const response = await inject({
       method: "POST",
       url: "/api/v1/prompts/preview",
       payload: {
@@ -140,7 +142,7 @@ describe("Prompt Center API", () => {
     });
     expect((response.json() as PromptPreviewResponse).historyEntryId).toBeNull();
     const history = (await (
-      await app.inject({ method: "GET", url: "/api/v1/prompts/history" })
+      await inject({ method: "GET", url: "/api/v1/prompts/history" })
     ).json()) as PromptHistoryResponse;
     expect(history.entries).toEqual([]);
   });

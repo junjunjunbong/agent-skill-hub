@@ -1,4 +1,4 @@
-# Architecture (Phase 0–3)
+# Architecture (Phase 0–4)
 
 ## Layout
 
@@ -14,6 +14,8 @@ src/
 │   │                       manifest collection, parse/hash cache, runScan()
 │   ├── identity/           name normalization + Group/Variant/Instance/
 │   │                       Observation assembly (plan §7 id rules)
+│   ├── health/             canonical H001-H015 evaluation + Problems feed
+│   ├── diff/               snapshot comparison and conservative move inference
 │   ├── snapshots/          versioned JSON snapshot store (current + history)
 │   ├── storage/            app context ($HOME/.agent-skill-hub), custom
 │   │                       platform store, config store, projects manager
@@ -155,15 +157,59 @@ src/
   wide data grids scroll inside their own container, all active navigation
   entries are links, filters are labelled, and state badges always carry text.
 
+### Diagnostics and snapshot changes (Phase 4)
+
+- **Health rules are one canonical registry**: `shared/health-rules.ts`
+  defines H001–H015 titles, severities, and issue codes. `core/health/evaluate.ts`
+  evaluates graph-wide checks after identity assembly; scan-time operational
+  failures remain visible beside them. The Problems projection uses stable
+  occurrence ids based on `(target, rule)` so wording changes do not create
+  false new problems.
+- **History is bounded and crash-consistent**: every scan is atomically written
+  to `snapshots/history/<scanId>.json` before `current.json` is published, then
+  pruned to the newest 20. A current snapshot therefore always has a history
+  entry available to the comparison API.
+- **Diff is instance-centric but graph-aware**: stable instance ids detect
+  in-place modifications; SKILL.md hash, manifest/mtime/size, link target,
+  scope, and permission fields explain what changed. A one-to-one identical
+  variant at a new path is a high-confidence move. A unique same-group pair is
+  a medium-confidence moved-and-modified estimate; ambiguous duplicate sets
+  remain explicit add/remove entries instead of being guessed.
+- **Problems follow detected moves**: canonical issues are compared after the
+  old instance id is mapped to the moved target id. Moving a still-broken item
+  does not falsely report both a resolved and a newly introduced problem.
+- **Every planned change category is explicit**: added, removed, modified, and
+  moved instances; added/removed symlink or junction entries; new/resolved
+  problems; and platform visibility changes. `GET /api/v1/scans` lists compact
+  history metadata, `GET /api/v1/scans/:from/diff/:to` compares an explicit
+  pair, and `GET /api/v1/changes` defaults to the newest two snapshots (or
+  accepts validated `from` + `to` scan ids).
+- **Changes is the history and comparison workspace**: `#/changes` shows the
+  bounded timeline, base/target selectors, category summaries, search,
+  virtualized before/after rows, current-instance links, empty/error states,
+  and client-side JSON export. Historical targets deliberately do not link to
+  current-only instance detail endpoints.
+- **Rescans expose progress and can be automatic**: all Rescan buttons show a
+  live elapsed state while the normal serialized scan runs. `start --watch`
+  optionally watches the currently scanned roots recursively, debounces an
+  event burst for 500ms, and triggers the same full scan with hash-cache reuse.
+  File events never mutate inventory directly; the resulting snapshot remains
+  the only source of truth. Watch setup is best-effort per root and closes with
+  the server.
+- **Diagnostics milestone version**: the package and UI identify the completed
+  Phase 4 surface as `0.2.0-dev.0`, corresponding to plan §20 v0.2 Diagnostics.
+
 ## Testing
 
 - `tests/unit/` — registry data, path expansion, root status, scan-plan
   merging, SKILL.md parser, walker behaviors (depth, exclusions, cycles,
   broken/external links, unreadable dirs), identity assembly, parse/hash
-  cache, config store + projects manager, snapshot store.
+  cache, config store + projects manager, snapshot store, H001–H015 rules,
+  complete snapshot diff categories, and automatic-rescan debounce behavior.
 - `tests/integration/` — Fastify API via `inject()` on throwaway homes
   (platform CRUD, scans, inventory, projects, restart persistence,
-  skill-md boundary enforcement), full-fixture `runScan()` runs asserting
+  skill-md boundary enforcement, history/diff endpoints, move inference,
+  broken-link problem introduction/resolution), full-fixture `runScan()` runs asserting
   the Phase 2 exit criteria, and a generated 1,000-skill library.
 - `fixtures/` — committed content fixtures (plan §16); symlink-based and
   large fixtures are generated at test time by
@@ -177,4 +223,6 @@ testing.
 `tests/web/` additionally covers Phase 3 route indexes and deep links,
 combined inventory filters, content-hash joins, 1,000-row sorting and
 virtualization, inert raw HTML in Markdown, frontmatter/body separation, and
-download-link dispatch.
+download-link dispatch. Phase 4 coverage adds Problems routing/filters and the
+Changes history selectors, category/search model, virtualized comparison table,
+and current-instance links.

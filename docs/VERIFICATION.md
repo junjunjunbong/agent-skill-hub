@@ -220,3 +220,78 @@ Additional checks:
   are labelled, and status remains textual rather than color-only.
 - **Browser runtime:** all main routes loaded from the production build with
   the real snapshot and no console warnings or errors.
+
+## Phase 4 — diagnostics and snapshot diff (verified 2026-07-17)
+
+Environment: macOS (darwin arm64), Node v22.22.3, pnpm 10.33.2.
+
+| Command          | Result                                       |
+| ---------------- | -------------------------------------------- |
+| `pnpm lint`      | OK, 0 problems                               |
+| `pnpm typecheck` | OK (node + web + test tsconfigs)             |
+| `pnpm test`      | OK — 25 files, 145 tests passed              |
+| `pnpm build`     | OK — 344 web modules + Node production build |
+
+Exit criteria from plan §17 Phase 4:
+
+1. **Problem fixtures display the exact type and severity.** The canonical
+   H001–H015 registry and graph evaluator are covered by
+   `tests/unit/health-rules.spec.ts`; the Problems projection/API/UI preserve
+   the rule id, canonical severity, message, target, path, and platform set.
+   Operational walker findings stay visible without being mislabeled as a
+   health rule. Actual production UI verification loaded the Problems route
+   without browser warnings or errors.
+2. **A file edit followed by Rescan appears as a variant/instance change.**
+   `tests/integration/server-changes.spec.ts` changes a fixture SKILL.md at the
+   same path, rescans, and asserts one `modified` entry with `skill-md` in its
+   changed-field list. The diff also detects same-size non-SKILL file touches
+   from instance metadata without changing variant identity semantics.
+3. **An instance move is inferred when possible.** The same integration test
+   renames an unchanged fixture directory and receives one high-confidence
+   move with its exact before/after paths, not an add plus remove. Unit tests
+   also cover unique same-group moved-and-modified inference and deliberately
+   leave ambiguous duplicate sets as add/remove instead of guessing.
+4. **New and resolved broken links appear in the diff.** A generated broken
+   symlink scanned after a clean snapshot produces `linksAdded` plus a new
+   H001 problem. Removing it and rescanning produces `linksRemoved` plus a
+   resolved H001 problem. The POSIX integration case exercises both directions
+   through the public explicit-diff endpoint.
+
+Additional checks:
+
+- **Bounded history and publication order:** each scan is atomically saved to
+  `history/<scanId>.json` before `current.json`, then pruned to the newest 20.
+  Unit coverage verifies round-trip, pruning, corruption recovery, and strict
+  scan-id rejection. `GET /api/v1/scans` returns newest-first compact metadata
+  with exactly one current marker; a restart still restores current state.
+- **History/Diff APIs:** both
+  `GET /api/v1/scans/:from/diff/:to` and `GET /api/v1/changes?from=&to=`
+  return the same typed comparison. `GET /api/v1/changes` defaults to the two
+  newest snapshots and returns `diff: null` before two exist. Missing pairs,
+  partial query pairs, and traversal-shaped/unrecognized ids return controlled
+  400/404 responses and never become filesystem paths.
+- **Complete diff surface:** unit tests cover added, removed, modified, moved,
+  symlink added/removed, new/resolved problems, platform visibility, unchanged
+  snapshots, and problem continuity across a moved instance. A still-present
+  H013 that moves no longer appears as both resolved and newly introduced.
+- **Changes UI and export:** the active sidebar route shows up to 20 history
+  entries, base/target selectors, eight composable category summaries, search,
+  a virtualized before/after comparison table, empty/error states, current-only
+  instance detail links, and client-side `Export diff JSON`.
+- **Rescan progress and optional automatic mode:** Rescan buttons disable while
+  scanning, expose an accessible live status, and show elapsed seconds.
+  `start --watch` recursively watches only roots from the latest snapshot,
+  deduplicates them by real path, debounces bursts for 500ms, and runs the same
+  serialized cached scan. Unit tests cover debounce, watcher replacement,
+  failure isolation, and shutdown.
+- **Production watch/browser run:** a throwaway home started at
+  `127.0.0.1:4420` with `--watch`. Renaming `watch-me` to `watched-again`
+  automatically created the fifth retained snapshot (19ms) and the default
+  Changes comparison showed exactly one high-confidence move, zero false
+  new/resolved problems, and a working link to the current instance detail.
+  Category + text filters composed correctly. At the narrow viewport the
+  1,120px comparison table stayed inside a 504px horizontal scroller; browser
+  warning/error logs were empty. The throwaway home was moved to Trash after
+  verification.
+- **Milestone:** package and UI version advanced to `0.2.0-dev.0`, the plan
+  §20 Diagnostics release line.

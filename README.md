@@ -1,16 +1,33 @@
 # Agent Skill Hub
 
+[![npm](https://img.shields.io/npm/v/agent-skill-hub)](https://www.npmjs.com/package/agent-skill-hub)
+[![CI](https://github.com/junjunjunbong/agent-skill-hub/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/junjunjunbong/agent-skill-hub/actions/workflows/ci.yml)
+[![license](https://img.shields.io/npm/l/agent-skill-hub)](LICENSE)
+![node](https://img.shields.io/node/v/agent-skill-hub)
+
 A **localhost-only** web app for browsing every Agent Skill installed on your
 machine and in your projects — per platform, per path, per instance — and for
 generating safe, agent-ready prompts to edit or clean them up.
 
-> Status: **Phases 0–6 are implemented (`0.3.0`).** Inventory, diagnostics,
-> snapshot changes, the read-only Prompt Center, and the Phase 6 security
-> hardening (local sessions, exact origins, CSRF, approved roots, log
-> masking, 3-OS packaging) are in place. See
+Agent Skills (`SKILL.md` directories) accumulate across tools: Claude Code,
+Codex CLI, Cursor, Gemini CLI, shared `~/.agents/skills` directories,
+per-project skill folders, symlinks between all of them. This hub scans those
+locations, deduplicates what is actually the same skill, shows which platform
+sees which copy through which path, flags problems (broken links, duplicate
+conflicts, invalid frontmatter), and generates careful prompts for your
+coding agent when something needs fixing — while itself staying **read-only**
+and fully offline.
+
+> Status: **v0.3.0 is published** — inventory, diagnostics, snapshot
+> changes, the read-only Prompt Center, and the Phase 6 security hardening
+> (local sessions, exact origins, CSRF, approved roots, log masking) are
+> in place, CI-verified on macOS, Linux, and Windows. See the
+> [changelog](CHANGELOG.md),
+> [release notes](https://github.com/junjunjunbong/agent-skill-hub/releases/tag/v0.3.0),
 > [AGENT_SKILL_HUB_DEVELOPMENT_PLAN_KO.md](AGENT_SKILL_HUB_DEVELOPMENT_PLAN_KO.md)
-> for the full plan and [docs/VERIFICATION.md](docs/VERIFICATION.md) for
-> recorded exit-criteria runs.
+> for the full plan, and [docs/VERIFICATION.md](docs/VERIFICATION.md) for
+> recorded exit-criteria runs. Next up (not started): direct, journaled
+> cleanup actions with rollback (Phase 7).
 
 ## Install and first run
 
@@ -78,14 +95,14 @@ memory, by design.
 
 Everything the app writes stays under `$HOME/.agent-skill-hub/`:
 
-| Path                     | Contents                                     |
-| ------------------------ | -------------------------------------------- |
-| `config.json`            | approved project roots                       |
-| `approved-roots.json`    | approved extra roots                         |
-| `platforms.custom.json`  | your custom platforms                        |
-| `snapshots/`             | current scan snapshot + bounded history      |
-| `cache/`                 | SKILL.md parse/hash cache                    |
-| `prompt-history.json`    | optional prompt metadata (opt-in, bounded)   |
+| Path                    | Contents                                   |
+| ----------------------- | ------------------------------------------ |
+| `config.json`           | approved project roots                     |
+| `approved-roots.json`   | approved extra roots                       |
+| `platforms.custom.json` | your custom platforms                      |
+| `snapshots/`            | current scan snapshot + bounded history    |
+| `cache/`                | SKILL.md parse/hash cache                  |
+| `prompt-history.json`   | optional prompt metadata (opt-in, bounded) |
 
 **Uninstall / reset**: remove the package (`npm uninstall -g agent-skill-hub`)
 and delete `$HOME/.agent-skill-hub/`. The app never modifies your skill
@@ -114,6 +131,26 @@ continues with defaults — delete or inspect those at your leisure.
 
 See [SECURITY.md](SECURITY.md) for the threat model and how to report
 vulnerabilities.
+
+## Troubleshooting
+
+- **The scan found nothing.** The Platforms page lists every candidate path
+  per platform with its live status (`missing`, `exists-empty`,
+  `exists-with-skills`, …) — a missing directory is a status, not an error.
+  Project-local skills only appear after you add the project directory on
+  the Projects page.
+- **A skill shows an `external-symlink-target` warning.** A symlink points
+  outside your home directory, so its content is deliberately not read.
+  Approve the target directory under Settings → Approved extra roots, then
+  Rescan.
+- **No browser opened** (SSH, headless, or the launch failed). Restart with
+  `agent-skill-hub --no-open` and open the printed one-time link yourself.
+- **“Session required” after a while.** The server restarted or the session
+  expired; sessions are memory-only by design. Restart `agent-skill-hub`
+  for a fresh link.
+- **`permission-denied` on a root.** The app runs with your user's
+  permissions and never elevates; fix the directory permissions or leave it
+  — the rest of the scan is unaffected.
 
 ## Development
 
@@ -153,19 +190,19 @@ security-change checklist.
 All routes below require the local session; state-changing routes also
 require the CSRF header.
 
-| Method     | Path                                   | Purpose                                 |
-| ---------- | -------------------------------------- | --------------------------------------- |
-| GET        | `/api/v1/health`                       | liveness (no session required)          |
-| POST       | `/api/v1/session/exchange`             | one-time bootstrap → session cookie     |
-| GET        | `/api/v1/session`                      | session status + CSRF token             |
-| GET        | `/api/v1/platforms`                    | all platforms + deduplicated scan roots |
-| POST/PATCH/DELETE | `/api/v1/custom-platforms…`     | manage custom platforms                 |
-| GET/POST/DELETE   | `/api/v1/projects…`             | manage approved project roots           |
-| GET/POST/DELETE   | `/api/v1/approved-roots…`       | manage approved extra roots             |
-| POST       | `/api/v1/scans`                        | run and persist a scan                  |
-| GET        | `/api/v1/skill-variants`, `/instances` | inventory                               |
-| GET        | `/api/v1/problems`, `/changes`         | diagnostics and snapshot diffs          |
-| POST       | `/api/v1/prompts/preview`              | calculate impact and generate a prompt  |
+| Method            | Path                                   | Purpose                                 |
+| ----------------- | -------------------------------------- | --------------------------------------- |
+| GET               | `/api/v1/health`                       | liveness (no session required)          |
+| POST              | `/api/v1/session/exchange`             | one-time bootstrap → session cookie     |
+| GET               | `/api/v1/session`                      | session status + CSRF token             |
+| GET               | `/api/v1/platforms`                    | all platforms + deduplicated scan roots |
+| POST/PATCH/DELETE | `/api/v1/custom-platforms…`            | manage custom platforms                 |
+| GET/POST/DELETE   | `/api/v1/projects…`                    | manage approved project roots           |
+| GET/POST/DELETE   | `/api/v1/approved-roots…`              | manage approved extra roots             |
+| POST              | `/api/v1/scans`                        | run and persist a scan                  |
+| GET               | `/api/v1/skill-variants`, `/instances` | inventory                               |
+| GET               | `/api/v1/problems`, `/changes`         | diagnostics and snapshot diffs          |
+| POST              | `/api/v1/prompts/preview`              | calculate impact and generate a prompt  |
 
 ## License
 

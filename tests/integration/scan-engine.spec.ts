@@ -89,12 +89,21 @@ describe("runScan over the full fixture set (Phase 2 exit criteria)", () => {
     // Nested SKILL.md stays inside ONE instance and is recorded for H009.
     const nested = snapshot.instances.find((i) => i.lexicalPath === lexical("nested-skills"));
     expect(nested?.nestedSkillDirs).toEqual(["examples/inner-skill"]);
+    expect(nested?.issues).toContainEqual(
+      expect.objectContaining({
+        ruleId: "H009",
+        code: "nested-shadowing",
+        severity: "warning",
+      }),
+    );
     expect(paths).not.toContain(path.join(lexical("nested-skills"), "examples", "inner-skill"));
 
     if (isPosix) {
       // Broken links are issues, and the scan clearly did not abort.
       const broken = snapshot.instances.find((i) => i.lexicalPath === lexical("broken-skill"));
       expect(broken?.issues.map((issue) => issue.code)).toEqual(["broken-symlink"]);
+      expect(broken?.issues[0]?.ruleId).toBe("H001");
+      expect(broken?.issues[0]?.severity).toBe("error");
       expect(broken?.resolvedPath).toBeNull();
       const cycle = snapshot.instances.find(
         (i) => i.lexicalPath === path.join(lexical("cycle-dir"), "loop"),
@@ -125,6 +134,13 @@ describe("runScan over the full fixture set (Phase 2 exit criteria)", () => {
     const dupVariants = snapshot.variants.filter((v) => v.name === "dup-skill");
     expect(dupVariants).toHaveLength(1);
     expect(dupVariants[0]?.instanceIds).toHaveLength(2);
+    for (const instanceId of dupVariants[0]?.instanceIds ?? []) {
+      expect(
+        snapshot.instances.find((instance) => instance.id === instanceId)?.issues,
+      ).toContainEqual(
+        expect.objectContaining({ ruleId: "H005", code: "duplicate-copy", severity: "info" }),
+      );
+    }
     const dupGroup = snapshot.groups.find((g) => g.normalizedName === "dup-skill");
     expect(dupGroup?.variantIds).toHaveLength(1);
     expect(dupGroup?.instanceCount).toBe(2);
@@ -136,6 +152,19 @@ describe("runScan over the full fixture set (Phase 2 exit criteria)", () => {
     expect(conflictGroup?.instanceCount).toBe(2);
     const conflictVariants = snapshot.variants.filter((v) => v.name === "team-formatter");
     expect(new Set(conflictVariants.map((v) => v.skillMdHash)).size).toBe(2);
+    for (const variant of conflictVariants) {
+      for (const instanceId of variant.instanceIds) {
+        expect(
+          snapshot.instances.find((instance) => instance.id === instanceId)?.issues,
+        ).toContainEqual(
+          expect.objectContaining({
+            ruleId: "H006",
+            code: "content-conflict",
+            severity: "warning",
+          }),
+        );
+      }
+    }
   });
 
   it.skipIf(!isPosix)("treats one real path as one instance (shared + symlinked roots)", async () => {
@@ -176,6 +205,14 @@ describe("runScan over the full fixture set (Phase 2 exit criteria)", () => {
         .filter((obs) => obs.instanceId === instance?.id)
         .every((obs) => obs.sourceKind === "shared"),
     ).toBe(true);
+    const sharedRoot = snapshot.roots.find((root) => root.path.endsWith(".agents/skills"));
+    expect(sharedRoot?.issues).toContainEqual(
+      expect.objectContaining({
+        ruleId: "H014",
+        code: "shared-root-mutation-risk",
+        severity: "warning",
+      }),
+    );
   });
 
   it("scans approved project roots with project scope and observations", async () => {

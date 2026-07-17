@@ -10,6 +10,7 @@ import type {
 import type { RootPathStatus } from "../../shared/contracts/platforms.js";
 import type { ObservationSourceKind, SkillIssue } from "../../shared/contracts/skills.js";
 import type { PlatformDefinition } from "../../shared/schemas/platform.js";
+import { evaluateHealth } from "../health/evaluate.js";
 import {
   assembleInventory,
   type RootObserver,
@@ -104,7 +105,7 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
   }
 
   // --- 1. Global roots from the registry's merged scan plan (plan §8.3). ---
-  const { scanRoots } = await resolvePlatforms(opts.platformDefs, {
+  const { scanRoots, platforms } = await resolvePlatforms(opts.platformDefs, {
     homeDir: context.homeDir,
     os: context.os,
   });
@@ -294,9 +295,20 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
     issues: rootIssues,
   }));
 
+  const health = evaluateHealth({
+    os: context.os,
+    approvedRealDirs: boundaries,
+    roots: rootDtos,
+    platforms,
+    groups: inventory.groups,
+    variants: inventory.variants,
+    instances: inventory.instances,
+    observations: inventory.observations,
+  });
+
   const issueCount =
-    inventory.instances.reduce((sum, instance) => sum + instance.issues.length, 0) +
-    rootDtos.reduce((sum, root) => sum + root.issues.length, 0);
+    health.instances.reduce((sum, instance) => sum + instance.issues.length, 0) +
+    health.roots.reduce((sum, root) => sum + root.issues.length, 0);
 
   const stats: ScanStatsDto = {
     startedAt: startedAt.toISOString(),
@@ -319,10 +331,10 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
     os: context.os,
     homeDir: context.homeDir,
     projects,
-    roots: rootDtos,
+    roots: health.roots,
     groups: inventory.groups,
-    variants: inventory.variants,
-    instances: inventory.instances,
+    variants: health.variants,
+    instances: health.instances,
     observations: inventory.observations,
     trees: inventory.trees,
     stats,

@@ -1,3 +1,5 @@
+import type { HealthIssueCode, HealthRuleId } from "../health-rules.js";
+
 /**
  * Inventory data model (plan §7): a logical SkillGroup contains content
  * SkillVariants, each variant is realized by filesystem SkillInstances, and
@@ -17,24 +19,13 @@ export type ObservationSourceKind = "native" | "shared" | "plugin" | "compatibil
 
 export type IssueSeverity = "error" | "warning" | "info";
 
-/**
- * Scan-time issue codes. The full health rule engine (H001–H015, including
- * cross-instance checks like duplicates and conflicts) arrives in Phase 4;
- * these are the problems the scanner itself observes while walking.
- */
+/** Phase 4 H001-H015 health codes plus lower-level operational scan issues. */
 export type SkillIssueCode =
-  | "broken-symlink"
-  | "missing-skill-md"
-  | "invalid-frontmatter"
-  | "missing-name"
-  | "unreadable-path"
-  | "external-symlink-target"
-  | "oversized-file"
-  | "symlink-cycle"
-  | "scan-depth-exceeded"
-  | "file-tree-truncated";
+  HealthIssueCode | "symlink-cycle" | "scan-depth-exceeded" | "file-tree-truncated";
 
 export interface SkillIssue {
+  /** Present for the canonical H001-H015 checks; operational scan issues have no rule id. */
+  ruleId?: HealthRuleId;
   code: SkillIssueCode;
   severity: IssueSeverity;
   message: string;

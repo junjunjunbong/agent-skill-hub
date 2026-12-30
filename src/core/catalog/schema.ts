@@ -186,4 +186,17 @@ export const CATALOG_MIGRATIONS: readonly CatalogMigration[] = [
       insertCatalogEvent(db, { eventType: "catalog_initialized", detail: { schemaVersion: 1 } });
     },
   },
+  {
+    version: 2,
+    description: "track last auxiliary marker status on managed installations",
+    up(db) {
+      db.exec(`
+        ALTER TABLE managed_installations
+          ADD COLUMN last_marker_status TEXT
+          CHECK (last_marker_status IS NULL OR last_marker_status IN (
+            'verified', 'missing', 'mismatch', 'not-expected'
+          ));
+      `);
+    },
+  },
 ];

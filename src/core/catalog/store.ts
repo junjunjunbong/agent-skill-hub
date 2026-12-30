@@ -103,6 +103,7 @@ const INSTALLATION_COLUMNS: ColumnMap<ManagedInstallationDto> = {
   scope: "scope",
   deployMode: "deploy_mode",
   markerNonce: "marker_nonce",
+  lastMarkerStatus: "last_marker_status",
   driftState: "drift_state",
   lastVerifiedAt: "last_verified_at",
   createdAt: "created_at",
@@ -511,7 +512,10 @@ export class CatalogStore {
         throw exists();
       }
       try {
-        this.insert("managed_installations", INSTALLATION_COLUMNS, inst);
+        this.insert("managed_installations", INSTALLATION_COLUMNS, {
+          ...inst,
+          lastMarkerStatus: inst.lastMarkerStatus ?? null,
+        });
       } catch (error) {
         throw violatesUnique(error, "managed_installations.real_path") ? exists(error) : error;
       }

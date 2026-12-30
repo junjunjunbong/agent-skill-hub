@@ -36,7 +36,7 @@ export function Sidebar({ current }: { current: PageId | null }) {
       <div className="px-4 py-3 md:py-5">
         <h1 className="text-sm font-bold tracking-wide text-white">Agent Skill Hub</h1>
         <p className="mt-1 hidden text-[11px] text-zinc-500 sm:block">
-          localhost only · read-only MVP
+          localhost only · read-only default
         </p>
       </div>
       <nav

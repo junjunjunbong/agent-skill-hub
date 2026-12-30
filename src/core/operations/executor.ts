@@ -33,7 +33,12 @@ import {
   type OperationJournal,
   type TransitionOptions,
 } from "./journal.js";
-import { describeOperationBlocker, isLinkType, permissionForOperation } from "./planner.js";
+import {
+  describeOperationBlocker,
+  isLinkType,
+  permissionForOperation,
+  verifyPlanIntegrity,
+} from "./planner.js";
 import { preflightPlan } from "./preflight.js";
 
 /** Every filesystem call that changes or inspects a target; replaceable in tests. */
@@ -480,6 +485,13 @@ async function refusePlan(input: ExecutePlanInput, run: Run): Promise<JournalErr
   if (confirm !== true) {
     return [{ code: "confirmation-required", message: "the plan was not explicitly confirmed" }];
   }
+  if (!verifyPlanIntegrity(plan)) {
+    return [{ code: "plan-tampered", message: "the plan does not match its own digest" }];
+  }
+  const inconsistent = inconsistencies(plan, run.os);
+  if (inconsistent.length > 0) {
+    return inconsistent;
+  }
   const { failures } = await preflightPlan({
     plan,
     // Preflight skips the comparison when the digest is undefined.
@@ -501,7 +513,7 @@ async function refusePlan(input: ExecutePlanInput, run: Run): Promise<JournalErr
       message: path === null ? message : `${path}: ${message}`,
     }));
   }
-  return [...inconsistencies(plan, run.os), ...(await refuseUnknownBackups(plan, run))];
+  return refuseUnknownBackups(plan, run);
 }
 
 /** The planner never produces these, but a plan can also come from a file. */

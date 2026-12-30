@@ -7,5 +7,7 @@ export default defineConfig({
     // Unbounded forks (one per core) can OOM on busy machines and add no
     // speed on 2-4 core CI runners; four workers keeps peak memory flat.
     maxWorkers: 4,
+    // Heavy NTFS fsync/rename tests on shared Windows runners routinely cross 5s.
+    testTimeout: 20_000,
   },
 });

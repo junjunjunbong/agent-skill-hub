@@ -4,6 +4,8 @@ import { DashboardPage } from "./pages/DashboardPage.js";
 import { AllInstancesPage } from "./pages/AllInstancesPage.js";
 import { AllSkillsPage } from "./pages/AllSkillsPage.js";
 import { InstancePage } from "./pages/InstancePage.js";
+import { LibraryPage } from "./pages/LibraryPage.js";
+import { LibrarySkillPage } from "./pages/LibrarySkillPage.js";
 import { PlatformDetailPage } from "./pages/PlatformDetailPage.js";
 import { PlatformsPage } from "./pages/PlatformsPage.js";
 import { ProblemsPage } from "./pages/ProblemsPage.js";
@@ -24,6 +26,7 @@ function routePageId(route: Route): PageId | null {
   if (
     route.page === "skills" ||
     route.page === "instances" ||
+    route.page === "library" ||
     route.page === "platforms" ||
     route.page === "projects" ||
     route.page === "problems" ||
@@ -117,6 +120,15 @@ function RouteView({ route }: { route: Route }) {
       <AllInstancesPage key={route.query.toString()} initialFilters={inventoryFiltersFrom(route)} />
     ) : (
       <InstancePage instanceId={instanceId} />
+    );
+  }
+  if (route.page === "library") {
+    const skillId = route.params[0];
+    // Keyed, so that a confirmation given for one skill never carries over to another.
+    return skillId === undefined ? (
+      <LibraryPage />
+    ) : (
+      <LibrarySkillPage key={skillId} skillId={skillId} />
     );
   }
   if (route.page === "platforms") {

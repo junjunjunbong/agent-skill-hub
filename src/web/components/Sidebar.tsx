@@ -4,6 +4,7 @@ export type PageId =
   | "dashboard"
   | "skills"
   | "instances"
+  | "library"
   | "platforms"
   | "projects"
   | "problems"
@@ -22,6 +23,7 @@ const NAV_ENTRIES: NavEntry[] = [
   { id: "dashboard", label: "Dashboard" },
   { id: "skills", label: "All Skills" },
   { id: "instances", label: "All Instances" },
+  { id: "library", label: "Library" },
   { id: "platforms", label: "Platforms" },
   { id: "projects", label: "Projects" },
   { id: "problems", label: "Problems" },

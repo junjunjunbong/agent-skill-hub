@@ -156,6 +156,8 @@ export interface HubManagedMarkerAuthority {
   installationId: string;
   /** Null when no marker was ever deployed for this installation. */
   markerNonce: string | null;
+  /** Also compared when supplied: a marker of an earlier deployment names another digest. */
+  installedTreeDigest?: string;
 }
 
 export interface HubManagedMarkerVerification {
@@ -198,7 +200,9 @@ export function verifyMarkerAgainstAuthority(
     authority.markerNonce !== null &&
     constantTimeEqual(markerResult.payload.skillId, authority.skillId) &&
     constantTimeEqual(markerResult.payload.installationId, authority.installationId) &&
-    constantTimeEqual(markerResult.payload.markerNonce, authority.markerNonce);
+    constantTimeEqual(markerResult.payload.markerNonce, authority.markerNonce) &&
+    (authority.installedTreeDigest === undefined ||
+      markerResult.payload.installedTreeDigest === authority.installedTreeDigest);
   return matches
     ? { hubManagedVerified: true, markerStatus: "verified", reason: null }
     : { hubManagedVerified: true, markerStatus: "mismatch", reason: "marker-mismatch" };

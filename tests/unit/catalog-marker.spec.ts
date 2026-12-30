@@ -275,6 +275,10 @@ describe("verifyMarkerAgainstAuthority", () => {
     markerNonce: PAYLOAD.markerNonce,
   };
   const NO_NONCE: HubManagedMarkerAuthority = { ...AUTHORITY, markerNonce: null };
+  const WITH_DIGEST: HubManagedMarkerAuthority = {
+    ...AUTHORITY,
+    installedTreeDigest: PAYLOAD.installedTreeDigest,
+  };
 
   function okWith(over: Partial<HubManagedMarkerPayload>): HubManagedMarkerReadResult {
     return { status: "ok", payload: { ...PAYLOAD, ...over } };
@@ -334,6 +338,21 @@ describe("verifyMarkerAgainstAuthority", () => {
       "marker-mismatch",
     ],
     ["match", OK, AUTHORITY, "verified", null],
+    ["matching digest", OK, WITH_DIGEST, "verified", null],
+    [
+      "digest of another deployment",
+      okWith({ installedTreeDigest: "b".repeat(64) }),
+      WITH_DIGEST,
+      "mismatch",
+      "marker-mismatch",
+    ],
+    [
+      "digest the authority does not supply",
+      okWith({ installedTreeDigest: "b".repeat(64) }),
+      AUTHORITY,
+      "verified",
+      null,
+    ],
   ])(
     "stays hub-managed by DB record whatever the marker says: %s",
     (_label, marker, authority, markerStatus, reason) => {

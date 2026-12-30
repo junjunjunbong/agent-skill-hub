@@ -352,6 +352,28 @@ src/
   grants** UI (cross-process locked `PermissionPolicyStore` with sticky
   corruption notice), and CLI `permissions list|grant|revoke`, `plan`,
   `apply`, `rollback --confirm`, `journal` commands.
+- **Phase 8 Managed Catalog (`src/core/catalog/`)**: built-in `node:sqlite`
+  (`DatabaseSync`, `engines.node >= 22.13.0`, `backup()` with `VACUUM INTO`
+  fallback for 22.13–22.15) behind a thin `CatalogDb` adapter, enforcing
+  `journal_mode = WAL`, `synchronous = FULL`, `foreign_keys = ON`,
+  `recursive_triggers = ON`, `0600` POSIX permissions, pre-migration online
+  backups, and fail-closed `suspended` state (including missing/zero-byte DB
+  when `objects/`/`manifests/`/`backups/` already hold data). Separates
+  portable (`skills`, `skill_revisions` with immutability triggers, `sources`)
+  from local-only tables (`managed_installations`, `object_refs`,
+  `catalog_events`, `catalog_meta`). Content-addressed write-once `ObjectStore`
+  (`objects/sha256/`, `manifests/v1/`, `0444`) enforces `win32` path
+  portability, case/NFC collision checks, cache exclusions
+  (`__pycache__`, `.pytest_cache`, `.mypy_cache`, `.tox`, `.DS_Store`),
+  root-only `.hub-managed.json` exclusion, and `.git`/`node_modules`/`.venv`
+  rejection. `CatalogService` coordinates `Observe → Import → Manage`, drift
+  detection (`current`/`drifted`/`missing`/`unverified`/`replaced`),
+  DB-authoritative ownership (`listManagedRealPaths()` loaded once per scan),
+  read-only `fsck` (incl. `PRAGMA foreign_key_check`), copy-only
+  `deploy-managed`/`update-managed` operations with fixed global lock ordering
+  (`operations.lock` → `catalog.lock`) and cross-volume preflight refusal,
+  `/api/v1/catalog/*` routes, CLI `catalog` subcommands (dynamic imports keep
+  `stderr` free of `ExperimentalWarning`), and `#/library` Web UI.
 
 ## Testing
 

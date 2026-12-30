@@ -66,16 +66,31 @@ permission grants and crash-recoverable journaling.
 
 ### Guarantees worth knowing
 
-- **Explicit mutation authorization (Phase 7).** Read approval over `$HOME`
+- **Explicit mutation authorization (Phase 7 & 8).** Read approval over `$HOME`
   never authorizes writes or exports. Direct operations (`archive`,
-  `unlink-symlink`, `remove-broken-symlink`, `restore`) require: explicit
-  grants in `$HOME/.agent-skill-hub/permissions.json` (`0600`), non-protected
-  ownership (plugin/vendor/system sources remain protected), an immutable
-  `planDigest` match with explicit confirmation, live preflight verification
-  (`lstat`, `readlink`, `treeDigest`, live repointing-aware boundaries),
-  cross-process locking, and pre-mutation durable journaling. Corrupted
-  journal files suspend mutations until explicitly quarantined — they are
-  never auto-reset like caches.
+  `unlink-symlink`, `remove-broken-symlink`, `restore`, `deploy-managed`,
+  `update-managed`) require: explicit grants in
+  `$HOME/.agent-skill-hub/permissions.json` (`0600`), non-protected ownership
+  (plugin/vendor/system sources remain protected), an immutable `planDigest`
+  match with explicit confirmation, live preflight verification (`lstat`,
+  `readlink`, `treeDigest`, cross-volume `st_dev` check, live repointing-aware
+  boundaries), cross-process locking (`operations.lock` → `catalog.lock`), and
+  pre-mutation durable journaling. Corrupted journal files suspend mutations
+  until explicitly quarantined — they are never auto-reset like caches.
+- **Managed Catalog integrity (Phase 8).** `catalog.db` (`node:sqlite`, `0600`,
+  `WAL`, `synchronous = FULL`, `foreign_keys = ON`, `recursive_triggers = ON`)
+  enforces immutable `skill_revisions` via SQLite triggers, separates portable
+  tables (`skills`, `skill_revisions`, `sources`) from local-only state
+  (`managed_installations`, `object_refs`, `catalog_events`, `catalog_meta`),
+  and stores deduplicated blobs/manifests write-once (`0444`). A missing,
+  zero-byte, corrupt, or unknown-schema DB with existing catalog artifacts
+  fails closed (`suspended`) and refuses all writes and ambiguous ownership
+  lookups. `managed_installations` in SQLite is the sole authority for
+  `hub-managed` ownership; `.hub-managed.json` is auxiliary only (verified
+  with constant-time `markerNonce` comparison and excluded only at package
+  root). Deployment is strictly **copy-only** — writable symlinks into
+  `objects/` are never created, and `update-managed` refuses drifted, missing,
+  unverified, or replaced installations.
 - **No external resource loading in Markdown.** `MarkdownView` disables raw
   HTML, blocks all embedded images (including `http`/`https`/`data:`), and
   restricts link schemes. Fastify adds CSP including `form-action 'none'`.

@@ -86,6 +86,19 @@ function isPlainMap(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * Whether the value survives being persisted with a snapshot. YAML can express
+ * what JSON cannot, e.g. a self-referencing anchor (`a: &a [*a]`).
+ */
+function isSerializable(value: unknown): boolean {
+  try {
+    JSON.stringify(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Parses SKILL.md frontmatter (plan §9.4). Parsing failures never discard the
  * skill: the directory name becomes the temporary name, an invalid-frontmatter
  * issue is attached, and a raw preview is kept for the UI.
@@ -116,8 +129,15 @@ export function parseSkillMd(content: string, fallbackName: string): ParsedSkill
       const parsed: unknown = YAML.parse(block.yamlText);
       if (parsed === null || parsed === undefined) {
         frontmatter = {};
-      } else if (isPlainMap(parsed)) {
+      } else if (isPlainMap(parsed) && isSerializable(parsed)) {
         frontmatter = parsed;
+      } else if (isPlainMap(parsed)) {
+        frontmatterValid = false;
+        issues.push({
+          code: "invalid-frontmatter",
+          severity: "warning",
+          message: "frontmatter cannot be represented as JSON (self-referencing YAML anchor?)",
+        });
       } else {
         frontmatterValid = false;
         issues.push({

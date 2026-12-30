@@ -184,6 +184,16 @@ export async function walkRoot(
   const insideBoundary = (real: string): boolean =>
     opts.boundaryRealDirs.some((boundary) => isPathInside(boundary, real, opts.os));
 
+  // The caller evaluated the root earlier; it may lead elsewhere by now.
+  if (!insideBoundary(rootReal)) {
+    rootIssues.push({
+      code: "external-symlink-target",
+      severity: "warning",
+      message: `scan root is outside every approved root: ${rootReal}`,
+    });
+    return { skillDirs, rootIssues };
+  }
+
   /** Siblings share one parent, so each directory is probed as parent once. */
   const parentProbes = new Map<string, DirectoryProbe | null>();
 

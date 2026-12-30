@@ -2,7 +2,15 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { SkillIssue } from "../../shared/contracts/skills.js";
-import { parseSkillMd, readSkillMd, type ParsedSkillMd } from "./skill-md.js";
+import { toSupportedOs, type SupportedOs } from "../../shared/os.js";
+import { safeOpenReadVerified, verifyPathWithinBoundaries } from "../storage/boundary.js";
+import {
+  MAX_SKILL_MD_BYTES,
+  parseSkillMd,
+  readSkillMd,
+  type ParsedSkillMd,
+  type SkillMdRead,
+} from "./skill-md.js";
 
 /** Parsed + hashed view of one SKILL.md, produced once per (size, mtime). */
 export interface SkillMdRecord extends ParsedSkillMd {
@@ -25,6 +33,22 @@ export interface SkillMdReadOptions {
   verifyContent?: boolean;
   /** Same effect as `verifyContent`, for callers that distrust the cache itself. */
   bypassCache?: boolean;
+  /**
+   * Realpath'd directories the file must live inside. When supplied, a
+   * SKILL.md leading anywhere else rejects with SkillMdBoundaryError, whether
+   * or not the cache already knows it, and nothing of it is read.
+   */
+  boundaryRealDirs?: readonly string[];
+  /** Path semantics of the boundary check; defaults to the running platform. */
+  os?: SupportedOs;
+}
+
+/** A SKILL.md that resolves outside every approved directory. */
+export class SkillMdBoundaryError extends Error {
+  constructor(readonly skillMdPath: string) {
+    super(`SKILL.md resolves outside every approved root: ${skillMdPath}`);
+    this.name = "SkillMdBoundaryError";
+  }
 }
 
 interface CacheFileShape {
@@ -98,6 +122,9 @@ export class SkillMdCache {
    * only when (size, mtime) or the file identity changed since the cached
    * run, or when `opts` demands the actual bytes. Every actual read counts as
    * a miss and refreshes the cache entry.
+   *
+   * With `boundaryRealDirs` the live path is verified before the cache is
+   * consulted, so a hit can never outlive the approval it was read under.
    */
   async read(
     skillMdPath: string,
@@ -106,7 +133,16 @@ export class SkillMdCache {
   ): Promise<SkillMdRecord> {
     // The cache key is the file path, and the fallback name is that path's
     // directory basename, so a hit can never carry a stale fallback name.
-    const stats = await fs.stat(skillMdPath);
+    let verifiedPath: string;
+    try {
+      verifiedPath = await resolveVerified(skillMdPath, opts);
+    } catch (error) {
+      // Also drops what an unverified read may have cached for this path.
+      this.entries.delete(skillMdPath);
+      this.touched.delete(skillMdPath);
+      throw error;
+    }
+    const stats = await fs.stat(verifiedPath);
     const cached = this.entries.get(skillMdPath);
     if (
       !opts.verifyContent &&
@@ -126,11 +162,8 @@ export class SkillMdCache {
     }
 
     this.misses += 1;
-    const read = await readSkillMd(skillMdPath);
+    const { read, sha256 } = await readAndHash(skillMdPath, opts);
     const parsed = parseSkillMd(read.content, fallbackName);
-    const sha256 = read.truncated
-      ? await streamSha256(skillMdPath)
-      : createHash("sha256").update(read.buffer).digest("hex");
     const issues: SkillIssue[] = [...parsed.issues];
     if (read.truncated) {
       issues.push({
@@ -174,6 +207,68 @@ export class SkillMdCache {
     await fs.writeFile(tmpPath, JSON.stringify(payload), "utf8");
     await fs.rename(tmpPath, this.filePath);
   }
+}
+
+type BoundaryOptions = Pick<SkillMdReadOptions, "boundaryRealDirs" | "os">;
+
+function refusal(skillMdPath: string, reason: string): Error {
+  return reason === "outside-boundary"
+    ? new SkillMdBoundaryError(skillMdPath)
+    : new Error(`SKILL.md could not be read (${reason}): ${skillMdPath}`);
+}
+
+/**
+ * The scanner already decided that the lexical path belongs to a scan root;
+ * what is left to check is where it leads.
+ */
+function boundarySetFor(skillMdPath: string, boundaryRealDirs: readonly string[]) {
+  return { lexical: [skillMdPath], real: [...boundaryRealDirs] };
+}
+
+/** The path to stat: the verified real path, or the path itself without a boundary. */
+async function resolveVerified(
+  skillMdPath: string,
+  { boundaryRealDirs, os = toSupportedOs(process.platform) }: BoundaryOptions,
+): Promise<string> {
+  if (boundaryRealDirs === undefined) {
+    return skillMdPath;
+  }
+  const live = await verifyPathWithinBoundaries(
+    skillMdPath,
+    boundarySetFor(skillMdPath, boundaryRealDirs),
+    os,
+  );
+  if (!live.allowed) {
+    throw refusal(skillMdPath, live.reason);
+  }
+  return live.realPath;
+}
+
+async function readAndHash(
+  skillMdPath: string,
+  { boundaryRealDirs, os = toSupportedOs(process.platform) }: BoundaryOptions,
+): Promise<{ read: SkillMdRead; sha256: string }> {
+  if (boundaryRealDirs === undefined) {
+    const read = await readSkillMd(skillMdPath);
+    const sha256 = read.truncated
+      ? await streamSha256(skillMdPath)
+      : createHash("sha256").update(read.buffer).digest("hex");
+    return { read, sha256 };
+  }
+  // Re-verified around the open itself: the path may have been swapped since.
+  const read = await safeOpenReadVerified(
+    skillMdPath,
+    boundarySetFor(skillMdPath, boundaryRealDirs),
+    os,
+    { maxBytes: MAX_SKILL_MD_BYTES, hashContent: true },
+  );
+  if (!read.allowed) {
+    throw refusal(skillMdPath, read.reason);
+  }
+  if (read.sha256 === undefined) {
+    throw new Error("verified read returned no hash");
+  }
+  return { read, sha256: read.sha256 };
 }
 
 async function streamSha256(filePath: string): Promise<string> {

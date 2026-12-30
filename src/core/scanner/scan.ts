@@ -8,23 +8,36 @@ import type {
   SnapshotRootDto,
 } from "../../shared/contracts/scans.js";
 import type { RootPathStatus } from "../../shared/contracts/platforms.js";
-import type { ObservationSourceKind, SkillIssue } from "../../shared/contracts/skills.js";
+import type {
+  ObservationSourceKind,
+  SkillInstanceDto,
+  SkillIssue,
+} from "../../shared/contracts/skills.js";
+import type { SupportedOs } from "../../shared/os.js";
 import type { PlatformDefinition } from "../../shared/schemas/platform.js";
 import { evaluateHealth } from "../health/evaluate.js";
 import {
   assembleInventory,
+  type AssembledInventory,
   type RootObserver,
   type RootScanInput,
   type ScannedEntry,
 } from "../identity/assemble.js";
+import {
+  computeTreeDigest,
+  SCAN_DIGEST_EXCLUDED_DIR_NAMES,
+  SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+} from "../identity/tree-digest.js";
 import { normalizePathForId, rootIdFor } from "../paths.js";
 import { resolvePlatforms } from "../platform-registry/resolve.js";
 import { evaluateRootPath } from "../platform-registry/status.js";
+import { classifyObservationOwnership, classifyOwnership } from "../policy/ownership.js";
 import type { AppContext } from "../storage/app-context.js";
 import type { ApprovedRootRecord } from "../storage/approved-roots.js";
+import { resolveLiveApprovedRoot, resolveLiveProject } from "../storage/boundary.js";
 import type { ProjectRecord } from "../storage/config-store.js";
-import { collectSkillDirTree } from "./collect.js";
-import type { SkillMdCache } from "./skill-md-cache.js";
+import { collectSkillDirTree, type CollectedTree } from "./collect.js";
+import { SkillMdBoundaryError, type SkillMdCache, type SkillMdRecord } from "./skill-md-cache.js";
 import { walkRoot, type WalkedSkillDir } from "./walk.js";
 
 export interface RunScanOptions {
@@ -35,7 +48,20 @@ export interface RunScanOptions {
   approvedRoots?: readonly ApprovedRootRecord[];
   cache: SkillMdCache;
   maxDepth?: number;
+  /**
+   * Hash package contents into `treeDigest` (default true). Turning it off
+   * gives a browse-only scan that records nothing about content equality.
+   */
+  computeDigest?: boolean;
 }
+
+/**
+ * A scan reads every package on the machine, on every change with `--watch`,
+ * so one oversized package must not stall it: beyond these limits its content
+ * is reported as unverified (`contentComplete: false`).
+ */
+export const SCAN_DIGEST_MAX_BYTES = 64 * 1024 * 1024;
+export const SCAN_DIGEST_MAX_ENTRIES = 10_000;
 
 /** Roots walked concurrently / entries processed concurrently per batch. */
 const ROOT_CONCURRENCY = 8;
@@ -81,11 +107,117 @@ interface PendingRoot {
   status: RootPathStatus;
   scannable: boolean;
   sourceLabel: string | null;
+  /** The project or approved root that authorized this one; null for global roots. */
+  approvedBase: ApprovedBase | null;
+}
+
+interface ApprovedBase {
+  path: string;
+  realPath: string | null;
 }
 
 function isScannable(status: RootPathStatus): boolean {
   return status === "exists-empty" || status === "exists-with-skills";
 }
+
+interface PackageDigest {
+  digest: string | null;
+  complete: boolean;
+  incompleteReasons: string[];
+  /** Hash of the package's own SKILL.md bytes, when it was among the files read. */
+  skillMdSha256: string | null;
+}
+
+/**
+ * Digests each package once per scan, however many platform folders link to
+ * it. Per-file entries are dropped right away; only the results are kept.
+ */
+function createDigestMemo(
+  os: SupportedOs,
+  boundaryRealDirs: readonly string[],
+): (realPath: string) => Promise<PackageDigest> {
+  const digests = new Map<string, Promise<PackageDigest>>();
+  return (realPath) => {
+    const key = normalizePathForId(realPath, os);
+    let pending = digests.get(key);
+    if (pending === undefined) {
+      pending = computeTreeDigest(realPath, {
+        os,
+        boundaryRealDirs,
+        maxBytes: SCAN_DIGEST_MAX_BYTES,
+        maxEntries: SCAN_DIGEST_MAX_ENTRIES,
+        excludedDirNames: SCAN_DIGEST_EXCLUDED_DIR_NAMES,
+        excludedFileNames: SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+      }).then(({ digest, complete, incompleteReasons, entries }) => ({
+        digest,
+        complete,
+        incompleteReasons,
+        skillMdSha256: entries.find((entry) => entry.path === "SKILL.md")?.digest ?? null,
+      }));
+      digests.set(key, pending);
+    }
+    return pending;
+  };
+}
+
+function skillMdIssue(error: unknown): SkillIssue {
+  return error instanceof SkillMdBoundaryError
+    ? {
+        code: "external-symlink-target",
+        severity: "warning",
+        message: "SKILL.md resolves outside every approved root; its content was not read",
+      }
+    : { code: "unreadable-path", severity: "error", message: "SKILL.md could not be read" };
+}
+
+/**
+ * Settles the ownership of entries that look plugin- or system-owned only
+ * because of where the user keeps the project or approved root itself, such as
+ * `~/dev/plugins/my-app`. The assembler does not know that directory, so those
+ * entries are classified again with it.
+ */
+function reclassifyBelowApprovedBase(
+  inventory: AssembledInventory,
+  approvedBaseOf: (instance: SkillInstanceDto) => ApprovedBase | null,
+  walkedByPath: ReadonlyMap<string, WalkedSkillDir>,
+  os: SupportedOs,
+): void {
+  for (const instance of inventory.instances) {
+    const base = approvedBaseOf(instance);
+    const walked = walkedByPath.get(normalizePathForId(instance.lexicalPath, os));
+    if (base === null || walked === undefined || instance.writeAuthority !== "protected") {
+      continue;
+    }
+    const observations = inventory.observations.filter(
+      (observation) => observation.instanceId === instance.id,
+    );
+    const classification = classifyOwnership({
+      lexicalPath: instance.lexicalPath,
+      resolvedPath: instance.resolvedPath,
+      scope: instance.scope,
+      linkType: instance.linkType,
+      sourceKinds: observations.map((observation) => observation.sourceKind),
+      issues: instance.issues,
+      os,
+      fsWritable: walked.fsWritable,
+      hasHubManagedMarker: walked.hasHubManagedMarker,
+      approvedRootPath: base.path,
+      approvedRootRealPath: base.realPath,
+    });
+    instance.readOnly = classification.readOnly;
+    instance.ownership = classification.ownership;
+    instance.writeAuthority = classification.writeAuthority;
+    instance.readOnlyReasons = classification.reasons;
+    for (const observation of observations) {
+      const seen = classifyObservationOwnership(observation.sourceKind, classification);
+      observation.readOnly = seen.readOnly;
+      observation.ownership = seen.ownership;
+    }
+  }
+}
+
+/** Ids issued by ProjectsManager; anything else records no path to compare with. */
+const PROJECT_DIGEST_ID = /^[a-f0-9]{64}$/;
 
 /**
  * Runs one full scan (plan §9.2): resolve global roots from the platform
@@ -109,18 +241,16 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
 
   // --- 0. Pre-resolve approved extra roots so platform-root symlinks pointing
   // into an approved external directory are recognized as scannable instead of
-  // being skipped as `external-symlink`. ---
-  const approvedRealPaths: string[] = [];
+  // being skipped as `external-symlink`. A root that is missing or now leads
+  // somewhere else than the approved directory authorizes nothing. ---
+  const liveApprovedRoots = new Map<ApprovedRootRecord, string>();
   for (const record of opts.approvedRoots ?? []) {
-    try {
-      const realPath = await fs.realpath(record.path);
-      if ((await fs.stat(realPath)).isDirectory()) {
-        approvedRealPaths.push(realPath);
-      }
-    } catch {
-      // A currently-missing approved root authorizes nothing this scan.
+    const realPath = await resolveLiveApprovedRoot(record, context.os);
+    if (realPath !== null) {
+      liveApprovedRoots.set(record, realPath);
     }
   }
+  const approvedRealPaths = [...liveApprovedRoots.values()];
 
   // --- 1. Global roots from the registry's merged scan plan (plan §8.3). ---
   const { scanRoots, platforms } = await resolvePlatforms(opts.platformDefs, {
@@ -138,6 +268,7 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
     status: root.status,
     scannable: root.scannable,
     sourceLabel: root.sourceLabel,
+    approvedBase: null,
   }));
 
   // --- 2. Project roots: expand every platform's project patterns. ---
@@ -152,7 +283,12 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
     } catch {
       realPath = null;
     }
-    const exists = isDirectory && realPath !== null;
+    // A path that leads elsewhere by now is no longer the approved project.
+    const repointed =
+      isDirectory &&
+      PROJECT_DIGEST_ID.test(record.id) &&
+      (await resolveLiveProject(record, context.os)) === null;
+    const exists = isDirectory && realPath !== null && !repointed;
     projects.push({
       id: record.id,
       path: record.path,
@@ -188,7 +324,9 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
         homeDir: context.homeDir,
         os: context.os,
         boundaryDir: record.path,
-        additionalBoundaryDirs: approvedRealPaths,
+        // Home is readable anyway, so a skills directory linked into it is
+        // no more external here than it is for a platform root.
+        additionalBoundaryDirs: [realHome, ...approvedRealPaths],
       });
       pendingRoots.push({
         rootId: rootIdFor(evaluation.realPath ?? candidate.path, context.os),
@@ -200,6 +338,7 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
         status: evaluation.status,
         scannable: isScannable(evaluation.status),
         sourceLabel: null,
+        approvedBase: { path: record.path, realPath },
       });
     }
   }
@@ -208,17 +347,25 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
   // and no platform observers — platforms that reach their content through
   // symlinks observe it via their own roots. A root whose real path is
   // already a global/project root is skipped so one directory never becomes
-  // two scan walks.
+  // two scan walks. A root of disabled platforms is not walked, so it must not
+  // hide the approval.
   const approvedRootRecords: ApprovedRootRecord[] = [];
   const knownRealKeys = new Set(
-    pendingRoots.map((root) => normalizePathForId(root.realPath ?? root.path, context.os)),
+    pendingRoots
+      .filter((root) => root.status !== "user-disabled")
+      .map((root) => normalizePathForId(root.realPath ?? root.path, context.os)),
   );
   for (const record of opts.approvedRoots ?? []) {
     const evaluation = await evaluateRootPath(record.path, {
       homeDir: context.homeDir,
       os: context.os,
-      boundaryDir: record.path,
+      boundaryDir: record.realPath,
     });
+    // Repointed since the approval: report it, but do not walk it.
+    const status =
+      isScannable(evaluation.status) && !liveApprovedRoots.has(record)
+        ? "external-symlink"
+        : evaluation.status;
     const realKey = normalizePathForId(evaluation.realPath ?? record.path, context.os);
     if (knownRealKeys.has(realKey)) {
       continue;
@@ -232,9 +379,10 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
       scope: "custom",
       projectId: null,
       platformIds: [],
-      status: evaluation.status,
-      scannable: isScannable(evaluation.status),
+      status,
+      scannable: isScannable(status),
       sourceLabel: "Approved Root",
+      approvedBase: { path: record.path, realPath: evaluation.realPath },
     });
   }
 
@@ -257,6 +405,7 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
   // boundary so links from platform roots into them are followed (plan §14.2:
   // approve the external target, then it becomes readable). ---
   const boundaries = [realHome, ...projectRealPaths, ...approvedRealPaths];
+  const digestOf = opts.computeDigest === false ? null : createDigestMemo(context.os, boundaries);
   const defById = new Map(opts.platformDefs.map((def) => [def.id, def]));
 
   const walkOutcomes = await mapWithConcurrency(roots, ROOT_CONCURRENCY, async (root) => {
@@ -272,46 +421,63 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
       walk.skillDirs,
       ENTRY_CONCURRENCY,
       async (walked): Promise<ScannedEntry> => {
-        let effective: WalkedSkillDir = walked;
-        let skillMd = null;
-        if (walked.hasSkillMd && walked.skillMdPath !== null) {
-          try {
-            skillMd = await cache.read(walked.skillMdPath, path.basename(walked.lexicalPath));
-          } catch {
-            effective = {
-              ...walked,
-              issues: [
-                ...walked.issues,
-                {
-                  code: "unreadable-path",
-                  severity: "error",
-                  message: "SKILL.md could not be read",
-                },
-              ],
-            };
+        const readSkillMd = async (
+          verifyContent: boolean,
+        ): Promise<{ record: SkillMdRecord | null; issue: SkillIssue | null }> => {
+          if (!walked.hasSkillMd || walked.skillMdPath === null) {
+            return { record: null, issue: null };
           }
-        }
+          try {
+            const record = await cache.read(walked.skillMdPath, path.basename(walked.lexicalPath), {
+              verifyContent,
+              boundaryRealDirs: boundaries,
+              os: context.os,
+            });
+            return { record, issue: null };
+          } catch (error) {
+            return { record: null, issue: skillMdIssue(error) };
+          }
+        };
+        const withIssue = (issue: SkillIssue | null): WalkedSkillDir =>
+          issue === null ? walked : { ...walked, issues: [...walked.issues, issue] };
+
+        let skillMd = await readSkillMd(false);
+        let effective = withIssue(skillMd.issue);
         const blockingCodes = new Set([
           "broken-symlink",
           "external-symlink-target",
           "unreadable-path",
         ]);
-        const collectable =
-          effective.realPath !== null &&
-          !effective.issues.some((issue) => blockingCodes.has(issue.code));
-        let tree = null;
-        if (collectable) {
+        const collectable = !effective.issues.some((issue) => blockingCodes.has(issue.code));
+        let tree: CollectedTree | null = null;
+        if (collectable && effective.realPath !== null) {
           try {
-            tree = await collectSkillDirTree(effective.lexicalPath, {
-              computeDigest: true,
-              os: context.os,
-              boundaryRealDirs: boundaries,
-            });
+            tree = await collectSkillDirTree(effective.lexicalPath);
           } catch {
             tree = null;
           }
+          if (tree !== null && digestOf !== null) {
+            const content = await digestOf(effective.realPath);
+            tree = {
+              ...tree,
+              treeDigest: content.digest,
+              contentComplete: content.complete,
+              incompleteReasons: content.incompleteReasons,
+            };
+            // An in-place edit keeping size and mtime is invisible to the
+            // cache, but the digest has just read the actual bytes.
+            if (
+              skillMd.record !== null &&
+              content.skillMdSha256 !== null &&
+              content.skillMdSha256 !== skillMd.record.sha256
+            ) {
+              skillMd = await readSkillMd(true);
+              effective = withIssue(skillMd.issue);
+              tree = skillMd.record === null ? null : tree;
+            }
+          }
         }
-        return { walked: effective, skillMd, tree };
+        return { walked: effective, skillMd: skillMd.record, tree };
       },
     );
     return { root, entries, rootIssues: walk.rootIssues };
@@ -341,6 +507,23 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
   });
   const inventory = assembleInventory(rootInputs, { os: context.os, detectedAt: generatedAt });
 
+  const baseByRoot = new Map(
+    roots.map((root) => [`${root.scope}\0${root.rootId}`, root.approvedBase]),
+  );
+  const walkedByPath = new Map<string, WalkedSkillDir>();
+  for (const { walked } of walkOutcomes.flatMap((outcome) => outcome.entries)) {
+    const key = normalizePathForId(walked.lexicalPath, context.os);
+    if (!walkedByPath.has(key)) {
+      walkedByPath.set(key, walked);
+    }
+  }
+  reclassifyBelowApprovedBase(
+    inventory,
+    (instance) => baseByRoot.get(`${instance.scope}\0${instance.sourceRootId}`) ?? null,
+    walkedByPath,
+    context.os,
+  );
+
   // --- 7. Snapshot roots, stats, result. ---
   const rootDtos: SnapshotRootDto[] = walkOutcomes.map(({ root, rootIssues }) => ({
     rootId: root.rootId,
@@ -351,7 +534,8 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
     platformIds: root.platformIds,
     status: root.status,
     scanned: root.scannable,
-    instanceCount: inventory.instanceCountByRoot.get(root.rootId) ?? 0,
+    // Counted per rootId, which an unscanned root may share with a scanned one.
+    instanceCount: root.scannable ? (inventory.instanceCountByRoot.get(root.rootId) ?? 0) : 0,
     sourceLabel: root.sourceLabel,
     issues: rootIssues,
   }));

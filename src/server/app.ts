@@ -59,7 +59,8 @@ export interface BuildServerOptions {
 const SECURITY_HEADERS = {
   "content-security-policy":
     "default-src 'self'; img-src 'self' data:; connect-src 'self'; script-src 'self'; " +
-    "style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+    "style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; " +
+    "frame-ancestors 'none'; form-action 'none'",
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
   "x-frame-options": "DENY",

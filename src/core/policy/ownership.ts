@@ -9,7 +9,7 @@ import type {
   WriteAuthority,
 } from "../../shared/contracts/skills.js";
 import type { SupportedOs } from "../../shared/os.js";
-import { normalizePathForId, pathModuleFor } from "../paths.js";
+import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
 
 /** Marker file the Hub writes into directories it deployed itself. */
 export const HUB_MANAGED_MARKER = ".hub-managed.json";
@@ -44,6 +44,15 @@ export interface OwnershipInput {
    * consecutive run of path segments.
    */
   vendorPathHints?: readonly string[];
+  /**
+   * The project or approved root a `project`/`custom` entry was found under.
+   * Its own location is the user's choice, so plugin and system names only
+   * count below it: `~/dev/plugins/my-app` and `/opt/work/app` are ordinary
+   * projects. A path outside of it is still judged as a whole.
+   */
+  approvedRootPath?: string | null;
+  /** Where `approvedRootPath` really leads, for matching the resolved path. */
+  approvedRootRealPath?: string | null;
 }
 
 export interface OwnershipClassification {
@@ -130,17 +139,45 @@ function containsSegments(segments: readonly string[], run: readonly string[]): 
   return segments.some((_, start) => startsWithSegments(segments.slice(start), run));
 }
 
-function isPluginPath(segments: readonly string[]): boolean {
-  // Ancestors only: a user's own skill may legitimately be named "marketplace".
-  return segments.slice(0, -1).some((segment) => PLUGIN_SEGMENTS.has(segment));
+interface JudgedPath {
+  segments: readonly string[];
+  /** Leading segments the user vouched for by approving them; 0 for none. */
+  approvedDepth: number;
 }
 
-function isSystemPath(segments: readonly string[], os: SupportedOs): boolean {
+function judgedPath(value: string, input: OwnershipInput): JudgedPath {
+  const { os, scope } = input;
+  const approved =
+    scope === "project" || scope === "custom"
+      ? [input.approvedRootPath, input.approvedRootRealPath]
+      : [];
+  const depths = approved
+    .filter((base): base is string => typeof base === "string" && base.length > 0)
+    .filter((base) => isPathInside(base, value, os))
+    .map((base) => segmentsOf(normalizePathForId(base, os)).length);
+  return {
+    segments: segmentsOf(normalizePathForId(value, os)),
+    approvedDepth: Math.max(0, ...depths),
+  };
+}
+
+function isPluginPath({ segments, approvedDepth }: JudgedPath): boolean {
+  // Ancestors only: a user's own skill may legitimately be named "marketplace".
+  return segments.slice(approvedDepth, -1).some((segment) => PLUGIN_SEGMENTS.has(segment));
+}
+
+/**
+ * System locations are anchored at the filesystem root, so an approved root
+ * inside one covers it, while `lib` or `opt` further down is just a name.
+ */
+function isSystemPath({ segments, approvedDepth }: JudgedPath, os: SupportedOs): boolean {
   if (os === "win32") {
     const [drive, top] = segments;
-    return /^[a-z]:$/.test(drive ?? "") && WINDOWS_SYSTEM_DIRS.has(top ?? "");
+    return approvedDepth < 2 && /^[a-z]:$/.test(drive ?? "") && WINDOWS_SYSTEM_DIRS.has(top ?? "");
   }
-  return POSIX_SYSTEM_PREFIXES.some((prefix) => startsWithSegments(segments, prefix));
+  return POSIX_SYSTEM_PREFIXES.some(
+    (prefix) => approvedDepth < prefix.length && startsWithSegments(segments, prefix),
+  );
 }
 
 function matchHint(
@@ -166,20 +203,21 @@ function protectedSourceOf(
 ): { ownership: SkillOwnershipKind; reason: string } | null {
   // Either end of a link is enough: a link into a plugin cache and a plugin
   // directory linking out are both managed by someone else.
-  const paths = [input.lexicalPath, input.resolvedPath]
+  const judged = [input.lexicalPath, input.resolvedPath]
     .filter((value): value is string => value !== null)
-    .map((value) => segmentsOf(normalizePathForId(value, input.os)));
+    .map((value) => judgedPath(value, input));
+  const paths = judged.map(({ segments }) => segments);
 
   if (
     input.scope === "plugin" ||
     input.sourceKinds.includes("plugin") ||
-    paths.some((segments) => isPluginPath(segments))
+    judged.some((entry) => isPluginPath(entry))
   ) {
     return { ownership: "plugin-managed", reason: OWNERSHIP_REASON.pluginManaged };
   }
 
   const hints = (input.vendorPathHints ?? []).map((hint) => matchHint(paths, hint, input.os));
-  if (paths.some((segments) => isSystemPath(segments, input.os)) || hints.includes("builtin")) {
+  if (judged.some((entry) => isSystemPath(entry, input.os)) || hints.includes("builtin")) {
     return { ownership: "system-builtin", reason: OWNERSHIP_REASON.systemBuiltin };
   }
   if (

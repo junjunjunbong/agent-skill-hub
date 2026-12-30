@@ -17,9 +17,11 @@ steps and the OS / Node.js version.
 
 ## Threat model
 
-Agent Skill Hub is a **localhost-only, read-only** inventory tool. It assumes
-the machine's local user is trusted; it defends the boundary between this app
-and *other* software running on the same machine or in the same browser.
+Agent Skill Hub is a **localhost-only, offline-first** inventory and
+local-management tool. It assumes the machine's local user is trusted; it
+defends the boundary between this app and *other* software running on the same
+machine or in the same browser, and gates every local mutation behind explicit
+permission grants and crash-recoverable journaling.
 
 ### What the app defends against
 
@@ -64,9 +66,23 @@ and *other* software running on the same machine or in the same browser.
 
 ### Guarantees worth knowing
 
-- No telemetry, no crash upload, no external network calls at runtime.
-- No shell execution and no skill file-write APIs (the Prompt Center only
-  generates text for you to review).
+- **Explicit mutation authorization (Phase 7).** Read approval over `$HOME`
+  never authorizes writes or exports. Direct operations (`archive`,
+  `unlink-symlink`, `remove-broken-symlink`, `restore`) require: explicit
+  grants in `$HOME/.agent-skill-hub/permissions.json` (`0600`), non-protected
+  ownership (plugin/vendor/system sources remain protected), an immutable
+  `planDigest` match with explicit confirmation, live preflight verification
+  (`lstat`, `readlink`, `treeDigest`, live repointing-aware boundaries),
+  cross-process locking, and pre-mutation durable journaling. Corrupted
+  journal files suspend mutations until explicitly quarantined — they are
+  never auto-reset like caches.
+- **No external resource loading in Markdown.** `MarkdownView` disables raw
+  HTML, blocks all embedded images (including `http`/`https`/`data:`), and
+  restricts link schemes. Fastify adds CSP including `form-action 'none'`.
+- **No telemetry, no crash upload, no external network calls at runtime.**
+- **No arbitrary command-execution interface.** OS browser launching uses
+  platform openers (`open` / `xdg-open` / `cmd /c start` on Windows) only
+  for the generated loopback session URL.
 - All app state stays under `$HOME/.agent-skill-hub/`; state files are
   written atomically and corrupted files are backed up, never silently
   overwritten.

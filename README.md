@@ -18,16 +18,12 @@ conflicts, invalid frontmatter), and generates careful prompts for your
 coding agent when something needs fixing — while itself staying **read-only**
 and fully offline.
 
-> Status: **v0.3.0 is published** — inventory, diagnostics, snapshot
-> changes, the read-only Prompt Center, and the Phase 6 security hardening
-> (local sessions, exact origins, CSRF, approved roots, log masking) are
-> in place, CI-verified on macOS, Linux, and Windows. See the
-> [changelog](CHANGELOG.md),
-> [release notes](https://github.com/junjunjunbong/agent-skill-hub/releases/tag/v0.3.0),
-> [AGENT_SKILL_HUB_DEVELOPMENT_PLAN_KO.md](AGENT_SKILL_HUB_DEVELOPMENT_PLAN_KO.md)
-> for the full plan, and [docs/VERIFICATION.md](docs/VERIFICATION.md) for
-> recorded exit-criteria runs. Next up (not started): direct, journaled
-> cleanup actions with rollback (Phase 7).
+> Status: **v0.3.0 is published** on npm (`main`). On `feat/phase7-foundation`,
+> **Phase 7A (correctness & security hardening) and Phase 7B (planner,
+> journal, preflight, archive/unlink/broken-symlink/restore executor, API, and
+> CLI)** are implemented and verified locally (not yet released). Next up:
+> grant management UI/CLI, managed catalog (Phase 8), platform adapters
+> (Phase 9), and remote device sync (Phase 11).
 
 ## Install and first run
 
@@ -71,9 +67,10 @@ memory, by design.
 
 ## What it does
 
-- **59 built-in platforms** (Claude Code, Codex CLI, Cursor, Gemini CLI, …)
-  registered in a single schema-validated data file with per-OS,
-  $HOME-rooted candidate paths, plus your own custom platforms.
+- **60 built-in platforms** (Claude Code, Codex CLI, Cursor, Gemini CLI,
+  Grok Build, Hermes, …) registered in a single schema-validated data file
+  with per-OS, $HOME-rooted candidate paths, plus your own custom platforms
+  with collision preservation and evidence-level detection.
 - **Shared-root deduplication**: directories read by several platforms (e.g.
   `$HOME/.agents/skills`, shared by 8 platforms) are merged by real path into
   one scan root with many platform observations — including through symlinks.
@@ -90,6 +87,15 @@ memory, by design.
   directory stay unread until you explicitly approve the target directory.
   Approvals are validated (no filesystem roots, no home ancestors, no
   overlaps) and enforced again on every content read.
+- **Phase 7 local operations (foundation on `feat/phase7-foundation`)**:
+  canonical content `treeDigest`, reverse symlink dependency impact analysis,
+  honest ownership/read-only classification, explicit `permissions.json`
+  grants, crash-recoverable transaction journal, immutable `OperationPlan`,
+  live `preflightPlan`, and safe `archive`, `unlink-symlink`,
+  `remove-broken-symlink`, `restore`, `rollback`, and `recover` via both
+  `/api/v1/operations/*` and CLI (`plan`, `apply`, `rollback`, `journal`).
+  Grant management UI/CLI is not yet added, so mutations stay fail-closed
+  until grants exist in `$HOME/.agent-skill-hub/permissions.json`.
 
 ## Where your data lives
 
@@ -99,6 +105,10 @@ Everything the app writes stays under `$HOME/.agent-skill-hub/`:
 | ----------------------- | ------------------------------------------ |
 | `config.json`           | approved project roots                     |
 | `approved-roots.json`   | approved extra roots                       |
+| `permissions.json`      | explicit local operation grants (0600)     |
+| `journal/records/`      | durable operation journal records (0600)   |
+| `archive/`              | reversible archives & link backups         |
+| `locks/`                | cross-process advisory lock files          |
 | `platforms.custom.json` | your custom platforms                      |
 | `snapshots/`            | current scan snapshot + bounded history    |
 | `cache/`                | SKILL.md parse/hash cache                  |
@@ -126,8 +136,12 @@ continues with defaults — delete or inspect those at your leisure.
 - Logs mask your home directory to `~` and redact
   token/cookie/session/CSRF-bearing fields; unexpected errors return an
   opaque `internal-error` body with no stack or path.
-- No skill file-write APIs, no shell execution, no telemetry, no external
-  network requests at runtime.
+- No shell execution for user input, no telemetry, no external network
+  requests at runtime. Direct local filesystem actions require explicit
+  per-root permission grants in `permissions.json`, live preflight, exact
+  `planDigest` confirmation, and durable pre-mutation journaling.
+- Strict CSP (`default-src 'self'; img-src 'self' data:; form-action 'none'; …`)
+  and Markdown preview blocks all embedded images and unsafe link schemes.
 
 See [SECURITY.md](SECURITY.md) for the threat model and how to report
 vulnerabilities.
@@ -203,6 +217,12 @@ require the CSRF header.
 | GET               | `/api/v1/skill-variants`, `/instances` | inventory                               |
 | GET               | `/api/v1/problems`, `/changes`         | diagnostics and snapshot diffs          |
 | POST              | `/api/v1/prompts/preview`              | calculate impact and generate a prompt  |
+| POST              | `/api/v1/operations/plan`              | build an immutable dry-run/action plan  |
+| POST              | `/api/v1/operations/apply`             | apply a confirmed plan with digest      |
+| POST              | `/api/v1/operations/:id/rollback`      | roll back a committed/blocked operation |
+| GET               | `/api/v1/operations/journal`           | inspect journal health and records      |
+| POST              | `/api/v1/operations/recover`           | reconcile pending journal operations    |
+| POST              | `/api/v1/operations/journal/quarantine` | explicitly quarantine a corrupt record |
 
 ## License
 

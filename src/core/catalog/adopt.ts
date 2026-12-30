@@ -394,6 +394,8 @@ export interface CommittedImport {
   skill: CatalogSkillDto;
   revision: CatalogRevisionDto;
   source: CatalogSourceDto;
+  /** True when the content was found in a revision of the skill and none was added. */
+  reusedRevision: boolean;
 }
 
 export interface ImportDirectoryOptions {
@@ -427,7 +429,8 @@ export interface ImportDirectoryOptions {
    * With `skillId`: the revision of that skill which the content was edited from,
    * and so its only parent. The head moves along only if it is that revision. If
    * the same edit was captured before, that revision is used again; content that
-   * was not edited at all is refused as `duplicate-revision`.
+   * was not edited at all is refused as `duplicate-revision`. On Windows, which has
+   * no executable bit, files keep the one that they have in that revision.
    */
   editedFromRevisionId?: string;
   /** See `StageDirectoryOptions`; what was left out is named in the warnings. */
@@ -438,10 +441,8 @@ export interface ImportDirectoryOptions {
   withinTransaction?: (committed: CommittedImport) => void;
 }
 
-export interface ImportDirectoryResult extends CatalogImportResult {
-  /** True when the content was found in a revision of the skill and none was added. */
-  reusedRevision: boolean;
-}
+export interface ImportDirectoryResult
+  extends CatalogImportResult, Pick<CommittedImport, "reusedRevision"> {}
 
 /**
  * Captures a directory as an immutable revision. The source is never modified.
@@ -482,7 +483,12 @@ export async function importDirectoryToCatalog(
         skipRuntimeDirs: opts.skipRuntimeDirs === true,
       },
     );
-    const stored = await objectStore.storeDirectoryPackage(stagingPath, { ...limits, os });
+    const executablePaths = await inheritedExecutables(opts);
+    const stored = await objectStore.storeDirectoryPackage(stagingPath, {
+      ...limits,
+      os,
+      ...(executablePaths === null ? {} : { executablePaths }),
+    });
     const fallbackName = opts.slug ?? path.basename(sourceReal);
     const entryName = await readEntryName(stagingPath, fallbackName);
     await opts.beforeCommit?.({ sourceReal, treeDigest: stored.treeDigest });
@@ -508,6 +514,28 @@ export async function importDirectoryToCatalog(
   } finally {
     await fs.rm(stagingPath, { recursive: true, force: true });
   }
+}
+
+/**
+ * The files that an edited revision had marked as executable, where the disk cannot
+ * say so. Null when it can, or when nothing was edited. A manifest that cannot be
+ * read fails the import: without it the bits would be lost without a trace.
+ */
+async function inheritedExecutables({
+  os,
+  store,
+  objectStore,
+  editedFromRevisionId,
+}: ImportDirectoryOptions): Promise<ReadonlySet<string> | null> {
+  const parent =
+    os === "win32" && editedFromRevisionId !== undefined
+      ? store.getRevision(editedFromRevisionId)
+      : null;
+  if (parent === null) {
+    return null;
+  }
+  const { entries } = await objectStore.readManifest(parent.treeDigest);
+  return new Set(entries.filter((entry) => entry.executable).map((entry) => entry.path));
 }
 
 /** Importing the Hub's own state would copy the catalog into itself. */
@@ -560,7 +588,7 @@ function commitImport(
   opts: ImportDirectoryOptions,
   stored: StoredPackage,
   { sourceReal, entryName, now }: { sourceReal: string; entryName: string; now: string },
-): CommittedImport & { reusedRevision: boolean } {
+): CommittedImport {
   const { store, editedFromRevisionId } = opts;
   const { treeDigest, riskFlags } = stored;
 

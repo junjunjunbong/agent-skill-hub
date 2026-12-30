@@ -326,6 +326,8 @@ function renderWith(element: ReactElement, routes: Routes) {
     posts: () => calls.filter((call) => call.method === "POST"),
     gets: (url: string) => calls.filter((call) => call.method === "GET" && call.url === url),
     rerender: (next: ReactElement) => view.rerender(wrap(next)),
+    /** Asks the server for everything again, as the app does by itself now and then. */
+    refresh: () => queryClient.invalidateQueries(),
   };
 }
 
@@ -563,6 +565,40 @@ describe("LibraryPage", () => {
     expect(within(result).getByText("missing-object")).toBeDefined();
   });
 
+  it("escapes what the server says when it quotes untrusted text", async () => {
+    const quoted = "bad\u202e page\u001b[2K";
+    const shown = "bad\\u202e page\\u001b[2K";
+    renderWith(<LibraryPage />, {
+      [`GET ${API}/skills`]: listOf([activeSummary], { ...suspendedHealth, suspendReason: quoted }),
+      [`POST ${API}/fsck`]: ok({
+        ...fsckReport,
+        ok: false,
+        issues: [
+          { severity: "error", code: "missing-object", subject: "\u202esubject", message: quoted },
+        ],
+      } satisfies CatalogFsckReportDto),
+    });
+    expect((await screen.findByRole("alert")).textContent).toContain(shown);
+    fireEvent.click(button("Run fsck"));
+    const result = await screen.findByRole("alert", { name: "fsck result" });
+    expect(result.textContent).toContain(shown);
+    expect(document.body.innerHTML).not.toMatch(/[\p{Cc}\u202e]/u);
+  });
+
+  it("escapes a refusal that quotes untrusted text", async () => {
+    const refusal = refuse(409, "catalog-busy", "locked by \u202epid 1");
+    renderWith(<LibraryPage />, {
+      [`GET ${API}/skills`]: listOf([activeSummary]),
+      [`POST ${API}/fsck`]: refusal,
+      [`POST ${API}/installations/verify`]: refusal,
+    });
+    await screen.findByRole("table", { name: "Managed skills" });
+    fireEvent.click(button("Run fsck"));
+    await screen.findByText("Could not run fsck: locked by \\u202epid 1");
+    fireEvent.click(button("Verify installations"));
+    await screen.findByText("Could not verify installations: locked by \\u202epid 1");
+  });
+
   it("surfaces a load failure and still offers fsck", async () => {
     renderWith(<LibraryPage />, {
       [SKILLS]: refuse(500, "catalog-unavailable", "catalog.db cannot be opened"),
@@ -797,6 +833,25 @@ describe("LibrarySkillPage", () => {
     expect(await screen.findByText("/work/\\u202elliks")).toBeDefined();
   });
 
+  it("escapes where a source is from and what a refusal quotes", async () => {
+    renderWith(page, {
+      ...routes,
+      [`GET ${DETAIL_URL}`]: ok({
+        ...skillDetail,
+        sources: [{ ...source, localOrigin: "/home/\u202elliks", upstreamRef: "git\u2066@host" }],
+      } satisfies CatalogSkillDetailDto),
+      [`POST ${DETAIL_URL}/retire`]: refuse(409, "catalog-busy", "locked by \u202epid 1"),
+    });
+    const sources = within(await screen.findByRole("list", { name: "Sources" }));
+    expect(sources.getByText("/home/\\u202elliks")).toBeDefined();
+    expect(sources.getByText("git\\u2066@host")).toBeDefined();
+    fireEvent.click(screen.getByLabelText(CONFIRM));
+    fireEvent.click(button("Retire skill"));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Could not retire skill: locked by \\u202epid 1",
+    );
+  });
+
   describe("forget", () => {
     const FORGET = "Forget this record only — files on disk will not be deleted";
     // The ID is only an opaque string here, so it must be encoded.
@@ -966,6 +1021,25 @@ describe("LibrarySkillPage", () => {
       expect(row.queryByRole("status")).toBeNull();
     });
 
+    it("is not offered for a retired skill, which can only be forgotten", async () => {
+      renderWith(page, {
+        ...routes,
+        [`GET ${DETAIL_URL}`]: ok({
+          ...skillDetail,
+          skill: { ...skill, lifecycleState: "retired" },
+          installations: [driftedInstallation],
+        } satisfies CatalogSkillDetailDto),
+      });
+      const row = await findRow(driftedInstallation);
+      expect(row.queryByRole("form", { name: "Accept current content" })).toBeNull();
+      expect(row.queryByRole("button", { name: "Accept current content" })).toBeNull();
+      expect(row.getByRole("form", { name: "Forget installation" })).toBeDefined();
+      expect(row.getByRole("button", { name: "Forget" })).toBeDefined();
+      const hint = row.getByText(/Do not overwrite them silently/).textContent;
+      expect(hint).toContain("use Forget to stop managing this directory");
+      expect(hint).not.toContain("Accept current content");
+    });
+
     it("is not offered while the catalog is suspended", async () => {
       renderWith(page, {
         ...routes,
@@ -1133,6 +1207,29 @@ describe("InstancePage import", () => {
       expect(button("Import to Library").disabled).toBe(true);
     });
 
+    it("forgets a confirmed new skill when another target was selected since", async () => {
+      let retired = false;
+      const view = renderWith(page, {
+        ...routes,
+        [SKILLS]: () => listOf(retired ? [retiredSummary] : [activeSummary]),
+      });
+      await screen.findByRole("option", { name: "Deploy Helper (deploy-helper)" });
+      fireEvent.click(confirmBox());
+      expect(confirmBox().checked).toBe(true);
+      fireEvent.change(target(), { target: { value: skill.skillId } });
+      expect(confirmBox().checked).toBe(false);
+
+      // Retired elsewhere, which puts the form back to what was confirmed at first.
+      retired = true;
+      await view.refresh();
+      await waitFor(() => expect(optionLabels()).toEqual(["Create a new skill"]));
+      expect(target().value).toBe("");
+      expect(confirmBox().checked).toBe(false);
+      expect(button("Import to Library").disabled).toBe(true);
+      fireEvent.submit(screen.getByRole("form", { name: "Import to Library" }));
+      expect(view.posts()).toEqual([]);
+    });
+
     it("does not turn into a confirmed new skill when the selected one is retired", async () => {
       let retired = false;
       const view = renderWith(page, {
@@ -1218,6 +1315,23 @@ describe("InstancePage import", () => {
     expect(await screen.findByText(reason)).toBeDefined();
     expect(button("Import to Library").disabled).toBe(true);
     expect(screen.queryByRole("checkbox")).toBeNull();
+  });
+
+  it("escapes paths and refusals that try to disguise themselves", async () => {
+    const lexicalPath = "/home/test/\u202elliks";
+    renderWith(page, {
+      ...instanceRoutes({ ...instance, lexicalPath, nestedSkillDirs: ["a\u2066b"] }),
+      [IMPORT]: refuse(409, "instance-changed", `${lexicalPath} no longer exists`),
+    });
+    await screen.findByRole("form", { name: "Import to Library" });
+    expect(screen.getByText("/home/test/\\u202elliks")).toBeDefined();
+    expect(screen.getByText("a\\u2066b")).toBeDefined();
+    fireEvent.click(confirmBox());
+    fireEvent.click(button("Import to Library"));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Could not import: /home/test/\\u202elliks no longer exists",
+    );
+    expect(document.body.textContent).not.toMatch(/[\u202e\u2066]/);
   });
 
   it("does not carry a confirmation over to another instance", async () => {

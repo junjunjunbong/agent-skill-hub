@@ -110,7 +110,9 @@ export function SuspendedBanner({ health }: { health: CatalogHealthDto | undefin
       className="mt-4 rounded border border-red-300 bg-red-50 px-3 py-2 text-[13px] text-red-800"
     >
       <p className="font-bold">Catalog suspended</p>
-      <p className="mt-0.5 break-words">{health.suspendReason ?? "No reason was recorded."}</p>
+      <p className="mt-0.5 break-words">
+        {escapeUnsafeText(health.suspendReason ?? "No reason was recorded.")}
+      </p>
       <p className="mt-1">
         All catalog mutations are halted, and what is shown here may be incomplete. Nothing is
         repaired automatically: inspect the catalog with fsck, then restore its files from a backup
@@ -212,10 +214,10 @@ function FsckSummary({ report }: { report: CatalogFsckReportDto }) {
             <li key={`${issue.code}:${issue.subject}:${issue.message}`} className="break-all">
               <span className="font-semibold">{issue.severity}</span>{" "}
               <code className="font-mono text-[11px]">{issue.code}</code>{" "}
-              <code className="font-mono text-[11px]" title={issue.subject}>
-                {shortHash(issue.subject, 12)}
+              <code className="font-mono text-[11px]" title={escapeUnsafeText(issue.subject)}>
+                {escapeUnsafeText(shortHash(issue.subject, 12))}
               </code>{" "}
-              {issue.message}
+              {escapeUnsafeText(issue.message)}
             </li>
           ))}
         </ul>
@@ -369,13 +371,13 @@ export function LibraryPage() {
 
       {verify.isError && (
         <p role="alert" className="mt-4 text-[13px] text-red-700">
-          Could not verify installations: {verify.error.message}
+          Could not verify installations: {escapeUnsafeText(verify.error.message)}
         </p>
       )}
       {verify.data !== undefined && <VerifySummary result={verify.data} />}
       {fsck.isError && (
         <p role="alert" className="mt-4 text-[13px] text-red-700">
-          Could not run fsck: {fsck.error.message}
+          Could not run fsck: {escapeUnsafeText(fsck.error.message)}
         </p>
       )}
       {fsck.data !== undefined && <FsckSummary report={fsck.data} />}
@@ -383,7 +385,7 @@ export function LibraryPage() {
       {skillsQuery.isPending && <p className="mt-4 text-sm text-zinc-500">Loading library…</p>}
       {skillsQuery.isError && (
         <p role="alert" className="mt-4 text-sm text-red-700">
-          Failed to load library: {skillsQuery.error.message}
+          Failed to load library: {escapeUnsafeText(skillsQuery.error.message)}
           {data !== undefined && " The list below may be out of date."}
         </p>
       )}

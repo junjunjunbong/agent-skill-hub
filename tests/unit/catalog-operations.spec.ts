@@ -1215,6 +1215,43 @@ describe("rollback", PARALLEL, () => {
     expect(await world.record(dir)).toBeNull();
   });
 
+  it("leaves a directory alone that was forgotten since", async () => {
+    const world = await World.create();
+    const { dir, installation, result } = await world.deploy({ writeMarker: true });
+    const { installationId } = installation;
+    await world.catalog.forgetInstallation({ installationId, confirm: true });
+    const before = await contentsOf(world.context.homeDir);
+    // Asking again does not change the answer.
+    for (let round = 0; round < 2; round += 1) {
+      const blocked = await world.service().rollback(result.operationId);
+      expect(blocked).toMatchObject({ state: "ROLLBACK_BLOCKED", restoredPaths: [] });
+      expect(errorCodes(blocked)).toEqual(["catalog-changed"]);
+    }
+    await world.expectVersion(dir, 1);
+    const after = await contentsOf(world.context.homeDir);
+    const isUserFile = ([name]: [string, string]) => !name.startsWith(".agent-skill-hub");
+    expect(Object.entries(after).filter(isUserFile)).toEqual(
+      Object.entries(before).filter(isUserFile),
+    );
+    expect(await exists(path.join(world.context.archiveDir, "rolled-back"))).toBe(false);
+    expect((await world.events()).at(-1)?.eventType).toBe("installation_forgotten");
+  });
+
+  it("can be repeated when it ended before the journal knew that it was done", async () => {
+    const world = await World.create();
+    const { dir, result } = await world.deploy();
+    const crash = vi.spyOn(world.journal, "transition").mockRejectedValueOnce(new Crash("crashed"));
+    await expect(world.service().rollback(result.operationId)).rejects.toThrow(Crash);
+    crash.mockRestore();
+    // Copy and record are gone, which must not be taken for a forgotten one.
+    expect(await exists(dir)).toBe(false);
+    expect(await world.record(dir)).toBeNull();
+    expect(await world.service().rollback(result.operationId)).toMatchObject({
+      state: "ROLLED_BACK",
+      errors: [],
+    });
+  });
+
   it("restores the previous version of an update with its record and marker", async () => {
     const world = await World.create();
     const { dir, installation, plan, updated } = await world.deployAndUpdate({
@@ -1416,6 +1453,25 @@ describe("environments that a skill creates when it is used", PARALLEL, () => {
       reasons: ["internal-symlink:node_modules"],
     });
     expect(check).not.toHaveProperty("runtimeDirsPresent");
+  });
+
+  it("is named by the plan of an update, which takes it into the archive", async () => {
+    const world = await World.create();
+    const { dir, installation } = await world.deploy();
+    const { installationId } = installation;
+    const aboutRuntimeDirs = ({ warnings }: OperationPlan) =>
+      warnings.filter((warning) => warning.includes("runtime directories"));
+    expect(aboutRuntimeDirs(await world.planUpdate(installationId))).toEqual([]);
+    await use(dir, "first");
+    const plan = await world.planUpdate(installationId);
+    expect(plan.blockers).toEqual([]);
+    const warning =
+      "Local runtime directories will move into the archive with the old copy and need " +
+      "recreating after the update: .venv, scripts/node_modules, tools/VENV";
+    expect(plan.items[0]!.warnings).toContain(warning);
+    expect(aboutRuntimeDirs(plan)).toEqual([`${dir}: ${warning}`]);
+    // It is part of what the user confirms.
+    expect(plan.planDigest).toBe(computePlanDigest(plan));
   });
 
   it("does not keep an update or its rollback from working", async () => {

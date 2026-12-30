@@ -13,7 +13,11 @@ import {
 import type { SupportedOs } from "../../shared/os.js";
 import { isPathInside, normalizePathForId } from "../paths.js";
 import { loadExpectedContent, verifyDirectoryMatchesManifest } from "./adopt.js";
-import { readHubManagedMarker, verifyMarkerAgainstAuthority } from "./marker.js";
+import {
+  MARKER_DIGEST_STALE,
+  readHubManagedMarker,
+  verifyMarkerAgainstAuthority,
+} from "./marker.js";
 import { findDirectoriesNamed, type ObjectStore } from "./object-store.js";
 import { CatalogStoreError, type CatalogStore } from "./store.js";
 
@@ -229,7 +233,9 @@ export interface VerifyInstallationsOptions extends InspectInstallationOptions {
  * `drift_detected` is recorded when an installation enters a state other than
  * `current`, not again while it stays there. Likewise `fake_marker_detected` is
  * recorded when a marker starts to contradict the record. A check that could not
- * look at the marker neither ends nor starts that.
+ * look at the marker neither ends nor starts that. The Hub's own marker with an
+ * outdated digest is no fake one: it is reported in the check, but not stored as a
+ * mismatch, which would keep a fake one that replaces it from being noticed.
  */
 export async function verifyInstallations(
   store: CatalogStore,
@@ -267,6 +273,7 @@ function recordCheck(
   const { driftState, previousState, markerStatus, checkedAt } = check;
   const changed = driftState !== previousState;
   const previousMarkerStatus = inst.lastMarkerStatus ?? null;
+  const isStaleMarker = check.reasons.includes(MARKER_DIGEST_STALE);
   const event = {
     skillId: inst.skillId,
     revisionId: inst.installedRevisionId,
@@ -275,7 +282,11 @@ function recordCheck(
   store.transaction(() => {
     store.updateInstallationCheck(inst.installationId, {
       driftState,
-      lastMarkerStatus: markerInspected ? markerStatus : previousMarkerStatus,
+      lastMarkerStatus: isStaleMarker
+        ? null
+        : markerInspected
+          ? markerStatus
+          : previousMarkerStatus,
       lastVerifiedAt: checkedAt,
       updatedAt: changed ? checkedAt : inst.updatedAt,
     });
@@ -295,7 +306,7 @@ function recordCheck(
         },
       });
     }
-    if (markerStatus === "mismatch" && previousMarkerStatus !== "mismatch") {
+    if (markerStatus === "mismatch" && !isStaleMarker && previousMarkerStatus !== "mismatch") {
       store.recordEvent({
         ...event,
         eventType: "fake_marker_detected",

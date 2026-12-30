@@ -427,6 +427,78 @@ describe("managed operations", SLOW, () => {
     expect(await world.run()).toBe("echo twp\n");
   });
 
+  it("keeps the bits of the files that are still there when an edit is accepted", async () => {
+    const world = await World.create();
+    await world.deploy();
+    const { installationId } = (await world.catalog.lookupInstallationByRealPath(world.dir))!;
+    const accept = async () => {
+      const { revision } = await world.catalog.acceptCurrentContent({
+        installationId,
+        confirm: true,
+      });
+      const { entries } = await objectStore.readManifest(revision.treeDigest);
+      return {
+        revision,
+        files: Object.fromEntries(entries.map((entry) => [entry.path, entry.executable])),
+      };
+    };
+    await fs.writeFile(path.join(world.dir, RUN), "echo mine\n");
+    await fs.writeFile(path.join(world.dir, "scripts", "new.sh"), "echo new\n");
+    const first = await accept();
+    expect(first.files).toEqual({
+      "SKILL.md": false,
+      "notes.md": false,
+      [RUN]: true,
+      "scripts/new.sh": false,
+    });
+    expect(await world.driftState()).toEqual(["current"]);
+    expect(await world.catalog.runFsck()).toMatchObject({
+      ok: true,
+      orphanManifestDigests: [],
+    });
+
+    // They also outlast the next edit, but not the file itself.
+    await fs.appendFile(path.join(world.dir, "notes.md"), "mine\n");
+    const second = await accept();
+    expect(second.files).toEqual(first.files);
+    expect(second.revision.parentRevisionIds).toEqual([first.revision.revisionId]);
+    await fs.rename(path.join(world.dir, RUN), path.join(world.dir, "scripts", "moved.sh"));
+    expect((await accept()).files).toEqual({
+      "SKILL.md": false,
+      "notes.md": false,
+      "scripts/moved.sh": false,
+      "scripts/new.sh": false,
+    });
+    expect(await world.driftState()).toEqual(["current"]);
+  });
+
+  it("accepts nothing while it cannot tell an edit from missing bits", async () => {
+    const world = await World.create();
+    await world.deploy();
+    const installation = (await world.catalog.lookupInstallationByRealPath(world.dir))!;
+    const { installationId, installedTreeDigest } = installation;
+    const accept = () => world.catalog.acceptCurrentContent({ installationId, confirm: true });
+    const realOpen = fs.open.bind(fs);
+    let failures = 0;
+    vi.spyOn(fs, "open").mockImplementation(async (target, ...rest) => {
+      if (target === path.join(world.dir, "notes.md") && failures === 0) {
+        failures += 1;
+        throw Object.assign(new Error("in use"), { code: "EBUSY" });
+      }
+      return realOpen(target, ...rest);
+    });
+    try {
+      await expect(accept()).rejects.toMatchObject({ code: "unreadable" });
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(failures).toBe(1);
+    await fs.rm(objectStore.manifestPath(installedTreeDigest), { force: true });
+    await expect(accept()).rejects.toMatchObject({ code: "manifest-missing" });
+    expect(await world.catalog.lookupInstallationByRealPath(world.dir)).toEqual(installation);
+    expect((await world.catalog.getSkillDetail(world.skillId)).revisions).toHaveLength(2);
+  });
+
   it("does not take missing bits for an edit that could be accepted", async () => {
     const world = await World.create();
     await world.deploy();

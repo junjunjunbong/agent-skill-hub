@@ -2,6 +2,7 @@ import { useId, useState, type ReactNode } from "react";
 import type {
   CatalogAcceptCurrentResult,
   CatalogForgetInstallationResult,
+  CatalogLifecycleState,
   CatalogRevisionDto,
   CatalogRevisionManifestDto,
   CatalogSourceDto,
@@ -87,7 +88,7 @@ function RetireForm({ skillId, suspended }: { skillId: string; suspended: boolea
       </div>
       {retire.isError && (
         <p role="alert" className="mt-2 text-[12px] text-red-700">
-          Could not retire skill: {retire.error.message}
+          Could not retire skill: {escapeUnsafeText(retire.error.message)}
         </p>
       )}
     </form>
@@ -234,7 +235,7 @@ function RevisionsSection({
                   <p className="text-[12px] text-zinc-500">Loading manifest…</p>
                 ) : revisionQuery.isError ? (
                   <p role="alert" className="text-[12px] text-red-700">
-                    Could not load manifest: {revisionQuery.error.message}
+                    Could not load manifest: {escapeUnsafeText(revisionQuery.error.message)}
                   </p>
                 ) : (
                   <Manifest manifest={revisionQuery.data.manifest} />
@@ -320,7 +321,7 @@ function ForgetForm({
       </div>
       {forget.isError && (
         <p role="alert" className="mt-2 text-[12px] break-words text-red-700">
-          Could not forget this installation: {forget.error.message}
+          Could not forget this installation: {escapeUnsafeText(forget.error.message)}
           <PermissionHint error={forget.error} />
         </p>
       )}
@@ -420,10 +421,12 @@ function AcceptSuccess({ result }: { result: CatalogAcceptCurrentResult }) {
 
 function InstallationItem({
   installation,
+  lifecycleState,
   suspended,
   onForgotten,
 }: {
   installation: ManagedInstallationDto;
+  lifecycleState: CatalogLifecycleState;
   suspended: boolean;
   onForgotten: (result: CatalogForgetInstallationResult) => void;
 }) {
@@ -431,6 +434,8 @@ function InstallationItem({
   // Kept here, because the form goes away with the drift while its outcome must stay.
   const accept = useAcceptCurrentContent();
   const isDrifted = installation.driftState === "drifted";
+  // A retired skill takes no new revision, so accepting could only be refused.
+  const isRetired = lifecycleState === "retired";
 
   return (
     <li className="rounded border border-zinc-200 bg-white px-3 py-2">
@@ -459,15 +464,17 @@ function InstallationItem({
           The files on disk differ from the installed revision. Do not overwrite them silently:
           review the local changes first.
           {!suspended &&
-            " Then use Accept current content to keep them as a new revision, or Forget to stop managing this directory."}
+            (isRetired
+              ? " This skill is retired and takes no new revisions, so use Forget to stop managing this directory."
+              : " Then use Accept current content to keep them as a new revision, or Forget to stop managing this directory.")}
         </p>
       )}
-      {isDrifted && !suspended && (
+      {isDrifted && !suspended && !isRetired && (
         <AcceptCurrentForm installationId={installationId} accept={accept} />
       )}
       {accept.isError && (
         <p role="alert" className="mt-2 text-[12px] break-words text-red-700">
-          Could not accept the current content: {accept.error.message}
+          Could not accept the current content: {escapeUnsafeText(accept.error.message)}
           <PermissionHint error={accept.error} />
         </p>
       )}
@@ -479,9 +486,11 @@ function InstallationItem({
 
 function InstallationsSection({
   installations,
+  lifecycleState,
   suspended,
 }: {
   installations: ManagedInstallationDto[];
+  lifecycleState: CatalogLifecycleState;
   suspended: boolean;
 }) {
   const [forgotten, setForgotten] = useState<CatalogForgetInstallationResult | null>(null);
@@ -509,6 +518,7 @@ function InstallationsSection({
             <InstallationItem
               key={installation.installationId}
               installation={installation}
+              lifecycleState={lifecycleState}
               suspended={suspended}
               onForgotten={setForgotten}
             />
@@ -525,10 +535,10 @@ function SourceItem({ source }: { source: CatalogSourceDto }) {
       <span className={NEUTRAL_BADGE}>{source.kind}</span>
       <span className={NEUTRAL_BADGE}>{source.trustState}</span>
       {source.localOrigin !== null && (
-        <code className="font-mono break-all">{source.localOrigin}</code>
+        <code className="font-mono break-all">{escapeUnsafeText(source.localOrigin)}</code>
       )}
       {source.upstreamRef !== null && (
-        <code className="font-mono break-all">{source.upstreamRef}</code>
+        <code className="font-mono break-all">{escapeUnsafeText(source.upstreamRef)}</code>
       )}
       <span className="ml-auto text-[11px] text-zinc-500">{formatDate(source.createdAt)}</span>
     </li>
@@ -547,7 +557,7 @@ export function LibrarySkillPage({ skillId }: { skillId: string }) {
       <div className="p-6">
         <SuspendedBanner health={health.data} />
         <p className="mt-4 text-sm text-red-700" role="alert">
-          Failed to load managed skill: {detail.error?.message}
+          Failed to load managed skill: {escapeUnsafeText(detail.error?.message ?? "")}
         </p>
         <a
           href={hrefTo(["library"])}
@@ -588,7 +598,8 @@ export function LibrarySkillPage({ skillId }: { skillId: string }) {
       <SuspendedBanner health={health.data} />
       {detail.isError && (
         <p role="alert" className="mt-4 text-[13px] text-red-700">
-          Could not refresh this skill: {detail.error.message} What is shown may be out of date.
+          Could not refresh this skill: {escapeUnsafeText(detail.error.message)} What is shown may
+          be out of date.
         </p>
       )}
 
@@ -598,7 +609,11 @@ export function LibrarySkillPage({ skillId }: { skillId: string }) {
 
       <RevisionsSection revisions={revisions} headRevisionId={skill.headRevisionId} />
 
-      <InstallationsSection installations={installations} suspended={suspended} />
+      <InstallationsSection
+        installations={installations}
+        lifecycleState={skill.lifecycleState}
+        suspended={suspended}
+      />
 
       <Section title={`Sources (${sources.length})`}>
         {sources.length === 0 ? (

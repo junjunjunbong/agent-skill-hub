@@ -1043,12 +1043,29 @@ async function draftManaged(
     item.target.ownership = classification.ownership;
     item.target.writeAuthority = classification.writeAuthority;
   }
+  if (kind === "update-managed" && refusals.length === 0) {
+    // Only now the place is known to be approved, and may be looked into.
+    item.warnings.push(...(await runtimeDirWarnings(item.target.lexicalPath)));
+  }
   return {
     items: [item],
     blockers: refusals.map((refusal) => `${item.target.lexicalPath}: ${refusal}`),
     warnings: [],
     highRisk,
   };
+}
+
+/** An update replaces the whole directory, so what the skill created in it goes too. */
+async function runtimeDirWarnings(lexicalPath: string): Promise<string[]> {
+  // Loaded on demand: it brings SQLite along, which no other operation needs.
+  const { findRuntimeDirs } = await import("../catalog/drift.js");
+  const found = await findRuntimeDirs(lexicalPath);
+  return found.length === 0
+    ? []
+    : [
+        "Local runtime directories will move into the archive with the old copy and " +
+          `need recreating after the update: ${found.join(", ")}`,
+      ];
 }
 
 /** The revision with the skill it belongs to. Rejects when the catalog has none. */

@@ -72,6 +72,7 @@ const STATUS_BY_CODE: Record<CatalogServiceErrorCode, number> = {
   "catalog-unavailable": 503,
 
   "catalog-suspended": 409,
+  "operation-pending": 409,
   "catalog-busy": 409,
   "instance-changed": 409,
   "skill-retired": 409,

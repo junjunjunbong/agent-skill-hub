@@ -18,11 +18,12 @@ import type {
   CatalogVerifyResult,
   ManagedInstallationDto,
 } from "../../shared/contracts/catalog.js";
-import type { OperationPermission } from "../../shared/contracts/operations.js";
+import type { JournalRecord, OperationPermission } from "../../shared/contracts/operations.js";
 import type { ScanSnapshot } from "../../shared/contracts/scans.js";
 import type { SkillInstanceDto } from "../../shared/contracts/skills.js";
 import type { SupportedOs } from "../../shared/os.js";
-import { normalizePathForId } from "../paths.js";
+import { JournalSuspendedError, OperationJournal } from "../operations/journal.js";
+import { isPathInside, normalizePathForId } from "../paths.js";
 import {
   classifyOwnership,
   detectHubManagedMarker,
@@ -48,6 +49,7 @@ import {
   cleanupStaleStagingDirs,
   importDirectoryToCatalog,
   loadExpectedContent,
+  MAX_NOTE_CHARS,
   requireActiveSkill,
   stripControlChars,
   verifyDirectoryMatchesManifest,
@@ -85,6 +87,8 @@ export type CatalogServiceErrorCode =
   | "protected-source"
   /** The database refuses every mutation until its problem is resolved. */
   | "catalog-suspended"
+  /** An unfinished operation may still change the directory or its record. */
+  | "operation-pending"
   /** Another process holds the lock or the database; trying again may help. */
   | "catalog-busy"
   | "catalog-unavailable"
@@ -116,6 +120,10 @@ function toServiceError(error: unknown): unknown {
   }
   if (error instanceof CatalogSuspendedError) {
     return wrap("catalog-suspended", error.message);
+  }
+  if (error instanceof JournalSuspendedError) {
+    // A record that cannot be read may be of an operation that is not finished.
+    return wrap("operation-pending", error.message);
   }
   if (error instanceof FileLockTimeoutError) {
     return wrap("catalog-busy", error.message);
@@ -219,13 +227,19 @@ interface LiveSource {
  * call into this service. The locks are not reentrant either, so nothing that
  * runs inside `withLockedCatalog` may call another locking method.
  *
+ * `forgetInstallation` and `acceptCurrentContent` take both locks themselves, in
+ * that order, and so must not be called by anyone who holds either of them.
+ *
  * Reads take no lock. Only an authorized import or adoption, and
  * `withLockedCatalog`, create a catalog that does not exist yet.
  */
 export class CatalogService {
   private readonly objectStore: ObjectStore;
+  /** Only read here, to stay out of the way of operations. */
+  private readonly journal: OperationJournal;
 
   constructor(private readonly deps: CatalogServiceDeps) {
+    this.journal = new OperationJournal(deps.context);
     this.objectStore = new ObjectStore({
       objectsDir: deps.context.catalogObjectsDir,
       manifestsDir: deps.context.catalogManifestsDir,
@@ -413,38 +427,34 @@ export class CatalogService {
    * Stops managing a directory, whatever state it is in. Only the record goes:
    * nothing on disk is looked at, changed or removed, and an auxiliary marker
    * that stays behind proves nothing without the record.
+   *
+   * Refused as `operation-pending` while an unfinished operation involves the
+   * directory: recovering or undoing it relies on the record.
    */
   async forgetInstallation({
     installationId,
     confirm,
   }: CatalogForgetRequest): Promise<CatalogForgetInstallationResult> {
     assertConfirmed(confirm);
-    return this.withExistingCatalog(
-      () => {
-        throw installationNotFound(installationId);
-      },
-      async ({ store }) =>
-        store.transaction(() => {
-          const { skillId, lexicalPath, driftState, installedRevisionId } = requireInstallation(
-            store,
+    return this.withSettledInstallation(installationId, async ({ store }, installation) =>
+      store.transaction(() => {
+        const { skillId, lexicalPath, driftState, installedRevisionId } = installation;
+        const forgottenAt = new Date().toISOString();
+        store.deleteInstallation(installationId);
+        store.recordEvent({
+          eventType: "installation_forgotten",
+          skillId,
+          revisionId: installedRevisionId,
+          detail: {
             installationId,
-          );
-          const forgottenAt = new Date().toISOString();
-          store.deleteInstallation(installationId);
-          store.recordEvent({
-            eventType: "installation_forgotten",
-            skillId,
-            revisionId: installedRevisionId,
-            detail: {
-              installationId,
-              lexicalPath,
-              previousDriftState: driftState,
-              previousRevisionId: installedRevisionId,
-            },
-            now: forgottenAt,
-          });
-          return { installationId, skillId, lexicalPath, forgottenAt };
-        }),
+            lexicalPath,
+            previousDriftState: driftState,
+            previousRevisionId: installedRevisionId,
+          },
+          now: forgottenAt,
+        });
+        return { installationId, skillId, lexicalPath, forgottenAt };
+      }),
     );
   }
 
@@ -456,14 +466,14 @@ export class CatalogService {
    * The new revision descends from the installed one, even when the head of the
    * skill has moved on, which it then keeps. Environments such as `.venv` are no
    * content: they are left out, and a warning names them.
+   *
+   * Refused as `operation-pending` like `forgetInstallation`: what is there may be
+   * the work of an operation that is not finished, and not an edit of the user.
    */
   async acceptCurrentContent(req: CatalogAcceptRequest): Promise<CatalogAcceptCurrentResult> {
     assertConfirmed(req.confirm);
-    return this.withExistingCatalog(
-      () => {
-        throw installationNotFound(req.installationId);
-      },
-      (catalog) => this.accept(catalog, req),
+    return this.withSettledInstallation(req.installationId, (catalog, installation) =>
+      this.accept(catalog, installation, req),
     );
   }
 
@@ -603,6 +613,41 @@ export class CatalogService {
         },
         this.deps.lock,
       ),
+    );
+  }
+
+  /**
+   * Changes the record of one installation while no operation is running and none
+   * that involves it is unfinished. Holds `operations.lock` around `catalog.lock`,
+   * so that none can start in between either.
+   */
+  private withSettledInstallation<T>(
+    installationId: string,
+    fn: (catalog: LockedCatalog, installation: ManagedInstallationDto) => Promise<T>,
+  ): Promise<T> {
+    return withServiceErrors(() =>
+      this.journal.withOperationLock(async () => {
+        const unfinished = (await this.journal.list({ strict: true })).filter(isUnfinished);
+        return this.withExistingCatalog(
+          () => {
+            throw installationNotFound(installationId);
+          },
+          (catalog) => {
+            const installation = requireInstallation(catalog.store, installationId);
+            const pending = unfinished.find((record) =>
+              involvesInstallation(record, installation, this.deps.context.os),
+            );
+            if (pending !== undefined) {
+              throw new CatalogServiceError(
+                "operation-pending",
+                `operation ${pending.operationId} (${pending.kind}) on ${installation.lexicalPath} ` +
+                  `is unfinished (${pending.state}); recover it or roll it back first`,
+              );
+            }
+            return fn(catalog, installation);
+          },
+        );
+      }, this.deps.lock),
     );
   }
 
@@ -901,12 +946,13 @@ export class CatalogService {
 
   private async accept(
     catalog: LockedCatalog,
-    { installationId, note }: CatalogAcceptRequest,
+    recorded: ManagedInstallationDto,
+    { note }: Pick<CatalogAcceptRequest, "note">,
   ): Promise<CatalogAcceptCurrentResult> {
     const { store, objectStore } = catalog;
     const { os } = this.deps.context;
-    const recorded = requireInstallation(store, installationId);
-    const { skillId, installedRevisionId, installedTreeDigest, markerNonce } = recorded;
+    const { installationId, skillId, installedRevisionId, installedTreeDigest, markerNonce } =
+      recorded;
     requireActiveSkill(store, skillId);
 
     const source = await this.verifyInstalledDirectory(recorded);
@@ -929,13 +975,19 @@ export class CatalogService {
     // The import compares digests, which on Windows differ without any edit when
     // the revision has executable files.
     const installed = await loadExpectedContent(installedTreeDigest, os, objectStore);
-    if ((await compare(installed)).matches) {
+    const { matches, live } = await compare(installed);
+    if (matches) {
       throw new CatalogServiceError(
         "duplicate-revision",
         `${source.lexicalPath} already has the content of its installed revision`,
       );
     }
+    if (!live.complete || live.digest === null) {
+      // Not known to be an edit, even if the copy that follows could be read.
+      throw incompleteContent(source.lexicalPath, live.incompleteReasons);
+    }
 
+    const recordedNote = stripControlChars(note ?? "", MAX_NOTE_CHARS);
     const imported = await this.runImport(
       catalog,
       source,
@@ -946,14 +998,15 @@ export class CatalogService {
         skipRuntimeDirs: true,
         beforeCommit: async ({ sourceReal, treeDigest }) => {
           // What was copied must still be what is there, in the recorded place.
-          if (sourceReal !== source.realPath || !(await compare({ treeDigest })).matches) {
+          const stored = await loadExpectedContent(treeDigest, os, objectStore);
+          if (sourceReal !== source.realPath || !(await compare(stored)).matches) {
             throw new CatalogAdoptError(
               "changed-during-import",
               `${source.lexicalPath} changed while its content was being accepted`,
             );
           }
         },
-        withinTransaction: ({ revision }) => {
+        withinTransaction: ({ revision, reusedRevision }) => {
           const now = new Date().toISOString();
           store.updateInstallationRevision(installationId, {
             installedRevisionId: revision.revisionId,
@@ -975,6 +1028,8 @@ export class CatalogService {
               previousRevisionId: installedRevisionId,
               previousTreeDigest: installedTreeDigest,
               treeDigest: revision.treeDigest,
+              // Revisions are immutable, so one that is used again keeps its own note.
+              ...(reusedRevision && recordedNote !== "" ? { note: recordedNote } : {}),
             },
             now,
           });
@@ -992,7 +1047,13 @@ export class CatalogService {
       source: imported.source,
       storedObjectCount: imported.storedObjectCount,
       reusedObjectCount: imported.reusedObjectCount,
-      warnings: [...imported.warnings, ...markerWarnings],
+      warnings: [
+        ...imported.warnings,
+        ...(imported.reusedRevision && recordedNote !== ""
+          ? ["reused existing revision; note recorded in event only"]
+          : []),
+        ...markerWarnings,
+      ],
     };
   }
 }
@@ -1043,6 +1104,52 @@ function requireInstallation(store: CatalogStore, installationId: string): Manag
     throw installationNotFound(installationId);
   }
   return installation;
+}
+
+/**
+ * Whether an operation can still change files or records. One that failed only
+ * counts once its work had started, because recovery may then still commit it.
+ */
+function isUnfinished({ state, history }: JournalRecord): boolean {
+  return state === "FAILED"
+    ? history.some((entry) => entry.state === "JOURNAL_PREPARED")
+    : state !== "COMMITTED" && state !== "ROLLED_BACK";
+}
+
+/** By its id, or because one of the places overlaps the directory. */
+function involvesInstallation(
+  { items }: JournalRecord,
+  { installationId, lexicalPath, realPath }: ManagedInstallationDto,
+  os: SupportedOs,
+): boolean {
+  return items.some(
+    ({ catalogRef, destinationPath, target }) =>
+      catalogRef?.installationId === installationId ||
+      [target.lexicalPath, target.resolvedPath, destinationPath].some(
+        (place) =>
+          place !== null &&
+          [lexicalPath, realPath].some(
+            (dir) => isPathInside(dir, place, os) || isPathInside(place, dir, os),
+          ),
+      ),
+  );
+}
+
+/** By the kind of an incomplete reason; everything else could not be read. */
+const INCOMPLETE_CONTENT_CODES: Readonly<Record<string, CatalogAdoptErrorCode>> = {
+  "internal-symlink": "internal-symlink",
+  "special-file": "special-file",
+  "outside-boundary": "outside-boundary",
+  "max-depth-exceeded": "max-depth-exceeded",
+  "changed-during-read": "changed-during-import",
+};
+
+function incompleteContent(lexicalPath: string, reasons: readonly string[]): CatalogServiceError {
+  const [first = "unreadable"] = reasons;
+  return new CatalogServiceError(
+    INCOMPLETE_CONTENT_CODES[first.split(":", 1)[0] ?? ""] ?? "unreadable",
+    `the content of ${lexicalPath} could not be read completely (${first})`,
+  );
 }
 
 function assertConfirmed(confirm: unknown): void {

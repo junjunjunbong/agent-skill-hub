@@ -8,6 +8,7 @@ import {
   ObjectStore,
   openCatalogDatabase,
   readHubManagedMarker,
+  withCatalogLock,
   type CatalogAcceptRequest,
   type CatalogServiceDeps,
 } from "../../src/core/catalog/index.js";
@@ -15,6 +16,8 @@ import {
   HOME_TARGET_ROOT_ID,
   OperationJournal,
   OperationService,
+  type OperationHooks,
+  type OperationServiceDeps,
   type PlanRequest,
 } from "../../src/core/operations/index.js";
 import { loadBuiltinPlatforms } from "../../src/core/platform-registry/load-builtin.js";
@@ -24,7 +27,7 @@ import { SkillMdCache } from "../../src/core/scanner/skill-md-cache.js";
 import { createAppContext, type AppContext } from "../../src/core/storage/app-context.js";
 import { ApprovedRootStore } from "../../src/core/storage/approved-roots.js";
 import type { ManagedInstallationDto } from "../../src/shared/contracts/catalog.js";
-import type { OperationPermission } from "../../src/shared/contracts/operations.js";
+import type { OperationPermission, OperationState } from "../../src/shared/contracts/operations.js";
 import type { ScanSnapshot } from "../../src/shared/contracts/scans.js";
 import { toSupportedOs } from "../../src/shared/os.js";
 import { addSkill, makeDir, makeTmpHome, type TmpHome } from "../helpers/tmp-home.js";
@@ -77,6 +80,19 @@ async function fingerprint(dir: string): Promise<Record<string, unknown>> {
   return found;
 }
 
+class Crash extends Error {}
+
+/** Ends the run right after `state`, or after the change of its item within it. */
+function crashAt(state: OperationState, atItem = false): OperationHooks {
+  return {
+    afterState: (reached, itemId) => {
+      if (reached === state && (itemId !== undefined) === atItem) {
+        throw new Crash(`crashed at ${state}`);
+      }
+    },
+  };
+}
+
 const serviceError = (code: string) =>
   expect.objectContaining({ name: "CatalogServiceError", code });
 
@@ -101,13 +117,28 @@ class World {
     };
   }
 
-  operations(): OperationService {
+  operations(over: Partial<OperationServiceDeps> = {}): OperationService {
     return new OperationService({
       ...this.deps(),
       permissions: this.permissions,
       journal: new OperationJournal(context),
       catalog: this.service(),
+      ...over,
     });
+  }
+
+  /** Applies a plan whose process ends as `hooks` say, and leaves it like that. */
+  async interrupt(request: PlanRequest, hooks: OperationHooks): Promise<void> {
+    const operations = this.operations({ hooks });
+    const plan = await operations.plan(request);
+    expect(plan.blockers).toEqual([]);
+    await expect(
+      operations.apply({
+        planId: plan.planId,
+        expectedPlanDigest: plan.planDigest,
+        confirm: true,
+      }),
+    ).rejects.toThrow(Crash);
   }
 
   grant(rootPath: string, ...permissions: OperationPermission[]) {
@@ -319,6 +350,148 @@ describe("forgetInstallation", SLOW, () => {
   });
 });
 
+describe("while an operation is unfinished", SLOW, () => {
+  /** One installation, a newer revision for it, and what updates it to that. */
+  async function updatable() {
+    const created = await World.create();
+    const { world, installation } = created;
+    const newer = await world.service().importFromInstance({
+      instanceId: await editedSource(world),
+      skillId: world.skillId,
+      confirm: true,
+    });
+    const update: PlanRequest = {
+      kind: "update-managed",
+      installationId: installation.installationId,
+      revisionId: newer.revision.revisionId,
+    };
+    return { ...created, newer: newer.revision, update };
+  }
+
+  /** Neither way out is open, and trying changes neither the catalog nor the disk. */
+  async function expectPending(world: World, installation: ManagedInstallationDto) {
+    const dir = installation.lexicalPath;
+    const [state, files] = [await world.state(), await fingerprint(dir)];
+    await expect(world.forget(installation)).rejects.toThrow(serviceError("operation-pending"));
+    await expect(world.accept(installation)).rejects.toThrow(serviceError("operation-pending"));
+    expect(await world.state()).toEqual(state);
+    expect(await fingerprint(dir)).toEqual(files);
+    expect(await fs.readdir(context.locksDir)).toEqual([]);
+  }
+
+  it("refuses both for an interrupted update, until that is recovered", async () => {
+    const { world, dir, revisionId, installation, newer, update } = await updatable();
+    const other = await world.deploy(revisionId, "other");
+    await world.interrupt(update, crashAt("APPLYING", true));
+    // The new copy is in place, while the record still names the old one.
+    expect(await fs.readFile(path.join(dir, "a.md"), "utf8")).toBe("a newer version\n");
+    expect((await world.verify(installation)).driftState).toBe("drifted");
+    await expectPending(world, installation);
+    await expect(world.forget(installation)).rejects.toThrow(/op-.+APPLYING.+recover/);
+
+    // What the operation has nothing to do with is not held up.
+    await edit(other.dir);
+    expect((await world.accept(other.installation)).installation.driftState).toBe("current");
+    await world.forget(other.installation);
+
+    expect((await world.operations().recover()).actions).toMatchObject([{ toState: "COMMITTED" }]);
+    expect(await world.service().lookupInstallationByRealPath(dir)).toMatchObject({
+      installedRevisionId: newer.revisionId,
+    });
+    await edit(dir);
+    expect((await world.accept(installation)).revision.parentRevisionIds).toEqual([
+      newer.revisionId,
+    ]);
+    await world.forget(installation);
+  });
+
+  it.each<[OperationState, boolean]>([
+    ["CONFIRMED", false],
+    ["JOURNAL_PREPARED", true],
+    ["BACKUP_READY", false],
+    ["APPLYING", false],
+    ["VERIFIED", false],
+    ["VERIFIED", true],
+  ])("refuses both for an update that ended at %s (item: %s)", async (state, atItem) => {
+    const { world, installation, update } = await updatable();
+    await world.interrupt(update, crashAt(state, atItem));
+    await expectPending(world, installation);
+  });
+
+  it("refuses both for an update that failed but was not undone yet", async () => {
+    const { world, dir, installation, update } = await updatable();
+    await world.interrupt(update, {
+      afterState: async (state) => {
+        if (state === "BACKUP_READY") {
+          await edit(dir);
+        }
+        await crashAt("FAILED").afterState?.(state);
+      },
+    });
+    expect((await world.operations().listJournal())[0]?.state).toBe("FAILED");
+    await expectPending(world, installation);
+    await world.operations().recover();
+    expect((await world.accept(installation)).installation.driftState).toBe("current");
+  });
+
+  it("knows a deployment by its place, since its plan names no installation", async () => {
+    const { world, revisionId } = await World.create();
+    await world.interrupt(
+      {
+        kind: "deploy-managed",
+        skillId: world.skillId,
+        revisionId,
+        targetRootId: HOME_TARGET_ROOT_ID,
+        relativePath: ".claude/skills/late",
+      },
+      crashAt("VERIFIED", true),
+    );
+    const dir = path.join(world.targetRoot, "late");
+    const installation = await world.service().lookupInstallationByRealPath(dir);
+    await expectPending(world, installation!);
+  });
+
+  it("refuses both while a damaged record could be of any operation", async () => {
+    const { world, installation } = await World.create();
+    await fs.writeFile(path.join(context.journalDir, "records", "op-damaged.json"), "{");
+    await expectPending(world, installation);
+    await world.operations().quarantineCorrupt("op-damaged.json");
+    await world.forget(installation);
+  });
+
+  it("takes the operation lock first and the catalog lock inside it", async () => {
+    const { world, dir, installation } = await World.create();
+    await edit(dir);
+    const operationsLock = path.join(context.locksDir, "operations.lock");
+    const { installationId } = installation;
+    const impatient = world.service({ lock: { timeoutMs: 300, retryIntervalMs: 5 } });
+    const actions = [
+      () => impatient.forgetInstallation({ installationId, confirm: true }),
+      () => impatient.acceptCurrentContent({ installationId, confirm: true }),
+    ];
+    const before = await world.state();
+    for (const act of actions) {
+      await withCatalogLock(context, async () => {
+        const waiting = expect(act()).rejects.toThrow(serviceError("catalog-busy"));
+        await vi.waitFor(async () => expect(await exists(operationsLock)).toBe(true));
+        await waiting;
+      });
+      await new OperationJournal(context).withOperationLock(async () => {
+        let isCatalogLocked = false;
+        const waiting = act().catch((error: unknown) => error);
+        const timer = setInterval(() => {
+          void exists(context.catalogLockFile).then((found) => (isCatalogLocked ||= found));
+        }, 5);
+        expect(await waiting).toEqual(serviceError("catalog-busy"));
+        clearInterval(timer);
+        expect(isCatalogLocked).toBe(false);
+      });
+    }
+    expect(await world.state()).toEqual(before);
+    expect(await fs.readdir(context.locksDir)).toEqual([]);
+  });
+});
+
 describe("acceptCurrentContent", SLOW, () => {
   it("makes an edit the installed revision without touching a file", async () => {
     const { world, dir, installation, revisionId } = await World.create();
@@ -457,6 +630,56 @@ describe("acceptCurrentContent", SLOW, () => {
     expect(back.revision.treeDigest).toBe(installation.installedTreeDigest);
   });
 
+  it("says where a note went when the revision that is used again has its own", async () => {
+    const { world, dir, installation, revisionId } = await World.create();
+    const twin = await world.deploy(revisionId, "twin");
+    await edit(dir);
+    await edit(twin.dir);
+    const first = await world.accept(installation, { note: "first" });
+    expect(first.warnings).toEqual([]);
+    expect((await world.events(1))[0]?.detail).not.toHaveProperty("note");
+
+    // As long as a note can get in JSON, which writes half a surrogate pair as six characters.
+    const note = `second\u202e ${"\ud800".repeat(2_000)}`;
+    const second = await world.accept(twin.installation, { note });
+    expect(second.revision).toEqual(first.revision);
+    expect(second.revision.note).toBe("first");
+    expect(second.warnings).toEqual(["reused existing revision; note recorded in event only"]);
+    const [event] = await world.events(1);
+    expect(event).toMatchObject({
+      eventType: "installation_accepted",
+      revisionId: first.revision.revisionId,
+      detail: { note: expect.stringMatching(/^second /) },
+    });
+    expect(event!.detail["note"]).toHaveLength(1_000);
+  });
+
+  it("does not take a file that could not be read for an edit", async () => {
+    const { world, dir, installation } = await World.create();
+    await edit(dir);
+    const before = await world.state();
+    const realOpen = fs.open.bind(fs);
+    let failures = 0;
+    // Only the first time, so that the copy that would follow could be made.
+    vi.spyOn(fs, "open").mockImplementation(async (target, ...rest) => {
+      if (target === path.join(dir, "a.md") && failures === 0) {
+        failures += 1;
+        throw Object.assign(new Error("try again"), { code: "EIO" });
+      }
+      return realOpen(target, ...rest);
+    });
+    try {
+      const error: unknown = await world.accept(installation).catch((caught: unknown) => caught);
+      expect(error).toEqual(serviceError("unreadable"));
+      expect((error as Error).message).toContain("unreadable-file:a.md");
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(failures).toBe(1);
+    expect(await world.state()).toEqual(before);
+    expect((await world.accept(installation)).installation.driftState).toBe("current");
+  });
+
   it("writes the marker again if there is one, and only then", async () => {
     const { world, dir, installation } = await World.create({ writeMarker: true });
     expect((await world.verify(installation)).markerStatus).toBe("verified");
@@ -506,6 +729,22 @@ describe("acceptCurrentContent", SLOW, () => {
     } finally {
       vi.restoreAllMocks();
     }
+
+    // The marker still is the Hub's own and only outdated, so nobody forged it.
+    const fakes = async () =>
+      (await world.events(100)).filter(({ eventType }) => eventType === "fake_marker_detected")
+        .length;
+    const stale = { markerStatus: "mismatch", reasons: ["marker-digest-stale"] };
+    for (let round = 0; round < 2; round += 1) {
+      expect(await world.verify(installation)).toMatchObject({ driftState: "current", ...stale });
+      expect(await fakes()).toBe(0);
+    }
+    // One that does not know the nonce is still noticed, also right after that.
+    const marker = path.join(dir, HUB_MANAGED_MARKER);
+    const own = await fs.readFile(marker, "utf8");
+    await fs.writeFile(marker, own.replace(installation.markerNonce!, "0".repeat(48)));
+    expect((await world.verify(installation)).reasons).toEqual(["marker-mismatch"]);
+    expect(await fakes()).toBe(1);
   });
 
   it("commits nothing when the directory changes while it is copied", async () => {
@@ -646,6 +885,7 @@ describe("acceptCurrentContent", SLOW, () => {
     if (IS_POSIX) {
       await fs.symlink("a.md", path.join(dir, "link.md"));
       await expect(world.accept(installation)).rejects.toThrow(serviceError("internal-symlink"));
+      await expect(world.accept(installation)).rejects.toThrow(/could not be read completely/);
       await fs.rm(path.join(dir, "link.md"));
     }
     await expect(

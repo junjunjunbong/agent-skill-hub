@@ -160,11 +160,22 @@ export interface HubManagedMarkerAuthority {
   installedTreeDigest?: string;
 }
 
+/**
+ * The marker is the Hub's own, down to the secret nonce, but names an earlier
+ * content, as one does that could not be written again after a change.
+ */
+export const MARKER_DIGEST_STALE = "marker-digest-stale";
+
 export interface HubManagedMarkerVerification {
   /** Pass on as `OwnershipInput.hubManagedVerified`. Follows the DB record alone. */
   hubManagedVerified: boolean;
   markerStatus: CatalogInstallationCheckDto["markerStatus"];
-  reason: "fake-or-untracked-hub-marker" | "marker-missing" | "marker-mismatch" | null;
+  reason:
+    | "fake-or-untracked-hub-marker"
+    | "marker-missing"
+    | "marker-mismatch"
+    | typeof MARKER_DIGEST_STALE
+    | null;
 }
 
 function constantTimeEqual(left: string, right: string): boolean {
@@ -195,15 +206,17 @@ export function verifyMarkerAgainstAuthority(
       ? { hubManagedVerified: true, markerStatus: "not-expected", reason: null }
       : { hubManagedVerified: true, markerStatus: "missing", reason: "marker-missing" };
   }
-  const matches =
+  const isOwn =
     markerResult.status === "ok" &&
     authority.markerNonce !== null &&
     constantTimeEqual(markerResult.payload.skillId, authority.skillId) &&
     constantTimeEqual(markerResult.payload.installationId, authority.installationId) &&
-    constantTimeEqual(markerResult.payload.markerNonce, authority.markerNonce) &&
-    (authority.installedTreeDigest === undefined ||
-      markerResult.payload.installedTreeDigest === authority.installedTreeDigest);
-  return matches
+    constantTimeEqual(markerResult.payload.markerNonce, authority.markerNonce);
+  if (!isOwn) {
+    return { hubManagedVerified: true, markerStatus: "mismatch", reason: "marker-mismatch" };
+  }
+  return authority.installedTreeDigest === undefined ||
+    markerResult.payload.installedTreeDigest === authority.installedTreeDigest
     ? { hubManagedVerified: true, markerStatus: "verified", reason: null }
-    : { hubManagedVerified: true, markerStatus: "mismatch", reason: "marker-mismatch" };
+    : { hubManagedVerified: true, markerStatus: "mismatch", reason: MARKER_DIGEST_STALE };
 }

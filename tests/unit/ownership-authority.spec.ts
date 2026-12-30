@@ -234,6 +234,117 @@ describe("classifyOwnership", () => {
   });
 });
 
+describe("classifyOwnership with catalog verification", () => {
+  const FAKE_REASON = "fake-or-untracked-hub-marker";
+
+  it.each([undefined, false, true])(
+    "takes a verified DB record as proof whatever the marker says (%s)",
+    (hasHubManagedMarker) => {
+      expect(classify({ hubManagedVerified: true, hasHubManagedMarker })).toEqual({
+        ownership: "hub-managed",
+        writeAuthority: "writable",
+        readOnly: false,
+        reasons: [],
+      });
+    },
+  );
+
+  it("never lets a verified record raise write authority", () => {
+    expect(classify({ hubManagedVerified: true, fsWritable: false })).toEqual({
+      ownership: "hub-managed",
+      writeAuthority: "read-only",
+      readOnly: true,
+      reasons: ["filesystem-readonly"],
+    });
+    expect(classify({ hubManagedVerified: true, fsWritable: null })).toEqual({
+      ownership: "hub-managed",
+      writeAuthority: "read-only",
+      readOnly: false,
+      reasons: ["writability-unverified"],
+    });
+  });
+
+  it("downgrades an unbacked marker without making the directory read-only", () => {
+    const fake = { hubManagedVerified: false, hasHubManagedMarker: true };
+    expect(classify(fake)).toEqual({
+      ownership: "local-unmanaged",
+      writeAuthority: "writable",
+      readOnly: false,
+      reasons: [FAKE_REASON],
+    });
+    expect(classify({ ...fake, fsWritable: false })).toEqual({
+      ownership: "local-unmanaged",
+      writeAuthority: "read-only",
+      readOnly: true,
+      reasons: ["filesystem-readonly", FAKE_REASON],
+    });
+    expect(classify({ ...fake, fsWritable: null })).toEqual({
+      ownership: "unknown",
+      writeAuthority: "read-only",
+      readOnly: false,
+      reasons: ["writability-unverified", FAKE_REASON],
+    });
+  });
+
+  it.each([undefined, false])("reports nothing fake without a marker (%s)", (marker) => {
+    expect(classify({ hubManagedVerified: false, hasHubManagedMarker: marker })).toEqual(
+      classify(),
+    );
+  });
+
+  it.each<[SkillIssueCode, string, OwnershipClassification["writeAuthority"]]>([
+    ["external-symlink-target", "outside-approved-boundary", "protected"],
+    ["path-escape", "outside-approved-boundary", "protected"],
+    ["unreadable-path", "unreadable-path", "read-only"],
+  ])("keeps %s unknown, but still names an unbacked marker", (code, reason, writeAuthority) => {
+    const base = { issues: [issue(code)], hasHubManagedMarker: true };
+    const expected = { ownership: "unknown", writeAuthority, readOnly: true };
+    expect(classify({ ...base, hubManagedVerified: false })).toEqual({
+      ...expected,
+      reasons: [reason, FAKE_REASON],
+    });
+    expect(classify({ ...base, hubManagedVerified: true })).toEqual({
+      ...expected,
+      reasons: [reason],
+    });
+  });
+
+  it.each<[string, Partial<OwnershipInput>, string]>([
+    ["plugin-managed", { scope: "plugin" }, "plugin-managed-source"],
+    [
+      "plugin-managed",
+      { lexicalPath: "/home/u/.claude/plugins/x/skills/demo" },
+      "plugin-managed-source",
+    ],
+    [
+      "vendor-managed",
+      { lexicalPath: "/home/u/.codex/skills/.system/demo" },
+      "vendor-managed-source",
+    ],
+    ["system-builtin", { lexicalPath: "/usr/share/agent/skills/demo" }, "system-builtin-path"],
+  ])("keeps %s sources protected whatever DB and marker say", (ownership, over, reason) => {
+    for (const hubManagedVerified of [undefined, false, true]) {
+      for (const hasHubManagedMarker of [false, true]) {
+        expect(classify({ ...over, hubManagedVerified, hasHubManagedMarker })).toEqual({
+          ownership,
+          writeAuthority: "protected",
+          readOnly: true,
+          reasons: [reason],
+        });
+      }
+    }
+  });
+
+  it("still trusts the marker for callers without a catalog", () => {
+    expect(classify({ hubManagedVerified: undefined, hasHubManagedMarker: true })).toEqual({
+      ownership: "hub-managed",
+      writeAuthority: "writable",
+      readOnly: false,
+      reasons: [],
+    });
+  });
+});
+
 describe("classifyObservationOwnership", () => {
   it("inherits the instance classification on ordinary routes", () => {
     const readOnly = classify({ fsWritable: false });

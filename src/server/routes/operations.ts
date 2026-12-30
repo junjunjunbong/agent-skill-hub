@@ -38,6 +38,9 @@ const applyBodySchema = z.strictObject({
   confirm: z.literal(true),
 });
 
+/** Undoing an operation changes the disk as much as applying it did. */
+const rollbackBodySchema = z.strictObject({ confirm: z.literal(true) });
+
 const quarantineBodySchema = z.strictObject({
   /** One of the `corruptedFiles` of the journal health, never a path. */
   fileName: z.string().min(1),
@@ -124,7 +127,7 @@ async function sendOperationError(reply: FastifyReply, error: unknown): Promise<
  * Safe local operations (plan §17 Phase 7), registered behind the session and
  * CSRF guards like every other route. Clients name targets only by id: a plan
  * is made from server-side state, and applying it takes its exact digest plus
- * an explicit confirmation.
+ * an explicit confirmation. Rolling back takes the same confirmation.
  */
 export function registerOperationRoutes(
   app: FastifyInstance,
@@ -183,7 +186,7 @@ export function registerOperationRoutes(
     "/api/v1/operations/:operationId/rollback",
     (request, reply) =>
       withOperations(reply, async (operations) => {
-        if ((await parseBody(emptyBodySchema, request.body, reply)) === null) {
+        if ((await parseBody(rollbackBodySchema, request.body, reply)) === null) {
           return;
         }
         if (!issuedIdSchema.safeParse(request.params.operationId).success) {

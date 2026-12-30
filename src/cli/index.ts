@@ -13,14 +13,21 @@ import {
 } from "../core/operations/index.js";
 import { loadBuiltinPlatforms } from "../core/platform-registry/load-builtin.js";
 import { PlatformRegistry } from "../core/platform-registry/registry.js";
-import { PermissionPolicyStore } from "../core/policy/permissions.js";
+import {
+  ALL_OPERATION_PERMISSIONS,
+  isValidOperationPermission,
+  MAX_GRANT_NOTE_LENGTH,
+  PermissionPolicyError,
+  PermissionPolicyStore,
+  type PermissionGrant,
+} from "../core/policy/permissions.js";
 import { runScan } from "../core/scanner/scan.js";
 import { SkillMdCache } from "../core/scanner/skill-md-cache.js";
 import { SnapshotStore } from "../core/snapshots/store.js";
 import { ApprovedRootStore } from "../core/storage/approved-roots.js";
 import { ConfigStore } from "../core/storage/config-store.js";
 import { CustomPlatformStore } from "../core/storage/custom-platform-store.js";
-import { createAppContext } from "../core/storage/app-context.js";
+import { createAppContext, type AppContext } from "../core/storage/app-context.js";
 import { ProjectsManager } from "../core/storage/projects.js";
 import { findPackageRoot } from "../core/packaging/package-root.js";
 import { buildServer, listenLocalOnly, LOOPBACK_HOST } from "../server/app.js";
@@ -46,8 +53,11 @@ Usage:
   agent-skill-hub scan [options]
   agent-skill-hub plan --kind <kind> [options]
   agent-skill-hub apply --plan <file> --digest <planDigest> --confirm [options]
-  agent-skill-hub rollback <operationId> [options]
+  agent-skill-hub rollback <operationId> --confirm [options]
   agent-skill-hub journal [options]
+  agent-skill-hub permissions list [options]
+  agent-skill-hub permissions grant --root <dir> --permission <p> --confirm [options]
+  agent-skill-hub permissions revoke <grantId> --confirm [options]
 
 start options:
   --port <number>   Preferred port (default ${DEFAULT_PORT}; next free port on conflict)
@@ -72,12 +82,22 @@ apply options:
   --home <dir>      Override the home directory (testing/demos)
 
 rollback options:
+  --confirm         Required; without it nothing is changed
   --home <dir>      Override the home directory (testing/demos)
 
 journal options:
   --recover         Resolve operations that were interrupted
   --quarantine <f>  Move a corrupted journal record aside, by its reported file name
   --confirm         Required with --quarantine; without it nothing is moved
+  --home <dir>      Override the home directory (testing/demos)
+
+permissions options (what plan, apply and rollback may do, and where):
+  --root <dir>      Absolute directory to grant on; one grant per directory
+  --permission <p>  Permission to grant; repeat for several:
+                    ${ALL_OPERATION_PERMISSIONS.slice(0, 4).join(", ")},
+                    ${ALL_OPERATION_PERMISSIONS.slice(4).join(", ")}
+  --note <text>     Reminder stored with the grant (at most ${MAX_GRANT_NOTE_LENGTH} characters)
+  --confirm         Required to grant or revoke; without it nothing is changed
   --home <dir>      Override the home directory (testing/demos)
 
 Other:
@@ -213,6 +233,10 @@ async function runStart(argv: string[]): Promise<void> {
     });
 }
 
+function openPermissions({ permissionsFile, homeDir, os }: AppContext): PermissionPolicyStore {
+  return new PermissionPolicyStore(permissionsFile, { homeDir, os });
+}
+
 /** The service the HTTP API uses, over the same files. */
 async function openOperations(homeDir: string | undefined): Promise<OperationService> {
   const context = createAppContext({ homeDir });
@@ -227,7 +251,7 @@ async function openOperations(homeDir: string | undefined): Promise<OperationSer
   return new OperationService({
     context,
     journal: new OperationJournal(context),
-    permissions: new PermissionPolicyStore(context.permissionsFile),
+    permissions: openPermissions(context),
     projects: new ProjectsManager(configStore, (await configStore.load()).config, context.os),
     approvedRoots,
     getSnapshot: () => snapshots.loadCurrent(),
@@ -262,6 +286,7 @@ async function runOperationCommand(run: () => Promise<void>): Promise<void> {
       error instanceof UsageError ||
       error instanceof JournalError ||
       error instanceof OperationServiceError ||
+      error instanceof PermissionPolicyError ||
       error instanceof FileLockTimeoutError ||
       String((error as NodeJS.ErrnoException).code).startsWith("ERR_PARSE_ARGS_");
     if (!isExpected) {
@@ -396,13 +421,18 @@ async function runApplyCommand(argv: string[]): Promise<void> {
 async function runRollbackCommand(argv: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
-    options: { home: { type: "string" } },
+    options: {
+      confirm: { type: "boolean", default: false },
+      home: { type: "string" },
+    },
     allowPositionals: true,
     strict: true,
   });
   const [operationId, ...extra] = positionals;
-  if (operationId === undefined || extra.length > 0) {
-    throw new UsageError("rollback needs exactly one operation id; see the journal command");
+  if (operationId === undefined || extra.length > 0 || !values.confirm) {
+    throw new UsageError(
+      "rollback needs exactly one operation id and --confirm; see the journal command",
+    );
   }
   const operations = await openOperations(values.home);
   reportResult(await operations.rollback(operationId), "ROLLED_BACK");
@@ -468,6 +498,120 @@ async function runJournalCommand(argv: string[]): Promise<void> {
   }
 }
 
+/**
+ * What a grant covers, one line each. The real path is what counts, so it is
+ * shown whenever it is not the path the user typed.
+ */
+function describeGrant({ rootPath, realPath, permissions, note }: PermissionGrant): string[] {
+  return [
+    `  root: ${rootPath}`,
+    ...(realPath === rootPath ? [] : [`  real path: ${realPath}`]),
+    `  permissions: ${permissions.join(", ")}`,
+    ...(note === undefined ? [] : [`  note: ${note}`]),
+  ];
+}
+
+function printLines(lines: readonly string[]): void {
+  console.log(lines.map(safeTerminalText).join("\n"));
+}
+
+async function runPermissionsListCommand(argv: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: argv,
+    options: { home: { type: "string" } },
+    strict: true,
+  });
+  const store = openPermissions(createAppContext({ homeDir: values.home }));
+  const { policy, recoveredFromCorruption } = await store.load();
+  if (recoveredFromCorruption) {
+    console.error(
+      "warning: permissions.json was corrupted and backed up; every grant has to be recreated",
+    );
+  }
+  printLines([`policyVersion: ${policy.policyVersion}`]);
+  for (const grant of policy.grants) {
+    const { exists, repointed, liveRealPath } = await store.toDto(grant);
+    printLines([
+      `${grant.id}  ${grant.grantedAt}`,
+      ...describeGrant(grant),
+      `  exists: ${exists ? "yes" : "no"}, repointed: ${repointed ? "yes" : "no"}`,
+      ...(repointed
+        ? [`  warning: root now leads to ${liveRealPath}; the grant covers only ${grant.realPath}`]
+        : []),
+    ]);
+  }
+  if (policy.grants.length === 0) {
+    console.log("no permissions are granted");
+  }
+}
+
+async function runPermissionsGrantCommand(argv: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      root: { type: "string" },
+      permission: { type: "string", multiple: true },
+      note: { type: "string" },
+      confirm: { type: "boolean", default: false },
+      home: { type: "string" },
+    },
+    strict: true,
+  });
+  const { root, permission: requested, note } = values;
+  if (root === undefined || requested === undefined || !values.confirm) {
+    throw new UsageError(
+      "permissions grant needs --root <dir>, at least one --permission <p> and --confirm",
+    );
+  }
+  const permissions = requested.filter(isValidOperationPermission);
+  if (permissions.length !== requested.length) {
+    throw new UsageError(`--permission must be one of: ${ALL_OPERATION_PERMISSIONS.join(", ")}`);
+  }
+  if (note !== undefined && note.trim().length > MAX_GRANT_NOTE_LENGTH) {
+    throw new UsageError(`--note must be at most ${MAX_GRANT_NOTE_LENGTH} characters`);
+  }
+  const store = openPermissions(createAppContext({ homeDir: values.home }));
+  const { policyVersion, grant } = await store.grant({ rootPath: root, permissions, note });
+  printLines([`granted ${grant.id}`, ...describeGrant(grant), `policyVersion: ${policyVersion}`]);
+}
+
+async function runPermissionsRevokeCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      confirm: { type: "boolean", default: false },
+      home: { type: "string" },
+    },
+    allowPositionals: true,
+    strict: true,
+  });
+  const [grantId, ...extra] = positionals;
+  if (grantId === undefined || extra.length > 0 || !values.confirm) {
+    throw new UsageError(
+      "permissions revoke needs exactly one grant id and --confirm; see permissions list",
+    );
+  }
+  const store = openPermissions(createAppContext({ homeDir: values.home }));
+  const { policyVersion, removed } = await store.revoke(grantId);
+  printLines([
+    `revoked ${removed.id}`,
+    ...describeGrant(removed),
+    `policyVersion: ${policyVersion}`,
+  ]);
+}
+
+async function runPermissionsCommand([action, ...argv]: string[]): Promise<void> {
+  if (action === "list") {
+    await runPermissionsListCommand(argv);
+  } else if (action === "grant") {
+    await runPermissionsGrantCommand(argv);
+  } else if (action === "revoke") {
+    await runPermissionsRevokeCommand(argv);
+  } else {
+    throw new UsageError("permissions needs one of: list, grant, revoke");
+  }
+}
+
 const [command, ...rest] = process.argv.slice(2);
 if (command === undefined || command === "start" || command.startsWith("-")) {
   const argv = command === undefined || command === "start" ? rest : [command, ...rest];
@@ -488,6 +632,8 @@ if (command === undefined || command === "start" || command.startsWith("-")) {
   await runOperationCommand(() => runRollbackCommand(rest));
 } else if (command === "journal") {
   await runOperationCommand(() => runJournalCommand(rest));
+} else if (command === "permissions") {
+  await runOperationCommand(() => runPermissionsCommand(rest));
 } else if (command === "help") {
   printHelp();
 } else if (command === "version") {

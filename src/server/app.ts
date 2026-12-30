@@ -29,6 +29,7 @@ import { registerProblemRoutes } from "./routes/problems.js";
 import { registerChangeRoutes } from "./routes/changes.js";
 import { registerPromptRoutes } from "./routes/prompts.js";
 import { registerOperationRoutes } from "./routes/operations.js";
+import { registerPermissionRoutes } from "./routes/permissions.js";
 import { ScanService } from "./scan-service.js";
 import { AutoRescanController } from "./auto-rescan.js";
 import type { ServerState } from "./state.js";
@@ -189,10 +190,14 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     });
   }
 
+  const permissions = new PermissionPolicyStore(opts.context.permissionsFile, {
+    homeDir: opts.context.homeDir,
+    os: opts.context.os,
+  });
   const operations = new OperationService({
     context: opts.context,
     journal: new OperationJournal(opts.context),
-    permissions: new PermissionPolicyStore(opts.context.permissionsFile),
+    permissions,
     projects,
     approvedRoots,
     getSnapshot: () => scans.getCurrent(),
@@ -207,6 +212,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     promptHistory,
     scans,
     operations,
+    permissions,
   };
 
   app.get("/api/v1/health", async () => ({
@@ -224,6 +230,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
   registerChangeRoutes(app, state);
   registerPromptRoutes(app, state);
   registerOperationRoutes(app, state);
+  registerPermissionRoutes(app, state);
 
   if (opts.serveStatic === true) {
     const webRoot = path.join(findPackageRoot(import.meta.url), "dist", "web");

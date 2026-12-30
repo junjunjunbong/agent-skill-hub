@@ -842,9 +842,14 @@ describe("the command line", PARALLEL, () => {
     const journal = await cli(hub.homeDir, "journal");
     const [record] = await hub.journal.list();
     await fs.mkdir(skillDir);
-    const blocked = await cli(hub.homeDir, "rollback", record!.operationId);
+    const rollback = ["rollback", record!.operationId];
+    const unconfirmed = await cli(hub.homeDir, ...rollback);
+    expect(unconfirmed).toMatchObject({ code: 1, stdout: "" });
+    expect(unconfirmed.stderr).toContain("--confirm");
+    expect(await hub.journal.list()).toEqual([record]);
+    const blocked = await cli(hub.homeDir, ...rollback, "--confirm");
     await fs.rmdir(skillDir);
-    const rolledBack = await cli(hub.homeDir, "rollback", record!.operationId);
+    const rolledBack = await cli(hub.homeDir, ...rollback, "--confirm");
     expect([applied.code, journal.code, blocked.code, rolledBack.code]).toEqual([0, 0, 1, 0]);
     expect(blocked.stderr).toContain("source-occupied");
     for (const output of [applied.stdout, journal.stdout, blocked.stderr, rolledBack.stdout]) {

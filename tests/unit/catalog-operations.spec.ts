@@ -61,8 +61,12 @@ import { addSkill, makeDir, makeTmpHome, type TmpHome } from "../helpers/tmp-hom
 const IS_POSIX = process.platform !== "win32";
 const CAN_DENY = IS_POSIX && process.getuid?.() !== 0;
 const HOST_OS = toSupportedOs(process.platform);
-/** Every test has a home of its own, so they can wait for the disk side by side. */
-const PARALLEL = { concurrent: true, timeout: 30_000 };
+/**
+ * Each test has its own home, but running them concurrently inside one worker
+ * floods the single-threaded synchronous `node:sqlite` WAL + `fsync` loop and
+ * hits per-test timeouts on shared Windows runners.
+ */
+const PARALLEL = { timeout: 30_000 };
 const MANAGED_GRANTS: OperationPermission[] = ["install-managed", "update-managed"];
 const FAKE_MARKER = JSON.stringify({ shipped: "by a download" });
 

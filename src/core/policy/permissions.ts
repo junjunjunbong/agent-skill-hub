@@ -1,10 +1,19 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import { homedir } from "node:os";
 import { z } from "zod";
 import type { OperationPermission } from "../../shared/contracts/operations.js";
+import type { PermissionGrantDto } from "../../shared/contracts/permissions.js";
 import type { InstanceLinkType } from "../../shared/contracts/skills.js";
-import type { SupportedOs } from "../../shared/os.js";
-import { isPathInside, pathModuleFor } from "../paths.js";
-import { backupCorruptFile, writeFileAtomic } from "../storage/atomic.js";
+import { toSupportedOs, type SupportedOs } from "../../shared/os.js";
+import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
+import {
+  backupCorruptFile,
+  createSerialQueue,
+  withFileLock,
+  writeFileAtomic,
+  type FileLockOptions,
+} from "../storage/atomic.js";
 import {
   isProtectedOwnership,
   OWNERSHIP_REASON,
@@ -25,6 +34,17 @@ const PERMISSION_CLASS: Record<OperationPermission, PermissionClass> = {
   "restore-owned": "mutation",
 };
 
+/** Every permission that can be granted, derived so that none can be missing. */
+export const ALL_OPERATION_PERMISSIONS: readonly OperationPermission[] = Object.keys(
+  PERMISSION_CLASS,
+) as OperationPermission[];
+
+export const operationPermissionSchema = z.enum(ALL_OPERATION_PERMISSIONS);
+
+export function isValidOperationPermission(value: string): value is OperationPermission {
+  return (ALL_OPERATION_PERMISSIONS as readonly string[]).includes(value);
+}
+
 /**
  * The only permissions the home directory carries implicitly. Everything else
  * needs an explicit grant on a narrower root.
@@ -37,7 +57,7 @@ const permissionGrantSchema = z.strictObject({
   rootPath: z.string().min(1),
   /** Real path at grant time; the only path containment is checked against. */
   realPath: z.string().min(1),
-  permissions: z.array(z.enum(Object.keys(PERMISSION_CLASS) as OperationPermission[])),
+  permissions: z.array(operationPermissionSchema),
   grantedAt: z.string().min(1),
   note: z.string().optional(),
 });
@@ -238,19 +258,134 @@ function mutationBlockers(params: OperationAuthorityParams): OperationBlocker[] 
   return blockers;
 }
 
+export type PermissionPolicyErrorCode =
+  | "invalid-path"
+  | "not-absolute"
+  | "path-not-found"
+  | "not-a-directory"
+  | "root-too-broad"
+  | "invalid-permissions"
+  | "not-found"
+  | "duplicate-grant";
+
+export class PermissionPolicyError extends Error {
+  constructor(
+    readonly code: PermissionPolicyErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "PermissionPolicyError";
+  }
+}
+
 export interface PermissionPolicyLoadResult {
   policy: PermissionPolicy;
   /** Set when a corrupted file was moved aside; all grants are gone then. */
   recoveredFromCorruption: boolean;
 }
 
+export interface PermissionPolicyStoreOptions {
+  /** Home for the too-broad check of new grants; defaults to the user's home. */
+  homeDir?: string;
+  /** Defaults to the OS this process runs on. */
+  os?: SupportedOs;
+  lock?: FileLockOptions;
+}
+
+export interface PermissionGrantInput {
+  rootPath: string;
+  permissions: readonly OperationPermission[];
+  note?: string | undefined;
+  /** These two override the options of the store. */
+  homeDir?: string;
+  os?: SupportedOs;
+}
+
+/** Longest note a grant keeps. The API and the CLI refuse longer ones. */
+export const MAX_GRANT_NOTE_LENGTH = 256;
+
+const GRANTS_LOST =
+  "permissions.json was corrupted, backed up, and reset to empty; " +
+  "earlier grants have to be recreated";
+
+/** Null when the content is not a valid policy. */
+function parsePolicy(raw: string): PermissionPolicy | null {
+  try {
+    return permissionPolicySchema.parse(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+/** Resolves what a new grant would cover; the stored real path is what counts later. */
+async function resolveGrantRoot(
+  rawPath: string,
+  os: SupportedOs,
+): Promise<{ rootPath: string; realPath: string }> {
+  const p = pathModuleFor(os);
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) {
+    throw new PermissionPolicyError("invalid-path", "path is empty");
+  }
+  if (trimmed.includes("\0")) {
+    throw new PermissionPolicyError("invalid-path", "path contains a NUL byte");
+  }
+  if (!p.isAbsolute(trimmed)) {
+    throw new PermissionPolicyError("not-absolute", "a grant needs an absolute path");
+  }
+  if (!isUsableRealPath(trimmed, os)) {
+    throw new PermissionPolicyError(
+      "invalid-path",
+      `path must not contain ".." and needs a drive on Windows: ${trimmed}`,
+    );
+  }
+  let realPath: string;
+  let isDirectory: boolean;
+  try {
+    // Checks the resolved path, so that what is stored is what was looked at.
+    realPath = await fs.realpath(trimmed);
+    isDirectory = (await fs.stat(realPath)).isDirectory();
+  } catch {
+    throw new PermissionPolicyError("path-not-found", `path does not exist: ${trimmed}`);
+  }
+  if (!isDirectory) {
+    throw new PermissionPolicyError("not-a-directory", `path is not a directory: ${trimmed}`);
+  }
+  return { rootPath: p.normalize(trimmed), realPath };
+}
+
+function checkedPermissions(requested: readonly OperationPermission[]): OperationPermission[] {
+  const permissions = [...new Set(requested)].sort();
+  if (permissions.length === 0) {
+    throw new PermissionPolicyError("invalid-permissions", "a grant needs at least one permission");
+  }
+  const unknown = permissions.filter((permission) => !isValidOperationPermission(permission));
+  if (unknown.length > 0) {
+    throw new PermissionPolicyError(
+      "invalid-permissions",
+      `unknown permission: ${unknown.join(", ")}; ` +
+        `must be one of: ${ALL_OPERATION_PERMISSIONS.join(", ")}`,
+    );
+  }
+  return permissions;
+}
+
 /**
  * Persists the grants to $HOME/.agent-skill-hub/permissions.json, with the
  * same tmp + rename and backup-then-recover handling as ConfigStore. Every
  * failure mode loads as "nothing granted".
+ *
+ * Nothing is cached: each load reads the file, and each grant or revocation
+ * starts from it under a file lock. Several processes share one home, and a
+ * grant revoked by one must neither linger in another nor be written back.
  */
 export class PermissionPolicyStore {
-  constructor(private readonly filePath: string) {}
+  private readonly serialize = createSerialQueue();
+
+  constructor(
+    private readonly filePath: string,
+    private readonly opts: PermissionPolicyStoreOptions = {},
+  ) {}
 
   async load(): Promise<PermissionPolicyLoadResult> {
     let raw: string;
@@ -259,13 +394,8 @@ export class PermissionPolicyStore {
     } catch {
       return { policy: structuredClone(DEFAULT_PERMISSION_POLICY), recoveredFromCorruption: false };
     }
-    try {
-      const policy = permissionPolicySchema.parse(JSON.parse(raw));
-      return { policy, recoveredFromCorruption: false };
-    } catch {
-      await this.backupCorruptFile();
-      return { policy: structuredClone(DEFAULT_PERMISSION_POLICY), recoveredFromCorruption: true };
-    }
+    const policy = parsePolicy(raw);
+    return policy === null ? this.recoverCorruptFile() : { policy, recoveredFromCorruption: false };
   }
 
   async save(policy: PermissionPolicy): Promise<void> {
@@ -275,7 +405,163 @@ export class PermissionPolicyStore {
     await writeFileAtomic(this.filePath, body, { mode: 0o600 });
   }
 
-  private async backupCorruptFile(): Promise<void> {
-    await backupCorruptFile(this.filePath);
+  /**
+   * Adds a grant for one directory. A directory has at most one grant: changing
+   * it means revoking the old one first, so authority never widens unnoticed.
+   */
+  async grant(
+    input: PermissionGrantInput,
+  ): Promise<{ policyVersion: number; grant: PermissionGrant }> {
+    const os = input.os ?? this.os();
+    const { rootPath, realPath } = await resolveGrantRoot(input.rootPath, os);
+    const permissions = checkedPermissions(input.permissions);
+    if (permissions.some((permission) => PERMISSION_CLASS[permission] !== "read")) {
+      const homeDir = input.homeDir ?? this.opts.homeDir ?? homedir();
+      const realHome = await fs.realpath(homeDir).catch(() => homeDir);
+      if (isTooBroad(realPath, realHome, os)) {
+        throw new PermissionPolicyError(
+          "root-too-broad",
+          "a filesystem root, the home directory and its ancestors can only be granted for " +
+            "reading; choose a narrower directory",
+        );
+      }
+    }
+    const note = input.note?.trim().slice(0, MAX_GRANT_NOTE_LENGTH);
+
+    return this.exclusively(async () => {
+      const current = await this.readForUpdate();
+      const identity = normalizePathForId(realPath, os);
+      const existing = current.grants.find(
+        (entry) => normalizePathForId(entry.realPath, os) === identity,
+      );
+      if (existing !== undefined) {
+        throw new PermissionPolicyError(
+          "duplicate-grant",
+          `this directory already has the grant ${existing.id}; revoke it first to change it`,
+        );
+      }
+      const grant: PermissionGrant = {
+        id: randomUUID(),
+        rootPath,
+        realPath,
+        permissions,
+        grantedAt: new Date().toISOString(),
+        ...(note ? { note } : {}),
+      };
+      const policyVersion = await this.commit(current, [...current.grants, grant]);
+      return { policyVersion, grant };
+    });
+  }
+
+  /** Takes effect for the next operation, including plans that were made before. */
+  async revoke(grantId: string): Promise<{ policyVersion: number; removed: PermissionGrant }> {
+    return this.exclusively(async () => {
+      const current = await this.readForUpdate();
+      const removed = current.grants.find((entry) => entry.id === grantId);
+      if (removed === undefined) {
+        throw new PermissionPolicyError("not-found", `no such permission grant: ${grantId}`);
+      }
+      const policyVersion = await this.commit(
+        current,
+        current.grants.filter((entry) => entry.id !== grantId),
+      );
+      return { policyVersion, removed };
+    });
+  }
+
+  /** Evaluates a stored grant against the live filesystem for display. */
+  async toDto(grant: PermissionGrant, os: SupportedOs = this.os()): Promise<PermissionGrantDto> {
+    let liveRealPath: string | null = null;
+    try {
+      const resolved = await fs.realpath(grant.rootPath);
+      liveRealPath = (await fs.stat(resolved)).isDirectory() ? resolved : null;
+    } catch {
+      // Missing or unreadable: there is no live path to show.
+    }
+    const { id, rootPath, realPath, permissions, grantedAt, note } = grant;
+    return {
+      id,
+      rootPath,
+      realPath,
+      liveRealPath,
+      exists: liveRealPath !== null,
+      repointed:
+        liveRealPath !== null &&
+        normalizePathForId(liveRealPath, os) !== normalizePathForId(realPath, os),
+      permissions: [...permissions],
+      grantedAt,
+      ...(note === undefined ? {} : { note }),
+    };
+  }
+
+  private os(): SupportedOs {
+    return this.opts.os ?? toSupportedOs(process.platform);
+  }
+
+  /** Not reentrant: `task` must not call another method that takes the lock. */
+  private exclusively<T>(task: () => Promise<T>): Promise<T> {
+    return this.serialize(() => withFileLock(`${this.filePath}.lock`, task, this.opts.lock));
+  }
+
+  /**
+   * File content, or null when there is no file. Any other failure is thrown:
+   * changing a policy that cannot be read would erase it with the next write.
+   */
+  private async readIfPresent(): Promise<string | null> {
+    try {
+      return await fs.readFile(this.filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /** The policy a change starts from. Only for use under the lock. */
+  private async readForUpdate(): Promise<PermissionPolicy> {
+    const raw = await this.readIfPresent();
+    const policy = raw === null ? null : parsePolicy(raw);
+    if (policy !== null) {
+      return policy;
+    }
+    if (raw !== null) {
+      await backupCorruptFile(this.filePath);
+      // The next load finds a valid file again, so this is the only notice.
+      process.emitWarning(GRANTS_LOST);
+    }
+    return structuredClone(DEFAULT_PERMISSION_POLICY);
+  }
+
+  private async commit(current: PermissionPolicy, grants: PermissionGrant[]): Promise<number> {
+    const policyVersion = current.policyVersion + 1;
+    await this.save({ ...current, policyVersion, grants });
+    return policyVersion;
+  }
+
+  /**
+   * Moves a corrupted file aside. Looks again under the lock first: since the
+   * plain read, another process may have replaced the file with a valid one,
+   * which must not be moved. When the lock cannot be had the file stays, and
+   * the next load reports it again.
+   */
+  private async recoverCorruptFile(): Promise<PermissionPolicyLoadResult> {
+    const lost = {
+      policy: structuredClone(DEFAULT_PERMISSION_POLICY),
+      recoveredFromCorruption: true,
+    };
+    try {
+      return await this.exclusively(async () => {
+        const raw = await this.readIfPresent();
+        const policy = raw === null ? null : parsePolicy(raw);
+        if (policy !== null) {
+          return { policy, recoveredFromCorruption: false };
+        }
+        await backupCorruptFile(this.filePath);
+        return lost;
+      });
+    } catch {
+      return lost;
+    }
   }
 }

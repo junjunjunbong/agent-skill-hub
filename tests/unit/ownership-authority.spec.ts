@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   classifyObservationOwnership,
   classifyOwnership,
@@ -10,16 +11,24 @@ import {
   type OwnershipInput,
 } from "../../src/core/policy/ownership.js";
 import {
+  ALL_OPERATION_PERMISSIONS,
   checkOperationAllowed,
   DEFAULT_PERMISSION_POLICY,
+  DEFAULT_READ_PERMISSIONS,
   hasPermission,
+  isValidOperationPermission,
+  PermissionPolicyError,
   PermissionPolicyStore,
   type OperationAuthorityParams,
   type PermissionGrant,
   type PermissionPolicy,
+  type PermissionPolicyErrorCode,
+  type PermissionPolicyStoreOptions,
 } from "../../src/core/policy/permissions.js";
+import { FileLockTimeoutError, withFileLock } from "../../src/core/storage/atomic.js";
 import type { OperationPermission } from "../../src/shared/contracts/operations.js";
 import type { SkillIssue, SkillIssueCode } from "../../src/shared/contracts/skills.js";
+import { toSupportedOs } from "../../src/shared/os.js";
 import { makeDir, makeTmpHome, type TmpHome } from "../helpers/tmp-home.js";
 
 const isPosix = process.platform !== "win32";
@@ -486,5 +495,336 @@ describe("filesystem-backed policy helpers", () => {
     });
     const left = await fs.readdir(path.dirname(file));
     expect(left.filter((name) => name.includes(".corrupt-"))).toHaveLength(1);
+  });
+});
+
+describe("PermissionPolicyStore changes", () => {
+  const HOST_OS = toSupportedOs(process.platform);
+  const homes: TmpHome[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const home of homes.splice(0)) {
+      await home.cleanup();
+    }
+  });
+
+  async function setUp() {
+    const home = await makeTmpHome();
+    homes.push(home);
+    const { homeDir } = home;
+    const file = path.join(homeDir, ".agent-skill-hub", "permissions.json");
+    /** Several stores on one file act like several processes. */
+    const newStore = (over: PermissionPolicyStoreOptions = {}) =>
+      new PermissionPolicyStore(file, { homeDir, os: HOST_OS, ...over });
+    return { homeDir, file, newStore, store: newStore(), root: await makeDir(homeDir, "skills") };
+  }
+
+  async function expectCode(
+    promise: Promise<unknown>,
+    code: PermissionPolicyErrorCode,
+  ): Promise<void> {
+    const error: unknown = await promise.then(
+      () => null,
+      (reason: unknown) => reason,
+    );
+    expect(error).toBeInstanceOf(PermissionPolicyError);
+    expect((error as PermissionPolicyError).code).toBe(code);
+  }
+
+  it("lists every permission and recognizes nothing else", () => {
+    expect([...ALL_OPERATION_PERMISSIONS].sort()).toEqual(
+      [...DEFAULT_READ_PERMISSIONS, ...NON_READ_PERMISSIONS].sort(),
+    );
+    expect(ALL_OPERATION_PERMISSIONS.every(isValidOperationPermission)).toBe(true);
+    for (const value of ["", "root", "Scan", "toString", "__proto__"]) {
+      expect(isValidOperationPermission(value), value).toBe(false);
+    }
+  });
+
+  it("grants, persists and revokes, with a new policy version each time", async () => {
+    const { homeDir, file, store, newStore, root } = await setUp();
+    const { policyVersion, grant } = await store.grant({
+      rootPath: `  ${root}  `,
+      permissions: ["restore-owned", "archive-owned", "restore-owned"],
+      note: "  cleanup  ",
+    });
+    expect(policyVersion).toBe(1);
+    expect(grant).toEqual({
+      id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      rootPath: root,
+      realPath: root,
+      permissions: ["archive-owned", "restore-owned"],
+      grantedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT.*Z$/),
+      note: "cleanup",
+    });
+    expect(await newStore().load()).toEqual({
+      policy: { schemaVersion: 1, policyVersion: 1, grants: [grant] },
+      recoveredFromCorruption: false,
+    });
+    const { policy } = await store.load();
+    const demo = path.join(root, "demo");
+    const opts = { homeRealPath: homeDir };
+    expect(hasPermission(policy, demo, "archive-owned", HOST_OS, opts)).toBe(true);
+    expect(hasPermission(policy, demo, "unlink-owned", HOST_OS, opts)).toBe(false);
+    expect(await fs.readdir(path.dirname(file))).toEqual(["permissions.json"]);
+    if (isPosix) {
+      expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+    }
+
+    // Another store stands in for another process.
+    expect(await newStore().revoke(grant.id)).toEqual({ policyVersion: 2, removed: grant });
+    expect((await store.load()).policy).toEqual({
+      schemaVersion: 1,
+      policyVersion: 2,
+      grants: [],
+    });
+    await expectCode(store.revoke(grant.id), "not-found");
+    expect((await store.load()).policy.policyVersion).toBe(2);
+    if (isPosix) {
+      expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it("leaves out a blank note", async () => {
+    const { store, root } = await setUp();
+    const { grant } = await store.grant({ rootPath: root, permissions: ["scan"], note: "  " });
+    expect(grant).not.toHaveProperty("note");
+  });
+
+  it("refuses unusable paths and permissions without writing anything", async () => {
+    const { homeDir, file, store, root } = await setUp();
+    const notADirectory = path.join(homeDir, "file.txt");
+    await fs.writeFile(notADirectory, "x", "utf8");
+    const paths: [rootPath: string, code: PermissionPolicyErrorCode][] = [
+      ["", "invalid-path"],
+      ["   ", "invalid-path"],
+      [`${root}\0`, "invalid-path"],
+      [`${root}${path.sep}..${path.sep}skills`, "invalid-path"],
+      ["skills", "not-absolute"],
+      ["~/skills", "not-absolute"],
+      ["../skills", "not-absolute"],
+      [path.join(homeDir, "missing"), "path-not-found"],
+      [notADirectory, "not-a-directory"],
+    ];
+    for (const [rootPath, code] of paths) {
+      await expectCode(store.grant({ rootPath, permissions: ["archive-owned"] }), code);
+    }
+    for (const permissions of [[], ["root"], ["archive-owned", "toString"]]) {
+      await expectCode(
+        store.grant({ rootPath: root, permissions: permissions as OperationPermission[] }),
+        "invalid-permissions",
+      );
+    }
+    await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("refuses everything but reading on home, its ancestors and filesystem roots", async () => {
+    const { homeDir, file, store } = await setUp();
+    const broad = [homeDir, path.dirname(homeDir), path.parse(homeDir).root];
+    for (const rootPath of broad) {
+      for (const permission of NON_READ_PERMISSIONS) {
+        await expectCode(
+          store.grant({ rootPath, permissions: ["scan", permission] }),
+          "root-too-broad",
+        );
+      }
+    }
+    if (isPosix) {
+      // Judged by where a link leads, not by where it is.
+      const alias = path.join(homeDir, "alias");
+      await fs.symlink(homeDir, alias);
+      await expectCode(
+        store.grant({ rootPath: alias, permissions: ["archive-owned"] }),
+        "root-too-broad",
+      );
+    }
+    await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    const { grant } = await store.grant({
+      rootPath: homeDir,
+      permissions: [...DEFAULT_READ_PERMISSIONS],
+    });
+    expect(grant.realPath).toBe(homeDir);
+  });
+
+  it("takes the home directory from the call, the store or the user, in this order", async () => {
+    const { homeDir, file, newStore, root } = await setUp();
+    const permissions = ["archive-owned"] as const;
+    await expectCode(
+      newStore().grant({ rootPath: root, permissions, homeDir: root }),
+      "root-too-broad",
+    );
+    await expectCode(
+      newStore({ homeDir: root }).grant({ rootPath: root, permissions }),
+      "root-too-broad",
+    );
+    await expectCode(
+      new PermissionPolicyStore(file).grant({ rootPath: os.homedir(), permissions }),
+      "root-too-broad",
+    );
+    // The temporary home is not the home of the user running the tests.
+    const { policyVersion } = await new PermissionPolicyStore(file).grant({
+      rootPath: homeDir,
+      permissions,
+    });
+    expect(policyVersion).toBe(1);
+  });
+
+  it("refuses a second grant for the same real directory until the first is revoked", async () => {
+    const { homeDir, store, root } = await setUp();
+    const { grant } = await store.grant({ rootPath: root, permissions: ["archive-owned"] });
+    const sameRoot = [root, `${root}${path.sep}`];
+    if (isPosix) {
+      const alias = path.join(homeDir, "alias");
+      await fs.symlink(root, alias);
+      sameRoot.push(alias);
+    }
+    for (const rootPath of sameRoot) {
+      const again = store.grant({ rootPath, permissions: ["restore-owned"] });
+      await expect(again).rejects.toThrow(grant.id);
+      await expectCode(again, "duplicate-grant");
+    }
+    expect((await store.load()).policy).toMatchObject({ policyVersion: 1, grants: [grant] });
+
+    const nested = await makeDir(root, "nested");
+    await store.grant({ rootPath: nested, permissions: ["restore-owned"] });
+    await store.revoke(grant.id);
+    const replaced = await store.grant({ rootPath: root, permissions: ["restore-owned"] });
+    expect(replaced.policyVersion).toBe(4);
+  });
+
+  it("keeps every one of several concurrent changes, within and across stores", async () => {
+    const { homeDir, store, newStore } = await setUp();
+    const roots = await Promise.all(
+      Array.from({ length: 8 }, (_, index) => makeDir(homeDir, `skills-${index}`)),
+    );
+    const other = newStore();
+    const granted = await Promise.all(
+      roots.map((rootPath, index) =>
+        (index % 2 === 0 ? store : other).grant({ rootPath, permissions: ["archive-owned"] }),
+      ),
+    );
+    expect(granted.map((entry) => entry.policyVersion).sort((a, b) => a - b)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8,
+    ]);
+    const { policy } = await store.load();
+    expect(policy.policyVersion).toBe(8);
+    expect(policy.grants.map((entry) => entry.realPath).sort()).toEqual([...roots].sort());
+
+    const racing = await Promise.allSettled([
+      store.revoke(granted[0]!.grant.id),
+      other.revoke(granted[0]!.grant.id),
+      other.revoke(granted[1]!.grant.id),
+    ]);
+    expect(racing.map((outcome) => outcome.status).sort()).toEqual([
+      "fulfilled",
+      "fulfilled",
+      "rejected",
+    ]);
+    const after = (await store.load()).policy;
+    expect(after.policyVersion).toBe(10);
+    expect(after.grants).toHaveLength(6);
+  });
+
+  it("changes nothing while another process holds the lock", async () => {
+    const { file, store, newStore, root } = await setUp();
+    const { grant } = await store.grant({ rootPath: root, permissions: ["archive-owned"] });
+    const before = await fs.readFile(file, "utf8");
+    await withFileLock(`${file}.lock`, async () => {
+      const impatient = newStore({ lock: { timeoutMs: 20, retryIntervalMs: 5 } });
+      await expect(impatient.revoke(grant.id)).rejects.toBeInstanceOf(FileLockTimeoutError);
+    });
+    expect(await fs.readFile(file, "utf8")).toBe(before);
+  });
+
+  it("starts over from a corrupted file, keeping a backup and saying so", async () => {
+    const { file, store, root } = await setUp();
+    const emitted = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, "{ torn", "utf8");
+    const { policyVersion, grant } = await store.grant({
+      rootPath: root,
+      permissions: ["archive-owned"],
+    });
+    expect(policyVersion).toBe(1);
+    expect(emitted).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("permissions.json was corrupted"),
+    );
+    expect(await store.load()).toMatchObject({
+      policy: { grants: [grant] },
+      recoveredFromCorruption: false,
+    });
+    const backups = (await fs.readdir(path.dirname(file))).filter((name) =>
+      name.includes(".corrupt-"),
+    );
+    expect(backups).toHaveLength(1);
+    expect(await fs.readFile(path.join(path.dirname(file), backups[0]!), "utf8")).toBe("{ torn");
+  });
+
+  it.skipIf(!isPosix || process.getuid?.() === 0)(
+    "never overwrites a file it cannot read",
+    async () => {
+      const { file, store, homeDir, root } = await setUp();
+      await store.grant({ rootPath: root, permissions: ["archive-owned"] });
+      const before = await fs.readFile(file, "utf8");
+      const other = await makeDir(homeDir, "other");
+      await fs.chmod(file, 0o000);
+      const refused = store.grant({ rootPath: other, permissions: ["archive-owned"] });
+      await expect(refused).rejects.toMatchObject({ code: "EACCES" });
+      await fs.chmod(file, 0o600);
+      expect(await fs.readFile(file, "utf8")).toBe(before);
+    },
+  );
+
+  it("does not move a file aside that was replaced by a valid one meanwhile", async () => {
+    const { file, store, newStore } = await setUp();
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, "{ torn", "utf8");
+    const valid: PermissionPolicy = { schemaVersion: 1, policyVersion: 7, grants: [] };
+    let loading: ReturnType<PermissionPolicyStore["load"]> | undefined;
+    await withFileLock(`${file}.lock`, async () => {
+      loading = store.load();
+      // Reports the corruption without waiting for ever, and leaves the file alone.
+      const impatient = newStore({ lock: { timeoutMs: 20, retryIntervalMs: 5 } });
+      expect(await impatient.load()).toEqual({
+        policy: DEFAULT_PERMISSION_POLICY,
+        recoveredFromCorruption: true,
+      });
+      expect(await fs.readFile(file, "utf8")).toBe("{ torn");
+      await store.save(valid);
+    });
+    expect(await loading).toEqual({ policy: valid, recoveredFromCorruption: false });
+    expect(await fs.readdir(path.dirname(file))).toEqual(["permissions.json"]);
+  });
+
+  it("describes a grant by where its path leads now", async () => {
+    const { homeDir, store, root } = await setUp();
+    const { grant } = await store.grant({
+      rootPath: root,
+      permissions: ["archive-owned"],
+      note: "mine",
+    });
+    expect(await store.toDto(grant)).toEqual({
+      ...grant,
+      liveRealPath: root,
+      exists: true,
+      repointed: false,
+    });
+
+    const gone = { ...grant, liveRealPath: null, exists: false, repointed: false };
+    await fs.rename(root, `${root}-moved`);
+    expect(await store.toDto(grant)).toEqual(gone);
+    await fs.writeFile(root, "now a file", "utf8");
+    expect(await store.toDto(grant)).toEqual(gone);
+
+    await fs.rm(root);
+    const elsewhere = await makeDir(homeDir, "elsewhere");
+    await fs.symlink(elsewhere, root, isPosix ? "dir" : "junction");
+    expect(await store.toDto(grant)).toEqual({
+      ...grant,
+      liveRealPath: elsewhere,
+      exists: true,
+      repointed: true,
+    });
   });
 });

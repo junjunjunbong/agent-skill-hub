@@ -1212,7 +1212,16 @@ describe("server security surface", PARALLEL, () => {
     expect(journal.records).toEqual([result.journal]);
     expect(journal.health).toEqual({ suspended: false, corruptedFiles: [], pendingOperations: [] });
 
-    const rolledBack = await post(`/api/v1/operations/${result.operationId}/rollback`);
+    const rollback = `/api/v1/operations/${result.operationId}/rollback`;
+    for (const body of [{}, { confirm: false }]) {
+      const refused = await post(rollback, body);
+      expect(refused.statusCode).toBe(400);
+      expect(refused.json()).toMatchObject({ error: "invalid-body" });
+    }
+    expect(await exists(skillDir)).toBe(false);
+    expect(await server.get("/api/v1/operations/journal")).toEqual(journal);
+
+    const rolledBack = await post(rollback, { confirm: true });
     expect(rolledBack.statusCode).toBe(200);
     expect(rolledBack.json()).toMatchObject({ state: "ROLLED_BACK", restoredPaths: [skillDir] });
     expect(await contentsOf(skillDir)).toEqual(contents);

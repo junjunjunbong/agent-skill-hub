@@ -1,5 +1,6 @@
 import type { OperationService } from "../core/operations/service.js";
 import type { PlatformRegistry } from "../core/platform-registry/registry.js";
+import type { PermissionPolicyStore } from "../core/policy/permissions.js";
 import type { AppContext } from "../core/storage/app-context.js";
 import type { ApprovedRootStore } from "../core/storage/approved-roots.js";
 import type { CustomPlatformStore } from "../core/storage/custom-platform-store.js";
@@ -17,4 +18,6 @@ export interface ServerState {
   scans: ScanService;
   /** Optional, so a read-only state stays valid; the operation routes then answer 503. */
   operations?: OperationService;
+  /** Optional for the same reason; the permission routes then answer 503. */
+  permissions?: PermissionPolicyStore;
 }

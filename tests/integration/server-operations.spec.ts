@@ -164,11 +164,21 @@ describe("operations API", () => {
     expect(health).toEqual({ suspended: false, corruptedFiles: [], pendingOperations: [] });
     expect(records).toEqual([result.journal]);
 
-    const rolledBack = await post(inject, `${result.operationId}/rollback`);
+    const rollback = `${result.operationId}/rollback`;
+    for (const body of [{}, { confirm: false }, { confirm: "true" }, { confirm: true, force: 1 }]) {
+      const unconfirmed = await post(inject, rollback, body);
+      expect(unconfirmed.statusCode, JSON.stringify(body)).toBe(400);
+      expect(unconfirmed.json()).toMatchObject({ error: "invalid-body" });
+    }
+    expect(await exists(skillDir)).toBe(false);
+    const untouched = await inject({ method: "GET", url: "/api/v1/operations/journal" });
+    expect((untouched.json() as OperationJournalResponse).records).toEqual([result.journal]);
+
+    const rolledBack = await post(inject, rollback, { confirm: true });
     expect(rolledBack.statusCode).toBe(200);
     expect(rolledBack.json()).toMatchObject({ state: "ROLLED_BACK", restoredPaths: [skillDir] });
     expect(await exists(path.join(skillDir, "SKILL.md"))).toBe(true);
-    const again = await post(inject, `${result.operationId}/rollback`);
+    const again = await post(inject, rollback, { confirm: true });
     expect(again.statusCode).toBe(409);
     expect(again.json()).toMatchObject({ error: "illegal-transition" });
   });
@@ -217,7 +227,9 @@ describe("operations API", () => {
       ["apply", { planId: skillDir, expectedPlanDigest: digest, confirm: true }],
       ["apply", { plan: {}, expectedPlanDigest: digest, confirm: true }],
       ["apply", { planId: "p", expectedPlanDigest: digest, confirm: true, path: skillDir }],
-      ["op-1/rollback", { force: true }],
+      ["op-1/rollback", {}],
+      ["op-1/rollback", { confirm: false }],
+      ["op-1/rollback", { confirm: true, force: true }],
       ["recover", { path: skillDir }],
     ];
     for (const [url, body] of bodies) {
@@ -233,8 +245,8 @@ describe("operations API", () => {
     const responses = [
       await inject({ method: "GET", url: "/api/v1/operations/plans/plan-unknown" }),
       await post(inject, "apply", { planId: "plan-unknown", ...confirmation }),
-      await post(inject, "op-unknown/rollback"),
-      await post(inject, "..%2Fop/rollback"),
+      await post(inject, "op-unknown/rollback", { confirm: true }),
+      await post(inject, "..%2Fop/rollback", { confirm: true }),
     ];
     expect(responses.map((response) => response.statusCode)).toEqual([404, 404, 404, 404]);
   });
@@ -281,7 +293,7 @@ describe("operations API", () => {
     });
     expect(refused.statusCode).toBe(409);
     expect(refused.json()).toMatchObject({ error: "journal-suspended" });
-    expect((await post(inject, "op-1/rollback")).statusCode).toBe(409);
+    expect((await post(inject, "op-1/rollback", { confirm: true })).statusCode).toBe(409);
     const recovery = await post(inject, "recover");
     expect(recovery.statusCode).toBe(200);
     expect(recovery.json()).toMatchObject({
@@ -340,7 +352,7 @@ describe("operations API", () => {
     expect(path.dirname(quarantinedPath)).toBe(recordsDir);
     expect(await fs.readFile(quarantinedPath, "utf8")).toBe("{ torn");
     expect((await post(inject, url, { fileName, confirm: true })).statusCode).toBe(404);
-    expect((await post(inject, `${operationId}/rollback`)).statusCode).toBe(200);
+    expect((await post(inject, `${operationId}/rollback`, { confirm: true })).statusCode).toBe(200);
   });
 
   it("refuses a rollback without a grant and allows it once there is one", async () => {
@@ -355,7 +367,7 @@ describe("operations API", () => {
     });
     const { operationId } = applied.json() as OperationExecutionResult;
     await grantOn(homeDir, path.dirname(skillDir), ["archive-owned"]);
-    const refused = await post(inject, `${operationId}/rollback`);
+    const refused = await post(inject, `${operationId}/rollback`, { confirm: true });
     expect(refused.statusCode).toBe(409);
     expect(refused.json()).toMatchObject({
       error: "permission-denied",
@@ -363,7 +375,7 @@ describe("operations API", () => {
     });
     expect(await exists(skillDir)).toBe(false);
     await grantOn(homeDir, path.dirname(skillDir), ["restore-owned"]);
-    expect((await post(inject, `${operationId}/rollback`)).statusCode).toBe(200);
+    expect((await post(inject, `${operationId}/rollback`, { confirm: true })).statusCode).toBe(200);
   });
 
   it("answers 503 when the server has no operation service", async () => {
@@ -425,7 +437,13 @@ describe("operation commands of the CLI", () => {
     const journal = await inject({ method: "GET", url: "/api/v1/operations/journal" });
     const [record] = (journal.json() as OperationJournalResponse).records;
     expect(record).toMatchObject({ planId: plan.planId, state: "COMMITTED" });
-    const rolledBack = await cli(homeDir, "rollback", record!.operationId);
+    const unconfirmedRollback = await cli(homeDir, "rollback", record!.operationId);
+    expect(unconfirmedRollback).toMatchObject({ code: 1, stdout: "" });
+    expect(unconfirmedRollback.stderr).toContain("--confirm");
+    expect(await exists(skillDir)).toBe(false);
+    const unchanged = await inject({ method: "GET", url: "/api/v1/operations/journal" });
+    expect((unchanged.json() as OperationJournalResponse).records).toEqual([record]);
+    const rolledBack = await cli(homeDir, "rollback", record!.operationId, "--confirm");
     expect(rolledBack.code).toBe(0);
     expect(rolledBack.stdout).toContain("ROLLED_BACK");
     expect(await exists(path.join(skillDir, "SKILL.md"))).toBe(true);

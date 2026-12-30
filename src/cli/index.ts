@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import "./suppress-sqlite-warning.js";
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";

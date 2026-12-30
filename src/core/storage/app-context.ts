@@ -16,6 +16,12 @@ export interface AppContext {
   journalDir: string;
   locksDir: string;
   permissionsFile: string;
+  catalogDbFile: string;
+  catalogObjectsDir: string;
+  catalogManifestsDir: string;
+  catalogStagingDir: string;
+  catalogBackupsDir: string;
+  catalogLockFile: string;
   cacheDir: string;
   skillMdCacheFile: string;
 }
@@ -47,6 +53,12 @@ export function createAppContext(opts: AppContextOptions = {}): AppContext {
     journalDir: path.join(configDir, "journal"),
     locksDir: path.join(configDir, "locks"),
     permissionsFile: path.join(configDir, "permissions.json"),
+    catalogDbFile: path.join(configDir, "catalog.db"),
+    catalogObjectsDir: path.join(configDir, "objects", "sha256"),
+    catalogManifestsDir: path.join(configDir, "manifests", "v1"),
+    catalogStagingDir: path.join(configDir, "staging"),
+    catalogBackupsDir: path.join(configDir, "backups"),
+    catalogLockFile: path.join(configDir, "locks", "catalog.lock"),
     cacheDir,
     skillMdCacheFile: path.join(cacheDir, "skill-md.json"),
   };

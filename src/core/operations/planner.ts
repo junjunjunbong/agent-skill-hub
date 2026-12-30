@@ -1,7 +1,13 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type {
+  CatalogRevisionDto,
+  CatalogSkillDetailDto,
+  ManagedInstallationDto,
+} from "../../shared/contracts/catalog.js";
+import type {
   BackupMappingRecord,
   JournalRecord,
+  OperationCatalogRef,
   OperationItemPlan,
   OperationKind,
   OperationPermission,
@@ -17,6 +23,8 @@ import type {
   SkillScope,
 } from "../../shared/contracts/skills.js";
 import { toSupportedOs, type SupportedOs } from "../../shared/os.js";
+// Types only: loading the catalog loads SQLite, which nothing else here needs.
+import type { CatalogService } from "../catalog/service.js";
 import {
   buildReverseDependencyIndex,
   type DependencyImpact,
@@ -24,12 +32,13 @@ import {
 } from "../identity/dependencies.js";
 import { recordedTreeDigest } from "../identity/tree-digest.js";
 import { sha256Hex } from "../ids.js";
-import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
+import { isPathInside, normalizePathForId, pathModuleFor, rootIdFor } from "../paths.js";
 import {
   classifyObservationOwnership,
   classifyOwnership,
   findDeepestApprovedRoot,
   isProtectedOwnership,
+  OWNERSHIP_REASON,
   type OwnershipClassification,
   type OwnershipInput,
 } from "../policy/ownership.js";
@@ -47,11 +56,46 @@ const PERMISSION_FOR_KIND: Record<OperationKind, OperationPermission> = {
   "remove-broken-symlink": "unlink-owned",
   archive: "archive-owned",
   restore: "restore-owned",
+  "deploy-managed": "install-managed",
+  "update-managed": "update-managed",
 };
 
 /** The grant a kind of operation needs on the location it changes. */
 export function permissionForOperation(kind: OperationKind): OperationPermission {
   return PERMISSION_FOR_KIND[kind];
+}
+
+/** The kinds that install a catalog revision; the catalog decides about both. */
+export type ManagedOperationKind = "deploy-managed" | "update-managed";
+
+export function isManagedOperation(kind: OperationKind): kind is ManagedOperationKind {
+  return kind === "deploy-managed" || kind === "update-managed";
+}
+
+/** The reads that planning and preflight need; `CatalogService` satisfies it. */
+export type CatalogReader = Pick<
+  CatalogService,
+  "getHealth" | "getSkillDetail" | "getRevisionDetail" | "listManagedRealPaths"
+>;
+
+/**
+ * The catalog record that alone makes the directory at a real path hub-managed.
+ * Null says that there is none; a catalog that cannot tell has to reject.
+ */
+export type InstallationLookup = (
+  realPath: string,
+) => ManagedInstallationDto | null | Promise<ManagedInstallationDto | null>;
+
+/** Whether the catalog itself refused or failed, as opposed to a bug. */
+export function isCatalogError(error: unknown): error is Error & { code: string } {
+  return error instanceof Error && error.name === "CatalogServiceError";
+}
+
+/** Whether the catalog refuses to answer because it cannot be trusted as it is. */
+export function isCatalogSuspension(
+  error: unknown,
+): error is Error & { code: "catalog-suspended" } {
+  return isCatalogError(error) && error.code === "catalog-suspended";
 }
 
 export function isLinkType(linkType: InstanceLinkType): boolean {
@@ -98,12 +142,75 @@ export interface PlanOperationInput {
   /** The approvals behind `boundaries`; the snapshot's own list by default. */
   projects?: readonly { path: string }[];
   approvedRoots?: readonly { path: string }[];
+  /**
+   * Whether the catalog has a record for a real path. When supplied it settles
+   * who is hub-managed and a marker found by the scan counts for nothing.
+   * `planOperationWithCatalog` derives it from its lookup.
+   */
+  isHubManaged?: (realPath: string) => boolean;
   /** Conditions outside the targets that the user should see with the plan. */
   extraWarnings?: readonly string[];
   now?: Date;
   ttlMs?: number;
   /** Marks a plan made for export; preflight refuses to execute it. */
   dryRunOnly?: boolean;
+}
+
+/** Names the home directory where the id of a target root is expected. */
+export const HOME_TARGET_ROOT_ID = "home";
+
+/** `deploy-managed`: which revision goes where, by ids and one checked relative path. */
+export interface DeployRequest {
+  skillId: string;
+  revisionId: string;
+  /**
+   * `HOME_TARGET_ROOT_ID`, or the id of a project, of an approved root or of a
+   * root in the snapshot.
+   */
+  targetRootId: string;
+  /** Below that root, with `/` between names; the last one is created. */
+  relativePath: string;
+  /** Defaults to the platform observing the location, if there is exactly one. */
+  platformId?: string | undefined;
+  /** Nothing is written by default. */
+  writeMarker?: boolean | undefined;
+}
+
+/** `update-managed`: the installation decides the location and the skill. */
+export interface UpdateRequest {
+  installationId: string;
+  revisionId: string;
+  /** By default the updated copy has a marker if the installation had one. */
+  writeMarker?: boolean | undefined;
+}
+
+export interface PlanWithCatalogInput extends Omit<
+  PlanOperationInput,
+  "isHubManaged" | "boundaries" | "projects" | "approvedRoots"
+> {
+  os: SupportedOs;
+  homeDir: string;
+  boundaries: BoundarySet;
+  projects: readonly { id?: string; path: string }[];
+  approvedRoots: readonly { id?: string; path: string; realPath?: string }[];
+  /** Asked for every location whose ownership matters, whatever the kind. */
+  lookupInstallationByRealPath?: InstallationLookup;
+  /** Without it both managed kinds are blocked. */
+  catalog?: CatalogReader;
+  deploy?: DeployRequest;
+  update?: UpdateRequest;
+  /**
+   * Checks a managed item on the live filesystem, as preflight will. Passed in
+   * so that planning cannot come to another verdict than preflight.
+   */
+  checkLive: (item: OperationItemPlan) => Promise<LiveItemCheck>;
+}
+
+export interface LiveItemCheck {
+  /** Why the item cannot be applied right now; empty when it can. */
+  refusals: string[];
+  /** Who manages the target; null when a refusal came before that was known. */
+  classification: OwnershipClassification | null;
 }
 
 /** Drops undefined members and orders keys, so equal values serialize equally. */
@@ -171,25 +278,76 @@ type ReadyInput = PlanOperationInput & { snapshot: ScanSnapshot };
  * Never throws for a refused request: every reason is listed in `blockers`,
  * and a plan with blockers cannot pass preflight. Snapshots go stale, so an
  * unblocked plan is a proposal that `preflightPlan` must re-validate.
+ *
+ * The managed kinds need the catalog and the disk, so here they are always
+ * blocked; see `planOperationWithCatalog`.
  */
 export function planOperation(input: PlanOperationInput): OperationPlan {
   const { snapshot, kind } = input;
-  const now = input.now ?? new Date();
+  const os = snapshot?.os ?? toSupportedOs(process.platform);
   let draft: PlanDraft;
-  if (snapshot === null) {
+  if (isManagedOperation(kind)) {
+    draft = emptyDraft(NO_CATALOG);
+  } else if (snapshot === null) {
     draft = emptyDraft("No scan snapshot is available; run a scan first.");
   } else {
     const ready = { ...input, snapshot };
     draft = kind === "restore" ? draftRestore(ready) : draftForInstances(ready);
   }
+  return finishPlan(input, draft, os, newPlanId());
+}
 
+/**
+ * Plans every kind with the catalog as the authority on what is hub-managed.
+ * Changes nothing, but unlike `planOperation` it looks at the disk for the
+ * managed kinds, whose targets no snapshot can vouch for.
+ *
+ * Like there, every refusal ends up in `blockers`, also that of a suspended
+ * catalog. Rejects only when the catalog cannot answer
+ * `lookupInstallationByRealPath` for another reason, such as being busy.
+ */
+export async function planOperationWithCatalog(
+  input: PlanWithCatalogInput,
+): Promise<OperationPlan> {
+  const { kind } = input;
+  if (!isManagedOperation(kind)) {
+    let isHubManaged: Awaited<ReturnType<typeof resolveHubManaged>>;
+    try {
+      isHubManaged = await resolveHubManaged(input);
+    } catch (error) {
+      if (!isCatalogSuspension(error)) {
+        throw error;
+      }
+      const blocker = `It is unknown whether the Hub manages the target: ${error.message}`;
+      return finishPlan(input, emptyDraft(blocker), input.os, newPlanId());
+    }
+    return planOperation({ ...input, ...(isHubManaged === undefined ? {} : { isHubManaged }) });
+  }
+  const planId = newPlanId();
+  return finishPlan(input, await draftManaged(input, kind, planId), input.os, planId);
+}
+
+const NO_CATALOG = "No skill catalog is configured, so nothing can be installed from it.";
+
+function newPlanId(): string {
+  return `plan-${randomUUID()}`;
+}
+
+function finishPlan(
+  input: Omit<PlanOperationInput, "projects" | "approvedRoots">,
+  draft: PlanDraft,
+  os: SupportedOs,
+  planId: string,
+): OperationPlan {
+  const { snapshot, kind } = input;
+  const now = input.now ?? new Date();
   const plan: Omit<OperationPlan, "planDigest"> = {
     schemaVersion: 1,
-    planId: `plan-${randomUUID()}`,
+    planId,
     createdAt: now.toISOString(),
     expiresAt: new Date(now.getTime() + (input.ttlMs ?? DEFAULT_PLAN_TTL_MS)).toISOString(),
     snapshotId: snapshot?.scanId ?? "",
-    os: snapshot?.os ?? toSupportedOs(process.platform),
+    os,
     policyVersion: input.policy.policyVersion,
     kind,
     items: draft.items,
@@ -213,6 +371,8 @@ const BASE_RISK: Record<OperationKind, OperationRiskLevel> = {
   "remove-broken-symlink": "low",
   archive: "medium",
   restore: "low",
+  "deploy-managed": "medium",
+  "update-managed": "medium",
 };
 
 function emptyDraft(...blockers: string[]): PlanDraft {
@@ -262,7 +422,12 @@ function draftForInstances(input: ReadyInput): PlanDraft {
     const classification =
       kind === "remove-broken-symlink" && isBrokenLink
         ? classifyBrokenLink(input, instance, observations)
-        : recordedClassification(instance, observations);
+        : settleHubManaged(
+            input,
+            instance,
+            observations,
+            recordedClassification(instance, observations),
+          );
 
     const refusals = [
       ...kindRefusals(kind, instance, isLink, isBrokenLink),
@@ -362,6 +527,12 @@ function draftRestore(input: ReadyInput): PlanDraft {
   if (record.kind === "restore") {
     return emptyDraft(`Operation ${restoreOperationId} is itself a restore and has no backup.`);
   }
+  if (isManagedOperation(record.kind)) {
+    // Moving files alone would leave the catalog with a wrong record.
+    return emptyDraft(
+      `Operation ${restoreOperationId} installed a catalog revision; roll it back instead.`,
+    );
+  }
 
   const draft = emptyDraft();
   if (record.state === "ROLLED_BACK") {
@@ -418,6 +589,9 @@ function draftRestore(input: ReadyInput): PlanDraft {
       issues: [],
       os,
       fsWritable: null,
+      ...(input.isHubManaged === undefined
+        ? {}
+        : { hubManagedVerified: input.isHubManaged(realPath) }),
     });
 
     const refusals = [
@@ -605,6 +779,42 @@ function recordedClassification(
     : recorded;
 }
 
+/**
+ * Replaces what a scan concluded from a marker file with what the catalog says.
+ * The evidence of the scan is otherwise kept, and a protected source stays one.
+ */
+function settleHubManaged(
+  input: ReadyInput,
+  instance: SkillInstanceDto,
+  observations: readonly PlatformObservationDto[],
+  recorded: OwnershipClassification,
+): OwnershipClassification {
+  const { isHubManaged, snapshot } = input;
+  if (isHubManaged === undefined || isProtectedOwnership(recorded.ownership)) {
+    return recorded;
+  }
+  const { lexicalPath, resolvedPath, linkType, issues } = instance;
+  return classifyOwnership({
+    ...approvedRootOf(input, lexicalPath, instance.scope),
+    lexicalPath,
+    resolvedPath,
+    linkType,
+    sourceKinds: observations.map((entry) => entry.sourceKind),
+    issues,
+    os: snapshot.os,
+    fsWritable:
+      recorded.writeAuthority === "writable"
+        ? true
+        : recorded.reasons.includes(OWNERSHIP_REASON.filesystemReadOnly)
+          ? false
+          : null,
+    hasHubManagedMarker:
+      recorded.ownership === "hub-managed" ||
+      recorded.reasons.includes(OWNERSHIP_REASON.fakeOrUntrackedHubMarker),
+    hubManagedVerified: resolvedPath !== null && isHubManaged(resolvedPath),
+  });
+}
+
 /** Judges a location by the same approvals as preflight; a plugin root stays one. */
 function approvedRootOf(
   input: ReadyInput,
@@ -645,6 +855,8 @@ function classifyBrokenLink(
     issues: [],
     os: input.snapshot.os,
     fsWritable: null,
+    // A link without a target has nothing the catalog could have a record of.
+    ...(input.isHubManaged === undefined ? {} : { hubManagedVerified: false }),
   });
 }
 
@@ -707,7 +919,7 @@ function impactWarnings(impact: DependencyImpact, sharedPlatformIds: readonly st
     warnings.push(`Other installations depend on this entry: ${impact.dependentPaths.join(", ")}`);
   }
   if (sharedPlatformIds.length > 0) {
-    warnings.push(`The root is shared by several platforms: ${sharedPlatformIds.join(", ")}`);
+    warnings.push(sharedRootWarning(sharedPlatformIds));
   }
   if (impact.unknownExternalDependents) {
     warnings.push(
@@ -715,6 +927,10 @@ function impactWarnings(impact: DependencyImpact, sharedPlatformIds: readonly st
     );
   }
   return warnings;
+}
+
+function sharedRootWarning(platformIds: readonly string[]): string {
+  return `The root is shared by several platforms: ${platformIds.join(", ")}`;
 }
 
 /** Keeps the final name, suffix included, well under the usual 255-byte limit. */
@@ -745,4 +961,348 @@ function archivePathFor(input: ReadyInput, skillName: string, instance: SkillIns
     safeSegment(snapshot.scanId, "snapshot"),
     `${name}-${shortId}-${randomBytes(4).toString("hex")}`,
   );
+}
+
+/** Asks the catalog up front, because planning from a snapshot is synchronous. */
+async function resolveHubManaged(
+  input: PlanWithCatalogInput,
+): Promise<((realPath: string) => boolean) | undefined> {
+  const { snapshot, os, lookupInstallationByRealPath: lookup } = input;
+  if (lookup === undefined) {
+    return undefined;
+  }
+  const keyOf = (realPath: string) => normalizePathForId(realPath, os);
+  const selectedIds = new Set(input.selectedInstanceIds ?? []);
+  const record = input.journalRecords?.find(
+    (entry) => entry.operationId === input.restoreOperationId,
+  );
+  const realPaths =
+    snapshot === null
+      ? []
+      : input.kind === "restore"
+        ? (record?.backupMappings ?? []).map((mapping) => {
+            const original = record?.items.find((item) => item.itemId === mapping.itemId);
+            return realLocationOf(snapshot, original?.target.rootId ?? null, mapping.sourcePath);
+          })
+        : snapshot.instances
+            .filter((instance) => selectedIds.has(instance.id))
+            .flatMap(({ resolvedPath }) => (resolvedPath === null ? [] : [resolvedPath]));
+  const managed = new Set<string>();
+  for (const realPath of unique(realPaths)) {
+    if ((await lookup(realPath)) !== null) {
+      managed.add(keyOf(realPath));
+    }
+  }
+  return (realPath) => managed.has(keyOf(realPath));
+}
+
+/** What a managed request comes down to, before the disk has been looked at. */
+interface ManagedProposal {
+  item: OperationItemPlan;
+  highRisk: boolean;
+}
+
+/** A string is the one reason why there is nothing to propose. */
+type Proposed = ManagedProposal | string;
+
+async function draftManaged(
+  input: PlanWithCatalogInput,
+  kind: ManagedOperationKind,
+  planId: string,
+): Promise<PlanDraft> {
+  const { catalog } = input;
+  if (catalog === undefined) {
+    return emptyDraft(NO_CATALOG);
+  }
+  let proposed: Proposed;
+  try {
+    const { initialized, suspended, suspendReason } = await catalog.getHealth();
+    if (suspended) {
+      return emptyDraft(`The skill catalog is suspended: ${suspendReason ?? "unknown reason"}`);
+    }
+    if (!initialized) {
+      return emptyDraft("The skill catalog is empty; import a skill first.");
+    }
+    proposed =
+      kind === "deploy-managed"
+        ? await proposeDeploy(input, catalog)
+        : await proposeUpdate(input, catalog, planId);
+  } catch (error) {
+    if (!isCatalogError(error)) {
+      throw error;
+    }
+    return emptyDraft(`The skill catalog refused the request: ${error.message}`);
+  }
+  if (typeof proposed === "string") {
+    return emptyDraft(proposed);
+  }
+
+  const { item, highRisk } = proposed;
+  const { refusals, classification } = await input.checkLive(item);
+  if (classification !== null) {
+    item.target.ownership = classification.ownership;
+    item.target.writeAuthority = classification.writeAuthority;
+  }
+  return {
+    items: [item],
+    blockers: refusals.map((refusal) => `${item.target.lexicalPath}: ${refusal}`),
+    warnings: [],
+    highRisk,
+  };
+}
+
+/** The revision with the skill it belongs to. Rejects when the catalog has none. */
+async function readRevision(
+  catalog: CatalogReader,
+  revisionId: string,
+): Promise<{ revision: CatalogRevisionDto; detail: CatalogSkillDetailDto }> {
+  const { revision } = await catalog.getRevisionDetail(revisionId);
+  return { revision, detail: await catalog.getSkillDetail(revision.skillId) };
+}
+
+async function proposeDeploy(
+  input: PlanWithCatalogInput,
+  catalog: CatalogReader,
+): Promise<Proposed> {
+  const { deploy: request, os } = input;
+  if (request === undefined) {
+    return "A skill, one of its revisions, a target root and a relative path are needed.";
+  }
+  const { revision, detail } = await readRevision(catalog, request.revisionId);
+  if (revision.skillId !== request.skillId) {
+    return `Revision ${request.revisionId} does not belong to skill ${request.skillId}.`;
+  }
+  const { relativePath, writeMarker = false } = request;
+  const reason = unsafeTargetReason(relativePath);
+  if (reason !== null) {
+    return `The target path is not safe (${reason}): ${JSON.stringify(relativePath)}`;
+  }
+  const base = findTargetRoot(input, request.targetRootId);
+  if (base === null) {
+    return `Unknown target root: ${request.targetRootId}`;
+  }
+
+  const p = pathModuleFor(os);
+  const lexicalPath = p.join(base.path, ...relativePath.split("/"));
+  // The scan root around the place says more than the root that was named.
+  const root = deepestRootAround(input.snapshot, p.dirname(lexicalPath), os);
+  const observing = root?.platformIds ?? [];
+  const sharedPlatformIds = observing.length > 1 ? [...observing].sort() : [];
+  const rootId = root?.rootId ?? request.targetRootId;
+  const platformId = request.platformId ?? (observing.length === 1 ? observing[0] : undefined);
+  return {
+    highRisk: sharedPlatformIds.length > 0,
+    item: {
+      itemId: newItemId(),
+      kind: "deploy-managed",
+      target: {
+        instanceId: null,
+        lexicalPath,
+        resolvedPath: null,
+        linkType: "directory",
+        symlinkTarget: null,
+        treeDigest: null,
+        skillMdHash: null,
+        rootId,
+        ownership: "unknown",
+        writeAuthority: "read-only",
+      },
+      destinationPath: lexicalPath,
+      backupPath: null,
+      affectedInstanceIds: [],
+      affectedPlatformIds: unique([
+        ...observing,
+        ...(platformId === undefined ? [] : [platformId]),
+      ]).sort(),
+      unknownExternalDependents: false,
+      warnings: [
+        ...(sharedPlatformIds.length > 0 ? [sharedRootWarning(sharedPlatformIds)] : []),
+        ...revisionWarnings(revision, detail),
+      ],
+      catalogRef: {
+        skillId: revision.skillId,
+        revisionId: revision.revisionId,
+        treeDigest: revision.treeDigest,
+        installationId: null,
+        writeMarker,
+        previousTreeDigest: null,
+        rootId,
+        platformId: platformId ?? null,
+        scope: root?.scope ?? base.scope,
+        markerNonce: writeMarker ? newMarkerNonce() : null,
+      },
+    },
+  };
+}
+
+async function proposeUpdate(
+  input: PlanWithCatalogInput,
+  catalog: CatalogReader,
+  planId: string,
+): Promise<Proposed> {
+  const { update: request, snapshot, os } = input;
+  if (request === undefined) {
+    return "A managed installation and a revision to install are needed.";
+  }
+  const { revision, detail } = await readRevision(catalog, request.revisionId);
+  const installation = detail.installations.find(
+    (entry) => entry.installationId === request.installationId,
+  );
+  if (installation === undefined) {
+    return (
+      `${request.installationId} is not a managed installation of the skill ` +
+      `that revision ${request.revisionId} belongs to.`
+    );
+  }
+  if (installation.installedRevisionId === revision.revisionId) {
+    return `Revision ${revision.revisionId} is already installed at ${installation.lexicalPath}.`;
+  }
+
+  const p = pathModuleFor(os);
+  const { lexicalPath, realPath } = installation;
+  const instance = snapshot?.instances.find(
+    ({ linkType, resolvedPath }) =>
+      linkType === "directory" &&
+      resolvedPath !== null &&
+      normalizePathForId(resolvedPath, os) === normalizePathForId(realPath, os),
+  );
+  const impact =
+    snapshot === null || instance === undefined
+      ? null
+      : buildReverseDependencyIndex(snapshot).dependentsOf(instance.id);
+  const sharedPlatformIds =
+    snapshot === null || instance === undefined
+      ? []
+      : sharedRootPlatforms(snapshot, [instance.sourceRootId]);
+  const installed = detail.revisions.find(
+    (entry) => entry.revisionId === installation.installedRevisionId,
+  );
+  const isOlder =
+    installed !== undefined && Date.parse(revision.createdAt) < Date.parse(installed.createdAt);
+  const writeMarker = request.writeMarker ?? installation.markerNonce !== null;
+  const catalogRef: OperationCatalogRef = {
+    skillId: revision.skillId,
+    revisionId: revision.revisionId,
+    treeDigest: revision.treeDigest,
+    installationId: installation.installationId,
+    writeMarker,
+    previousTreeDigest: installation.installedTreeDigest,
+    rootId: installation.rootId,
+    platformId: installation.platformId,
+    scope: installation.scope,
+    markerNonce: writeMarker ? newMarkerNonce() : installation.markerNonce,
+    previousRevisionId: installation.installedRevisionId,
+    previousMarkerNonce: installation.markerNonce,
+  };
+  const itemId = newItemId();
+  return {
+    highRisk: impact !== null && isHighImpact(impact, sharedPlatformIds, new Set()),
+    item: {
+      itemId,
+      kind: "update-managed",
+      target: {
+        instanceId: instance?.id ?? null,
+        lexicalPath,
+        resolvedPath: realPath,
+        linkType: "directory",
+        symlinkTarget: null,
+        treeDigest: installation.installedTreeDigest,
+        skillMdHash: installed?.skillMdHash ?? null,
+        rootId: installation.rootId,
+        ownership: "unknown",
+        writeAuthority: "read-only",
+      },
+      destinationPath: lexicalPath,
+      backupPath: p.join(
+        input.archiveDir,
+        planId,
+        `${itemId}-${safeSegment(detail.skill.slug, "skill")}`,
+      ),
+      affectedInstanceIds: unique([
+        ...(instance === undefined ? [] : [instance.id]),
+        ...(impact?.dependentInstanceIds ?? []),
+      ]).sort(),
+      affectedPlatformIds: unique([
+        ...(impact?.allPlatformIds ?? []),
+        ...(installation.platformId === null ? [] : [installation.platformId]),
+      ]).sort(),
+      unknownExternalDependents: impact?.unknownExternalDependents ?? false,
+      warnings: [
+        ...(impact === null ? [] : impactWarnings(impact, sharedPlatformIds)),
+        ...(isOlder ? ["The revision is older than the one that is installed."] : []),
+        ...revisionWarnings(revision, detail),
+      ],
+      catalogRef,
+    },
+  };
+}
+
+function newMarkerNonce(): string {
+  return randomBytes(24).toString("hex");
+}
+
+/**
+ * Null when a caller's relative path may be joined onto a root. `\` separates
+ * names on Windows only, so it is refused everywhere rather than read two ways.
+ */
+function unsafeTargetReason(relativePath: string): string | null {
+  if (relativePath.includes("\\")) {
+    return "backslash";
+  }
+  const check = checkSafeRelativePath(relativePath, "win32");
+  return check.allowed ? null : check.reason;
+}
+
+interface TargetRoot {
+  path: string;
+  scope: OperationCatalogRef["scope"];
+}
+
+/** Looks an id up among the live approvals first and the scanned roots last. */
+function findTargetRoot(input: PlanWithCatalogInput, targetRootId: string): TargetRoot | null {
+  const { os, snapshot } = input;
+  if (targetRootId === HOME_TARGET_ROOT_ID) {
+    return { path: input.homeDir, scope: "global" };
+  }
+  const project = input.projects.find(({ id }) => id === targetRootId);
+  if (project !== undefined) {
+    return { path: project.path, scope: "project" };
+  }
+  const approved = input.approvedRoots.find(
+    ({ id, path, realPath }) =>
+      id === targetRootId || rootIdFor(realPath ?? path, os) === targetRootId,
+  );
+  if (approved !== undefined) {
+    return { path: approved.path, scope: "custom" };
+  }
+  // Only a pointer: whether the place is approved is decided on live data.
+  return snapshot?.roots.find(({ rootId }) => rootId === targetRootId) ?? null;
+}
+
+function deepestRootAround(
+  snapshot: ScanSnapshot | null,
+  dirPath: string,
+  os: SupportedOs,
+): SnapshotRootDto | undefined {
+  return snapshot?.roots
+    .filter((root) =>
+      [root.path, root.realPath ?? root.path].some((base) => isPathInside(base, dirPath, os)),
+    )
+    .sort((left, right) => right.path.length - left.path.length)[0];
+}
+
+function revisionWarnings(revision: CatalogRevisionDto, detail: CatalogSkillDetailDto): string[] {
+  const source = detail.sources.find(({ sourceId }) => sourceId === revision.sourceId);
+  return [
+    ...(source?.trustState === "quarantined"
+      ? ["The revision comes from a quarantined source that nobody has reviewed yet."]
+      : []),
+    ...(revision.hasScripts ? ["The package contains scripts."] : []),
+    ...(revision.hasHooks
+      ? ["The package contains hooks, which may run without being asked to."]
+      : []),
+    ...(revision.hasMcpConfig
+      ? ["The package contains MCP configuration, which may start external servers."]
+      : []),
+  ];
 }

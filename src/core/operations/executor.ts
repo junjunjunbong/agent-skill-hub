@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
 import nodeFs from "node:fs/promises";
+import type { ManagedInstallationDto } from "../../shared/contracts/catalog.js";
 import type {
   JournalErrorInfo,
   JournalRecord,
+  OperationCatalogRef,
   OperationExecutionResult,
   OperationItemPlan,
   OperationKind,
@@ -12,14 +14,18 @@ import type {
   RecoveryReport,
 } from "../../shared/contracts/operations.js";
 import type { SupportedOs } from "../../shared/os.js";
+import { writeHubManagedMarker } from "../catalog/marker.js";
+import type { CatalogService } from "../catalog/service.js";
+import type { CatalogStore } from "../catalog/store.js";
 import {
   computeTreeDigest,
-  SCAN_DIGEST_EXCLUDED_DIR_NAMES,
-  SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+  SCAN_DIGEST_EXCLUSIONS,
+  type ComputeTreeDigestOptions,
 } from "../identity/tree-digest.js";
-import { isPathInside, pathModuleFor } from "../paths.js";
+import { sha256Hex } from "../ids.js";
+import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
 import { hasPermission, type PermissionPolicy } from "../policy/permissions.js";
-import type { FileLockOptions } from "../storage/atomic.js";
+import { syncDirectory, type FileLockOptions } from "../storage/atomic.js";
 import {
   resolveLiveBoundaries,
   verifyPathWithinBoundaries,
@@ -36,10 +42,13 @@ import {
 import {
   describeOperationBlocker,
   isLinkType,
+  isManagedOperation,
   permissionForOperation,
   verifyPlanIntegrity,
+  type CatalogReader,
+  type InstallationLookup,
 } from "./planner.js";
-import { preflightPlan } from "./preflight.js";
+import { MANAGED_DIGEST_EXCLUSIONS, preflightPlan, STAGING_PREFIX } from "./preflight.js";
 
 /** Every filesystem call that changes or inspects a target; replaceable in tests. */
 export interface OperationFs {
@@ -53,6 +62,8 @@ export interface OperationFs {
   symlink(target: string, linkPath: string, type: "dir" | "junction"): Promise<void>;
   unlink(linkPath: string): Promise<void>;
   rmdir(dirPath: string): Promise<void>;
+  /** Only ever used on a staging directory that this module made. */
+  removeTree(dirPath: string): Promise<void>;
 }
 
 export const nodeOperationFs: OperationFs = {
@@ -65,13 +76,15 @@ export const nodeOperationFs: OperationFs = {
   symlink: (target, linkPath, type) => nodeFs.symlink(target, linkPath, type),
   unlink: (linkPath) => nodeFs.unlink(linkPath),
   rmdir: (dirPath) => nodeFs.rmdir(dirPath),
+  removeTree: (dirPath) => nodeFs.rm(dirPath, { recursive: true }),
 };
 
 export interface OperationHooks {
   /**
    * Called once `state` is durable, and with an `itemId` when that item's
-   * change is on disk but not yet journaled. Throwing simulates a crash at that
-   * point: nothing else is changed or recorded, and the error is rethrown.
+   * change is on disk, or for `VERIFIED` in the catalog, but not yet journaled.
+   * Throwing simulates a crash at that point: nothing else is changed or
+   * recorded, and the error is rethrown.
    */
   afterState?: (state: OperationState, itemId?: string) => Promise<void> | void;
 }
@@ -85,10 +98,22 @@ export interface LiveAuthority {
   approvedRoots?: readonly { path: string; realPath: string }[];
 }
 
+/** `CatalogService` satisfies it. */
+export type OperationCatalog = CatalogReader & Pick<CatalogService, "withLockedCatalog">;
+
 export interface OperationEnvironment {
   journal: OperationJournal;
   homeDir: string;
   archiveDir: string;
+  /** The Hub's own state, where nothing may be installed; `archiveDir` by default. */
+  stateDir?: string;
+  /**
+   * Needed for the managed kinds. LOCK ORDER: its `catalog.lock` is only ever
+   * taken inside the operation lock, never the other way round.
+   */
+  catalog?: OperationCatalog;
+  /** Settles ownership in preflight for every kind; see `PreflightInput`. */
+  lookupInstallationByRealPath?: InstallationLookup;
   os: SupportedOs;
   /** Called under the operation lock, so waiting for it cannot make this stale. */
   loadAuthority: () => Promise<LiveAuthority>;
@@ -139,6 +164,7 @@ interface Run {
   fs: OperationFs;
   hooks: OperationHooks;
   archiveDir: string;
+  catalog: OperationCatalog | null;
   authority: LiveAuthority;
   boundaries: BoundarySet;
   /** Null when home cannot be resolved; see `hasPermission`. */
@@ -164,6 +190,7 @@ function withRun<T>(env: OperationEnvironment, fn: (run: Run) => Promise<T>): Pr
       fs,
       hooks: env.hooks ?? {},
       archiveDir: env.archiveDir,
+      catalog: env.catalog ?? null,
       authority,
       boundaries: await resolveLiveBoundaries({ homeDir: env.homeDir, os: env.os, ...authority }),
       homeRealPath: await fs.realpath(env.homeDir).catch(() => null),
@@ -183,6 +210,10 @@ function withRun<T>(env: OperationEnvironment, fn: (run: Run) => Promise<T>): Pr
  *
  * Rejects when the journal is suspended or cannot be written. In the latter
  * case it stops at once rather than change files it can no longer account for.
+ *
+ * The managed kinds stage their copy beside the target before anything is
+ * changed, and enter the installation into the catalog as the last step before
+ * `COMMITTED`. If the catalog refuses it, the files are put back as well.
  */
 export async function executePlan(input: ExecutePlanInput): Promise<OperationExecutionResult> {
   const { plan } = input;
@@ -198,7 +229,7 @@ export async function executePlan(input: ExecutePlanInput): Promise<OperationExe
     record = await advance(run, record, "JOURNAL_PREPARED");
 
     for (const item of plan.items) {
-      const prepared = await attempt(() => prepareItem(item, run));
+      const prepared = await attempt(() => prepareItem(item, record, run));
       if ("failure" in prepared) {
         return unwind(run, record, prepared.failure);
       }
@@ -208,7 +239,7 @@ export async function executePlan(input: ExecutePlanInput): Promise<OperationExe
     record = await advance(run, record, "APPLYING");
 
     for (const item of plan.items) {
-      const applied = await attempt(() => applyItem(item, run));
+      const applied = await attempt(() => applyItem(item, record, run));
       if ("failure" in applied) {
         return unwind(run, record, applied.failure);
       }
@@ -218,7 +249,31 @@ export async function executePlan(input: ExecutePlanInput): Promise<OperationExe
     // Every item was checked against the disk right after its own change.
     record = await advance(run, record, "VERIFIED");
     await markOriginsRestored(run, record);
-    record = await advance(run, record, "COMMITTED");
+    let warnings: string[] = [];
+    if (isManagedOperation(record.kind)) {
+      record = await run.journal.recordCompletedStep(record.operationId, CATALOG_STEP);
+      let catalogOpened = false;
+      const installed = await attempt(() =>
+        recordInstallations(run, record, () => {
+          catalogOpened = true;
+        }),
+      );
+      if ("failure" in installed) {
+        // Only this run could have entered anything, so the catalog provably has
+        // nothing of the operation unless it was opened to do so.
+        return unwind(run, record, installed.failure, { catalogUntouched: !catalogOpened });
+      }
+      for (const item of plan.items) {
+        await run.hooks.afterState?.("VERIFIED", item.itemId);
+      }
+      warnings = await writeMarkers(record, installed.value);
+    }
+    record = await advance(
+      run,
+      record,
+      "COMMITTED",
+      warnings.length === 0 ? {} : { note: warnings.join("; ") },
+    );
 
     await tidyArchive(run, record);
     const places = plan.items.map(placeOf);
@@ -242,6 +297,11 @@ export async function executePlan(input: ExecutePlanInput): Promise<OperationExe
  * - Putting an archived or unlinked entry back needs `restore-owned`.
  * - Undoing a restore takes a live entry away again, so it needs what the
  *   original operation needed: `archive-owned` or `unlink-owned`.
+ * - Undoing a managed operation needs what applying it needed:
+ *   `install-managed` or `update-managed`.
+ *
+ * Undoing a managed operation also takes its record in the catalog back, both
+ * or neither. A copy that was edited since is never moved: it blocks.
  *
  * Without them nothing happens at all: the result carries `permission-denied`
  * and the unchanged record, so the rollback works once the grant exists. The
@@ -283,6 +343,12 @@ export async function rollbackOperation(input: RollbackInput): Promise<Operation
 /** One refusal for every item whose rollback no current grant allows. */
 async function refuseRollback(record: JournalRecord, run: Run): Promise<JournalErrorInfo[]> {
   const refusals: JournalErrorInfo[] = [];
+  if (run.catalog === null && record.completedSteps.includes(CATALOG_STEP)) {
+    refusals.push({
+      code: "catalog-unavailable",
+      message: "the operation is recorded in the skill catalog, but no catalog is configured",
+    });
+  }
   for (const item of record.items) {
     const kind = await undoingAmountsTo(item, record, run);
     if (kind === null) {
@@ -312,6 +378,9 @@ async function undoingAmountsTo(
   record: JournalRecord,
   run: Run,
 ): Promise<OperationKind | null> {
+  if (isManagedOperation(item.kind)) {
+    return item.kind;
+  }
   if (item.kind !== "restore") {
     return mappingOf(record, item)?.restoredAt == null ? "restore" : null;
   }
@@ -338,6 +407,11 @@ async function realPlaceOf(place: string, run: Run): Promise<string> {
  * disk and updates the journal: an operation is closed when every item provably
  * is either fully applied or still in its original place, and anything else is
  * left for the user as `RECOVERY_REQUIRED`.
+ *
+ * Managed operations go one step further, because the catalog has to agree with
+ * the disk: an applied one is entered into the catalog, one that was not has its
+ * leftover staging directory removed, and an update that was interrupted after
+ * moving the old copy away gets it back, provided the grant is still in force.
  *
  * On a damaged journal it reports the damage and does nothing.
  */
@@ -394,7 +468,11 @@ async function recoverOperation(
   const { operationId, state: fromState } = record;
   const outcomes: ItemOutcome[] = [];
   for (const item of record.items) {
-    const judged = await attempt(() => classifyItem(item, record, run));
+    const judged = await attempt(() =>
+      isManagedOperation(item.kind)
+        ? classifyManagedItem(item, record, run)
+        : classifyItem(item, record, run),
+    );
     const outcome: ItemOutcome =
       "failure" in judged
         ? { status: "unclear", detail: `${placeOf(item)}: ${judged.failure.message}` }
@@ -406,24 +484,47 @@ async function recoverOperation(
     }
   }
 
+  /** What kept a managed operation from being settled although its files are clear. */
+  let unsettled: string | null = null;
   if (outcomes.every(({ status }) => status === "applied")) {
-    const note = "every change was found completed and verified on disk";
+    let note = "every change was found completed and verified on disk";
     await markOriginsRestored(run, record);
-    for (const state of pathToCommitted) {
-      await advance(run, record, state, { note, error: null });
+    if (isManagedOperation(record.kind)) {
+      await run.journal.recordCompletedStep(operationId, CATALOG_STEP);
+      const installed = await attempt(() => recordInstallations(run, record));
+      if ("failure" in installed) {
+        unsettled = installed.failure.message;
+      } else {
+        note = [note, ...(await writeMarkers(record, installed.value))].join("; ");
+      }
     }
-    return { operationId, fromState, toState: "COMMITTED", note };
-  }
-  if (outcomes.every(({ status }) => status === "untouched")) {
-    const note =
-      record.completedSteps.length === 0
+    if (unsettled === null) {
+      for (const state of pathToCommitted) {
+        await advance(run, record, state, { note, error: null });
+      }
+      return { operationId, fromState, toState: "COMMITTED", note };
+    }
+  } else if (outcomes.every(({ status }) => status === "untouched" || status === "interrupted")) {
+    const isInterrupted = outcomes.some(({ status }) => status === "interrupted");
+    const note = isInterrupted
+      ? "the previous version was put back after an interrupted update"
+      : record.completedSteps.length === 0
         ? NOTHING_CHANGED
         : "every target was found back in its original place";
-    await advance(run, record, "ROLLED_BACK", { note });
-    return { operationId, fromState, toState: "ROLLED_BACK", note };
+    if (isManagedOperation(record.kind)) {
+      let errors = isInterrupted ? await refuseRollback(record, run) : [];
+      if (errors.length === 0) {
+        ({ errors } = await undoItems(run, record));
+      }
+      unsettled = errors.length === 0 ? null : joinMessages(errors);
+    }
+    if (unsettled === null) {
+      await advance(run, record, "ROLLED_BACK", { note });
+      return { operationId, fromState, toState: "ROLLED_BACK", note };
+    }
   }
 
-  const note = outcomes
+  const found = outcomes
     .map((outcome, index) => {
       const item = record.items[index];
       return outcome.status === "unclear" || item === undefined
@@ -431,6 +532,7 @@ async function recoverOperation(
         : `${placeOf(item)}: ${outcome.status}`;
     })
     .join("; ");
+  const note = unsettled === null ? found : `${found}; ${unsettled}`;
   if (fromState !== "RECOVERY_REQUIRED") {
     await advance(run, record, "RECOVERY_REQUIRED", {
       note,
@@ -441,7 +543,9 @@ async function recoverOperation(
 }
 
 type ItemOutcome =
-  { status: "applied" | "untouched"; detail?: undefined } | { status: "unclear"; detail: string };
+  /** `interrupted`: an update took the old copy away and put nothing in its place. */
+  | { status: "applied" | "untouched" | "interrupted"; detail?: undefined }
+  | { status: "unclear"; detail: string };
 
 /** Judges one item of an interrupted operation by what is on disk now. */
 async function classifyItem(
@@ -505,6 +609,11 @@ async function refusePlan(input: ExecutePlanInput, run: Run): Promise<JournalErr
       ? {}
       : { approvedRoots: run.authority.approvedRoots }),
     archiveDir: run.archiveDir,
+    ...(input.stateDir === undefined ? {} : { stateDir: input.stateDir }),
+    ...(input.catalog === undefined ? {} : { catalog: input.catalog }),
+    ...(input.lookupInstallationByRealPath === undefined
+      ? {}
+      : { lookupInstallationByRealPath: input.lookupInstallationByRealPath }),
     ...(input.now === undefined ? {} : { now: input.now }),
   });
   if (failures.length > 0) {
@@ -526,8 +635,54 @@ function inconsistencies(plan: OperationPlan, os: SupportedOs): JournalErrorInfo
     ...(new Set(plan.items.map((item) => item.itemId)).size === plan.items.length
       ? []
       : ["the plan uses an item id twice"]),
+    ...unique(plan.items.flatMap(catalogInconsistencies)),
   ];
   return problems.map((message) => ({ code: "invalid-plan", message }));
+}
+
+/** Goes into the names of directories, unlike the item id of any other kind. */
+const MANAGED_ITEM_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
+
+/** A managed item says exactly what it installs over what; no other kind may. */
+function catalogInconsistencies(item: OperationItemPlan): string[] {
+  const { kind, target, catalogRef: ref } = item;
+  if (!isManagedOperation(kind)) {
+    return ref === undefined ? [] : [`the plan refers to the catalog, which ${kind} does not use`];
+  }
+  if (ref === undefined) {
+    return [`the plan names no catalog revision, which ${kind} needs`];
+  }
+  const isUpdate = kind === "update-managed";
+  const expectations: [boolean, string][] = [
+    [MANAGED_ITEM_ID_PATTERN.test(item.itemId), "the plan uses an item id that is not usable"],
+    [
+      target.linkType === "directory" && item.destinationPath === target.lexicalPath,
+      "the plan installs to another place than its target",
+    ],
+    [
+      isUpdate === (item.backupPath !== null),
+      isUpdate ? "the plan names no archive path" : "the plan names a backup of nothing",
+    ],
+    [
+      isUpdate
+        ? ref.installationId !== null &&
+          ref.previousTreeDigest !== null &&
+          ref.previousTreeDigest === target.treeDigest &&
+          typeof ref.previousRevisionId === "string"
+        : ref.installationId === null &&
+          ref.previousTreeDigest === null &&
+          (ref.previousRevisionId ?? null) === null,
+      isUpdate
+        ? "the plan does not say which installation it updates from which revision"
+        : "the plan names an installation that cannot exist yet",
+    ],
+    [!ref.writeMarker || ref.markerNonce !== null, "the plan asks for a marker without a nonce"],
+  ];
+  return expectations.flatMap(([isMet, message]) => (isMet ? [] : [message]));
+}
+
+function unique(values: readonly string[]): string[] {
+  return [...new Set(values)];
 }
 
 /**
@@ -542,6 +697,8 @@ async function refuseUnknownBackups(plan: OperationPlan, run: Run): Promise<Jour
     const mapping = origin === null ? undefined : mappingOf(origin, item);
     if (
       origin?.state !== "COMMITTED" ||
+      // Its files belong to a catalog record, which only a rollback takes along.
+      isManagedOperation(origin.kind) ||
       mapping === undefined ||
       mapping.restoredAt !== null ||
       mapping.sourcePath !== item.destinationPath ||
@@ -575,9 +732,10 @@ function newRecord(
     updatedAt: at,
     items: plan.items,
     completedSteps: [],
-    // Written ahead of the backups themselves. A restore makes none.
+    // Written ahead of the backups themselves. A restore makes none, and a new
+    // installation replaces nothing.
     backupMappings:
-      plan.kind === "restore" || error !== null
+      plan.kind === "restore" || plan.kind === "deploy-managed" || error !== null
         ? []
         : plan.items.map((item) => ({
             itemId: item.itemId,
@@ -639,6 +797,15 @@ function joinMessages(errors: readonly JournalErrorInfo[]): string {
   return errors.map(({ message }) => message).join("; ");
 }
 
+interface UndoOptions {
+  /**
+   * The catalog is known to have no trace of the operation although recording it
+   * was journaled. The files are then put back without asking the catalog, which
+   * may be what failed, for example because another process keeps it locked.
+   */
+  catalogUntouched?: boolean;
+}
+
 /**
  * Puts back what this run already changed, the failed item included. Needs no
  * grant of its own: it only reverts, under the same lock, what the user has just
@@ -648,12 +815,19 @@ async function unwind(
   run: Run,
   record: JournalRecord,
   failure: JournalErrorInfo,
+  opts: UndoOptions = {},
 ): Promise<OperationExecutionResult> {
-  const failed = await advance(run, record, "FAILED", { error: failure, note: failure.message });
-  const { restoredPaths, errors } = await undoItems(run, failed);
+  // Not from VERIFIED, where only the catalog can still refuse.
+  const failed = ALLOWED_TRANSITIONS[record.state].includes("FAILED")
+    ? await advance(run, record, "FAILED", { error: failure, note: failure.message })
+    : record;
+  const { restoredPaths, errors } = await undoItems(run, failed, opts);
   const finished = await (errors.length === 0
-    ? advance(run, failed, "ROLLED_BACK", { note: "undone automatically after the failure" })
-    : advance(run, failed, "RECOVERY_REQUIRED", { note: joinMessages(errors) }));
+    ? advance(run, failed, "ROLLED_BACK", {
+        note: "undone automatically after the failure",
+        error: failure,
+      })
+    : advance(run, failed, "RECOVERY_REQUIRED", { note: joinMessages(errors), error: failure }));
   await tidyArchive(run, finished);
   return resultOf(finished, { restoredPaths, errors: [failure, ...errors] });
 }
@@ -662,13 +836,25 @@ async function unwind(
 async function undoItems(
   run: Run,
   record: JournalRecord,
+  opts: UndoOptions = {},
 ): Promise<{ restoredPaths: string[]; errors: JournalErrorInfo[] }> {
   const { journal } = run;
   const restoredPaths: string[] = [];
   const errors: JournalErrorInfo[] = [];
   for (const item of [...record.items].reverse()) {
     const wasApplied = record.completedSteps.includes(appliedStep(item));
-    if (item.kind === "restore") {
+    if (isManagedOperation(item.kind)) {
+      const undone = await attempt(() => undoManagedItem(item, record, run, opts));
+      if ("failure" in undone) {
+        errors.push(undone.failure);
+      } else if (undone.value === "reverted") {
+        if (mappingOf(record, item)?.restoredAt === null) {
+          const restoredAt = new Date().toISOString();
+          await journal.updateBackupMapping(record.operationId, item.itemId, { restoredAt });
+        }
+        restoredPaths.push(placeOf(item));
+      }
+    } else if (item.kind === "restore") {
       const origin = await journal.findBackupOrigin(item.itemId, backupPathOf(item));
       const undone = await attempt(() => undoRestore(item, wasApplied, origin, run));
       if ("failure" in undone) {
@@ -696,6 +882,11 @@ async function undoItems(
       }
     }
   }
+  if (errors.length === 0) {
+    // While something is unclear a staging directory is evidence: it shows that
+    // the new copy was never put in place.
+    await removeStaging(run, record);
+  }
   return { restoredPaths, errors };
 }
 
@@ -715,8 +906,16 @@ async function markOriginsRestored(run: Run, record: JournalRecord): Promise<voi
 }
 
 /** Makes the way back exist before anything is taken away. */
-async function prepareItem(item: OperationItemPlan, run: Run): Promise<void> {
+async function prepareItem(
+  item: OperationItemPlan,
+  record: JournalRecord,
+  run: Run,
+): Promise<void> {
   if (item.kind === "restore") {
+    return;
+  }
+  if (isManagedOperation(item.kind)) {
+    await stageManagedCopy(managedItemOf(item, record, run), run);
     return;
   }
   const backupPath = backupPathOf(item);
@@ -729,9 +928,13 @@ async function prepareItem(item: OperationItemPlan, run: Run): Promise<void> {
 }
 
 /** Applies one item and verifies the result on disk. */
-async function applyItem(item: OperationItemPlan, run: Run): Promise<void> {
+async function applyItem(item: OperationItemPlan, record: JournalRecord, run: Run): Promise<void> {
   if (item.kind === "restore") {
     await putBack(item, run);
+    return;
+  }
+  if (isManagedOperation(item.kind)) {
+    await installManagedCopy(managedItemOf(item, record, run), run);
     return;
   }
   const { lexicalPath } = item.target;
@@ -874,6 +1077,10 @@ async function moveEntry(from: string, to: string, run: Run): Promise<void> {
     }
     throw error;
   }
+  const p = pathModuleFor(run.os);
+  for (const dirPath of new Set([p.dirname(to), p.dirname(from)])) {
+    await syncDirectory(dirPath);
+  }
   await expectVacant(from, run);
 }
 
@@ -928,13 +1135,22 @@ async function inspectEntry(
   if (treeDigest === null) {
     return { status: "original", verified: false };
   }
+  return inspectContent(entryPath, treeDigest, run, SCAN_DIGEST_EXCLUSIONS);
+}
+
+/** `exclusions` must be those under which the expected digest was computed. */
+async function inspectContent(
+  entryPath: string,
+  treeDigest: string,
+  run: Run,
+  exclusions: ComputeTreeDigestOptions,
+): Promise<EntryState> {
   // The archive can lie outside the boundaries if the state directory is a link.
   const realArchive = await run.fs.realpath(run.archiveDir).catch(() => null);
   const live = await computeTreeDigest(entryPath, {
     os: run.os,
     boundaryRealDirs: [...run.boundaries.real, ...(realArchive === null ? [] : [realArchive])],
-    excludedDirNames: SCAN_DIGEST_EXCLUDED_DIR_NAMES,
-    excludedFileNames: SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+    ...exclusions,
   });
   if (!live.complete) {
     return {
@@ -949,15 +1165,20 @@ async function inspectEntry(
 
 /** Like `inspectEntry`, for a place outside the archive; it must still be approved. */
 async function inspectPlace(place: string, item: OperationItemPlan, run: Run): Promise<EntryState> {
+  return (await isReachable(place, run)) ? inspectEntry(place, item, run) : { status: "absent" };
+}
+
+/** False when the entry is gone with its parent. Throws when it is not approved. */
+async function isReachable(place: string, run: Run): Promise<boolean> {
   const parent = await verifyParent(place, run);
-  if (!parent.allowed) {
-    // An unreadable parent is reported as not found too, which proves nothing.
-    if (parent.reason === "not-found" && (await lstatOrNull(place, run)) === null) {
-      return { status: "absent" };
-    }
-    throw new StepError("outside-boundary", `${place}: not inside an approved boundary any more`);
+  if (parent.allowed) {
+    return true;
   }
-  return inspectEntry(place, item, run);
+  // An unreadable parent is reported as not found too, which proves nothing.
+  if (parent.reason === "not-found" && (await lstatOrNull(place, run)) === null) {
+    return false;
+  }
+  throw new StepError("outside-boundary", `${place}: not inside an approved boundary any more`);
 }
 
 async function expectUnchanged(item: OperationItemPlan, run: Run): Promise<void> {
@@ -1062,8 +1283,15 @@ function isWrittenInsideArchive(entryPath: string, run: Run): boolean {
  */
 async function tidyArchive(run: Run, record: JournalRecord): Promise<void> {
   const p = pathModuleFor(run.os);
-  for (const item of record.items) {
-    let dirPath = p.dirname(backupPathOf(item));
+  const archivePaths = record.items.flatMap((item) => {
+    if (!isManagedOperation(item.kind)) {
+      return [backupPathOf(item)];
+    }
+    const { asidePath } = managedItemOf(item, record, run);
+    return item.backupPath === null ? [asidePath] : [item.backupPath, asidePath];
+  });
+  for (const archivePath of archivePaths) {
+    let dirPath = p.dirname(archivePath);
     while (dirPath !== run.archiveDir && isPathInside(run.archiveDir, dirPath, run.os)) {
       try {
         await run.fs.rmdir(dirPath);
@@ -1096,4 +1324,608 @@ function mappingOf(record: JournalRecord, item: OperationItemPlan) {
 
 function appliedStep(item: OperationItemPlan): string {
   return `applied:${item.itemId}`;
+}
+
+// --- deploy-managed and update-managed ---
+
+/**
+ * Journaled before the catalog is written to. Without it the catalog provably
+ * knows nothing of the operation, so undoing it takes no catalog.
+ */
+const CATALOG_STEP = "catalog:recording";
+
+/** A managed item with every path that its operation uses, all derivable again later. */
+interface ManagedItem {
+  item: OperationItemPlan;
+  ref: OperationCatalogRef;
+  /** The installed directory. */
+  place: string;
+  /** The new copy until it is put in place; in the same directory as `place`. */
+  stagePath: string;
+  /** Where the old copy goes, with its digest; null when nothing is replaced. */
+  previous: { backupPath: string; treeDigest: string } | null;
+  /** Where a rollback moves the new copy. */
+  asidePath: string;
+}
+
+function stagingDirName(operationId: string, itemId: string): string {
+  return `${STAGING_PREFIX}${operationId}-${itemId}`;
+}
+
+/** Where a staged copy still belongs to a running operation or to its recovery. */
+const STAGING_STATES: ReadonlySet<OperationState> = new Set<OperationState>([
+  "JOURNAL_PREPARED",
+  "BACKUP_READY",
+  "APPLYING",
+  "FAILED",
+]);
+
+/**
+ * The names of the directories that unfinished operations are staging copies in
+ * right now, so that a scan does not report half a skill. Everything else with
+ * the prefix is either a leftover, also of an operation that waits for a decision
+ * of the user, or not the Hub's at all, and has to stay visible. The journal knows
+ * of an operation before its staging directory exists.
+ *
+ * A journal that cannot be read hides nothing and does not stop a scan.
+ */
+export async function listPendingStagingDirNames(
+  journal: Pick<OperationJournal, "list">,
+): Promise<Set<string>> {
+  const records = await journal.list().catch(() => []);
+  return new Set(
+    records
+      .filter(({ state }) => STAGING_STATES.has(state))
+      .flatMap(({ operationId, items }) =>
+        items
+          .filter(({ kind }) => isManagedOperation(kind))
+          .map(({ itemId }) => stagingDirName(operationId, itemId)),
+      ),
+  );
+}
+
+function managedItemOf(
+  item: OperationItemPlan,
+  { operationId }: Pick<JournalRecord, "operationId">,
+  run: Run,
+): ManagedItem {
+  const p = pathModuleFor(run.os);
+  const { itemId, catalogRef: ref, backupPath } = item;
+  const place = placeOf(item);
+  if (ref === undefined || !MANAGED_ITEM_ID_PATTERN.test(itemId)) {
+    throw new StepError("invalid-plan", `${place}: no usable catalog revision was planned`);
+  }
+  const isUpdate = item.kind === "update-managed";
+  if (isUpdate && (backupPath === null || ref.previousTreeDigest === null)) {
+    throw new StepError("invalid-plan", `${place}: no archive path was planned`);
+  }
+  return {
+    item,
+    ref,
+    place,
+    stagePath: p.join(p.dirname(place), stagingDirName(operationId, itemId)),
+    previous:
+      isUpdate && backupPath !== null && ref.previousTreeDigest !== null
+        ? { backupPath, treeDigest: ref.previousTreeDigest }
+        : null,
+    asidePath: p.join(run.archiveDir, "rolled-back", operationId, itemId),
+  };
+}
+
+function requireCatalog(run: Run): OperationCatalog {
+  if (run.catalog === null) {
+    throw new StepError("catalog-unavailable", "no skill catalog is configured");
+  }
+  return run.catalog;
+}
+
+/** Like `inspectEntry`, for a directory whose content the catalog vouches for. */
+async function inspectManaged(dirPath: string, treeDigest: string, run: Run): Promise<EntryState> {
+  const stats = await lstatOrNull(dirPath, run);
+  if (stats === null) {
+    return { status: "absent" };
+  }
+  return stats.isDirectory()
+    ? inspectContent(dirPath, treeDigest, run, MANAGED_DIGEST_EXCLUSIONS)
+    : { status: "changed", detail: "it is not a directory" };
+}
+
+async function expectManaged(
+  dirPath: string,
+  treeDigest: string,
+  run: Run,
+  code = "target-changed",
+): Promise<void> {
+  const state = await inspectManaged(dirPath, treeDigest, run);
+  if (state.status !== "original") {
+    throw new StepError(code, `${dirPath}: the directory ${describeEntry(state)}`);
+  }
+}
+
+/**
+ * Writes the revision out beside its target, as copies and never as links into
+ * the object store. Changes nothing that exists. The catalog is opened for
+ * writing here, so a suspended one is noticed before anything is replaced.
+ */
+async function stageManagedCopy(managed: ManagedItem, run: Run): Promise<void> {
+  const { ref, place, stagePath, previous } = managed;
+  if (previous !== null) {
+    await ensureArchiveParent(previous.backupPath, run);
+    await expectVacant(previous.backupPath, run);
+  }
+  await expectWritableParent(place, run);
+  // Loaded on demand: it brings SQLite along, which no other operation needs.
+  const { extractSkillToDirectory } = await import("../catalog/adopt.js");
+  await requireCatalog(run).withLockedCatalog(({ objectStore }) =>
+    // Digests what it has written, and removes it again unless it matches.
+    extractSkillToDirectory(objectStore, ref.treeDigest, stagePath, { os: run.os }),
+  );
+  if (previous !== null && run.os !== "win32") {
+    // An update must not open up a directory that the user keeps private.
+    await nodeFs.chmod(stagePath, (await run.fs.lstat(place)).mode & 0o777);
+  }
+}
+
+/** Puts the staged copy in place and verifies the result on disk. */
+async function installManagedCopy(managed: ManagedItem, run: Run): Promise<void> {
+  const { ref, place, stagePath, previous } = managed;
+  await expectWritableParent(place, run);
+  await expectManaged(stagePath, ref.treeDigest, run, "staging-changed");
+  if (previous === null) {
+    await moveEntry(stagePath, place, run);
+  } else {
+    await expectInsideArchive(previous.backupPath, run);
+    await expectManaged(place, previous.treeDigest, run);
+    await moveEntry(place, previous.backupPath, run);
+    try {
+      // An edit made just before the move is in the backup now, not in place.
+      await expectManaged(previous.backupPath, previous.treeDigest, run);
+      await moveEntry(stagePath, place, run);
+    } catch (error) {
+      // At once, so that the skill is missing no longer than necessary. If even
+      // that fails, the undo that follows tries again and reports it.
+      await moveEntry(previous.backupPath, place, run).catch(() => undefined);
+      throw error;
+    }
+  }
+  await expectManaged(place, ref.treeDigest, run);
+}
+
+/**
+ * How the files of a managed operation stand:
+ *
+ * - `unrelated`: it never got to change them, whatever is there now.
+ * - `reverted`: they are as they were before it.
+ * - `applied`: the new copy is in place, unchanged.
+ * - `interrupted`: the old copy is in the archive and nothing is in its place.
+ *
+ * Throws for everything else, in particular for a copy that was edited since.
+ */
+type ManagedState = "unrelated" | "reverted" | "applied" | "interrupted";
+
+async function judgeManagedItem(
+  managed: ManagedItem,
+  record: JournalRecord,
+  run: Run,
+): Promise<ManagedState> {
+  // Nothing is moved before that state is durable.
+  if (!record.history.some(({ state }) => state === "APPLYING")) {
+    return "unrelated";
+  }
+  const { ref, place, stagePath, previous } = managed;
+  const inspect = async (treeDigest: string): Promise<EntryState> =>
+    (await isReachable(place, run)) ? inspectManaged(place, treeDigest, run) : { status: "absent" };
+  const here = await inspect(ref.treeDigest);
+  // Putting the copy in place takes the staging directory away.
+  const isStaged = (await lstatOrNull(stagePath, run)) !== null;
+  const changed = (state: EntryState) =>
+    new StepError(
+      "target-changed",
+      `${place}: the installed copy ${describeEntry(state)}, so it was left alone`,
+    );
+
+  if (previous === null) {
+    if (isStaged) {
+      return "unrelated";
+    }
+    if (here.status === "changed") {
+      throw changed(here);
+    }
+    return here.status === "absent" ? "reverted" : "applied";
+  }
+
+  const { backupPath } = previous;
+  const backup = await inspectManaged(backupPath, previous.treeDigest, run);
+  if (backup.status === "absent") {
+    if (isStaged && here.status !== "absent") {
+      return "unrelated";
+    }
+    if ((await inspect(previous.treeDigest)).status === "original") {
+      return "reverted";
+    }
+  }
+  if (backup.status !== "original") {
+    throw new StepError(
+      backup.status === "absent" ? "backup-missing" : "backup-changed",
+      `${place}: the installed copy ${describeEntry(here)}, ` +
+        `while its backup ${backupPath} ${describeEntry(backup)}`,
+    );
+  }
+  if (here.status === "changed") {
+    throw changed(here);
+  }
+  return here.status === "absent" ? "interrupted" : "applied";
+}
+
+async function classifyManagedItem(
+  item: OperationItemPlan,
+  record: JournalRecord,
+  run: Run,
+): Promise<ItemOutcome> {
+  const state = await judgeManagedItem(managedItemOf(item, record, run), record, run);
+  return { status: state === "applied" || state === "interrupted" ? state : "untouched" };
+}
+
+/**
+ * Takes a managed item back, on disk and in the catalog. The record is checked
+ * before any file is moved and changed only afterwards, all under the catalog
+ * lock, and every step can be repeated after a crash.
+ */
+async function undoManagedItem(
+  item: OperationItemPlan,
+  record: JournalRecord,
+  run: Run,
+  { catalogUntouched = false }: UndoOptions,
+): Promise<UndoOutcome> {
+  const managed = managedItemOf(item, record, run);
+  const state = await judgeManagedItem(managed, record, run);
+  if (state === "unrelated") {
+    return "untouched";
+  }
+  const moves = state !== "reverted";
+  if (catalogUntouched || !record.completedSteps.includes(CATALOG_STEP)) {
+    if (moves) {
+      await revertManagedFiles(managed, run);
+    }
+    return moves ? "reverted" : "untouched";
+  }
+  const realPlace = await realPlaceOf(managed.place, run);
+  return requireCatalog(run).withLockedCatalog(async ({ store }) => {
+    const revertRecord =
+      managed.previous === null
+        ? planRecordRemoval(managed, record, store, moves ? realPlace : null)
+        : planRecordRevert(managed, record, store, moves);
+    if (moves) {
+      await revertManagedFiles(managed, run);
+    }
+    if (revertRecord !== null) {
+      store.transaction(revertRecord);
+    }
+    return moves || revertRecord !== null ? "reverted" : "untouched";
+  });
+}
+
+/** Moves the new copy into the archive and the old one, if any, back in place. */
+async function revertManagedFiles(managed: ManagedItem, run: Run): Promise<void> {
+  const { ref, place, previous, asidePath } = managed;
+  await expectWritableParent(place, run);
+  const hasCopy = (await lstatOrNull(place, run)) !== null;
+  const returnCopy = () => moveEntry(asidePath, place, run).catch(() => undefined);
+  if (hasCopy) {
+    await ensureArchiveParent(asidePath, run);
+    await moveEntry(place, asidePath, run);
+    try {
+      // An edit made just before the move must not vanish into the archive.
+      await expectManaged(asidePath, ref.treeDigest, run);
+    } catch (error) {
+      await returnCopy();
+      throw error;
+    }
+  }
+  if (previous === null) {
+    return;
+  }
+  try {
+    await expectInsideArchive(previous.backupPath, run);
+    await moveEntry(previous.backupPath, place, run);
+  } catch (error) {
+    if (hasCopy) {
+      // Better the new version than none until the rollback is tried again.
+      await returnCopy();
+    }
+    throw error;
+  }
+  await expectManaged(place, previous.treeDigest, run);
+}
+
+/** Best effort: a leftover is only untidy, and its name is never used again. */
+async function removeStaging(run: Run, record: JournalRecord): Promise<void> {
+  for (const item of record.items.filter(({ kind }) => isManagedOperation(kind))) {
+    try {
+      const { stagePath } = managedItemOf(item, record, run);
+      if (
+        (await verifyParent(stagePath, run)).allowed &&
+        (await lstatOrNull(stagePath, run))?.isDirectory()
+      ) {
+        await run.fs.removeTree(stagePath);
+      }
+    } catch {
+      // Reported by the next scan as what it is, a directory of that name.
+    }
+  }
+}
+
+/**
+ * The id of the record that a deployment creates. Derived, so that recovery and
+ * rollback find exactly that record without having been told its id.
+ */
+function deployedInstallationId(operationId: string, itemId: string): string {
+  const hex = sha256Hex(`${operationId}\0${itemId}`);
+  // A version 8 UUID, the one meant for values made by the application.
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    `8${hex.slice(13, 16)}`,
+    `a${hex.slice(17, 20)}`,
+    hex.slice(20, 32),
+  ].join("-");
+}
+
+function recordChanged({ place }: ManagedItem): StepError {
+  return new StepError(
+    "catalog-changed",
+    `${place}: the catalog record of this installation was changed by something else`,
+  );
+}
+
+/** Whether the record says that what this operation installed is what is there. */
+function namesInstalled(row: ManagedInstallationDto, { ref }: ManagedItem): boolean {
+  return row.installedRevisionId === ref.revisionId && row.installedTreeDigest === ref.treeDigest;
+}
+
+function namesPrevious(row: ManagedInstallationDto, { ref }: ManagedItem): boolean {
+  return (
+    row.installedRevisionId === ref.previousRevisionId &&
+    row.installedTreeDigest === ref.previousTreeDigest
+  );
+}
+
+/**
+ * Enters every item into the catalog, all or none. Repeating it after a crash
+ * finds the records as they should be and changes nothing.
+ */
+async function recordInstallations(
+  run: Run,
+  record: JournalRecord,
+  /** Called once the catalog is locked and open, right before it is written to. */
+  onOpened?: () => void,
+): Promise<ManagedInstallationDto[]> {
+  const entries: { managed: ManagedItem; realPath: string }[] = [];
+  for (const item of record.items) {
+    const managed = managedItemOf(item, record, run);
+    entries.push({ managed, realPath: await run.fs.realpath(managed.place) });
+  }
+  return requireCatalog(run).withLockedCatalog(async ({ store }) => {
+    onOpened?.();
+    return store.transaction(() =>
+      entries.map(({ managed, realPath }) =>
+        managed.previous === null
+          ? recordDeployment(managed, record, store, realPath)
+          : recordUpdate(managed, record, store, realPath, run.os),
+      ),
+    );
+  });
+}
+
+function recordDeployment(
+  managed: ManagedItem,
+  { operationId }: JournalRecord,
+  store: CatalogStore,
+  realPath: string,
+): ManagedInstallationDto {
+  const { ref, place, item } = managed;
+  const installationId = deployedInstallationId(operationId, item.itemId);
+  const existing = store.getInstallation(installationId);
+  if (existing !== null) {
+    if (!namesInstalled(existing, managed)) {
+      throw recordChanged(managed);
+    }
+    return existing;
+  }
+  const now = new Date().toISOString();
+  const installation = store.createInstallation({
+    installationId,
+    skillId: ref.skillId,
+    installedRevisionId: ref.revisionId,
+    installedTreeDigest: ref.treeDigest,
+    lexicalPath: place,
+    realPath,
+    rootId: ref.rootId,
+    platformId: ref.platformId,
+    scope: ref.scope,
+    deployMode: "copy",
+    markerNonce: ref.markerNonce,
+    driftState: "current",
+    lastVerifiedAt: now,
+    createdAt: now,
+    updatedAt: now,
+  });
+  store.recordEvent({
+    eventType: "installation_managed",
+    skillId: ref.skillId,
+    revisionId: ref.revisionId,
+    detail: {
+      installationId,
+      deployMode: installation.deployMode,
+      treeDigest: ref.treeDigest,
+      operationId,
+    },
+    now,
+  });
+  return installation;
+}
+
+function recordUpdate(
+  managed: ManagedItem,
+  { operationId }: JournalRecord,
+  store: CatalogStore,
+  realPath: string,
+  os: SupportedOs,
+): ManagedInstallationDto {
+  const { ref } = managed;
+  const existing = store.getInstallation(ref.installationId ?? "");
+  if (
+    existing === null ||
+    normalizePathForId(existing.realPath, os) !== normalizePathForId(realPath, os)
+  ) {
+    throw recordChanged(managed);
+  }
+  if (namesInstalled(existing, managed)) {
+    return existing;
+  }
+  if (!namesPrevious(existing, managed)) {
+    throw recordChanged(managed);
+  }
+  const now = new Date().toISOString();
+  setRevision(store, existing, {
+    revisionId: ref.revisionId,
+    treeDigest: ref.treeDigest,
+    markerNonce: ref.markerNonce,
+    operationId,
+    now,
+  });
+  return store.getInstallation(existing.installationId) ?? existing;
+}
+
+function setRevision(
+  store: CatalogStore,
+  existing: ManagedInstallationDto,
+  to: {
+    revisionId: string;
+    treeDigest: string;
+    markerNonce: string | null;
+    operationId: string;
+    now: string;
+    rolledBack?: true;
+  },
+): void {
+  const { installationId } = existing;
+  store.updateInstallationRevision(installationId, {
+    installedRevisionId: to.revisionId,
+    installedTreeDigest: to.treeDigest,
+    markerNonce: to.markerNonce,
+    // The content was digested right before, under the operation lock.
+    driftState: "current",
+    lastVerifiedAt: to.now,
+    updatedAt: to.now,
+  });
+  store.recordEvent({
+    eventType: "installation_updated",
+    skillId: existing.skillId,
+    revisionId: to.revisionId,
+    detail: {
+      installationId,
+      previousRevisionId: existing.installedRevisionId,
+      previousTreeDigest: existing.installedTreeDigest,
+      treeDigest: to.treeDigest,
+      operationId: to.operationId,
+      ...(to.rolledBack === true ? { rolledBack: true } : {}),
+    },
+    now: to.now,
+  });
+}
+
+/** Null when there is no record to remove. Throws when it no longer is this operation's. */
+function planRecordRemoval(
+  managed: ManagedItem,
+  { operationId }: JournalRecord,
+  store: CatalogStore,
+  /** Set when the directory there is about to be moved. */
+  realPlace: string | null,
+): (() => void) | null {
+  const { ref, item } = managed;
+  const installationId = deployedInstallationId(operationId, item.itemId);
+  const row = store.getInstallation(installationId);
+  if (row === null) {
+    if (realPlace !== null && store.findInstallationByRealPath(realPlace) !== null) {
+      // Someone else manages the directory by now, so it is not ours to remove.
+      throw recordChanged(managed);
+    }
+    return null;
+  }
+  if (!namesInstalled(row, managed)) {
+    throw recordChanged(managed);
+  }
+  return () => {
+    store.deleteInstallation(installationId);
+    store.recordEvent({
+      eventType: "installation_removed",
+      skillId: ref.skillId,
+      revisionId: ref.revisionId,
+      detail: { installationId, treeDigest: ref.treeDigest, operationId, rolledBack: true },
+      now: new Date().toISOString(),
+    });
+  };
+}
+
+/** Null when the record already names the previous revision. */
+function planRecordRevert(
+  managed: ManagedItem,
+  { operationId }: JournalRecord,
+  store: CatalogStore,
+  /** Whether files are about to be moved, which needs a record that agrees. */
+  moves: boolean,
+): (() => void) | null {
+  const { ref } = managed;
+  const row = store.getInstallation(ref.installationId ?? "");
+  if (row !== null && namesInstalled(row, managed)) {
+    return () =>
+      setRevision(store, row, {
+        revisionId: ref.previousRevisionId ?? row.installedRevisionId,
+        treeDigest: ref.previousTreeDigest ?? row.installedTreeDigest,
+        markerNonce: ref.previousMarkerNonce ?? null,
+        operationId,
+        now: new Date().toISOString(),
+        rolledBack: true,
+      });
+  }
+  if (moves && (row === null || !namesPrevious(row, managed))) {
+    throw recordChanged(managed);
+  }
+  return null;
+}
+
+/**
+ * Writes the auxiliary markers and returns what went wrong. The installations
+ * are managed either way, since the catalog alone decides about that.
+ */
+async function writeMarkers(
+  record: JournalRecord,
+  installations: readonly ManagedInstallationDto[],
+): Promise<string[]> {
+  const warnings: string[] = [];
+  for (const [index, installation] of installations.entries()) {
+    const { markerNonce } = installation;
+    if (record.items[index]?.catalogRef?.writeMarker !== true || markerNonce === null) {
+      continue;
+    }
+    try {
+      // By real path: a link swapped in meanwhile must not receive the marker.
+      await writeHubManagedMarker(installation.realPath, {
+        schemaVersion: 1,
+        skillId: installation.skillId,
+        installationId: installation.installationId,
+        markerNonce,
+        installedTreeDigest: installation.installedTreeDigest,
+        createdAt: installation.updatedAt,
+      });
+    } catch (error) {
+      const { code, message } = error as NodeJS.ErrnoException;
+      warnings.push(
+        `${installation.lexicalPath}: managed, but the marker file could not be written ` +
+          `(${code ?? message})`,
+      );
+    }
+  }
+  return warnings;
 }

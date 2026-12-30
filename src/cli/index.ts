@@ -1,11 +1,15 @@
 #!/usr/bin/env node
+import "./suppress-sqlite-warning.js";
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { FileLockTimeoutError, writeFileAtomic } from "../core/storage/atomic.js";
 import {
   exportPlanJson,
+  HOME_TARGET_ROOT_ID,
+  isCatalogError,
   JournalError,
+  listPendingStagingDirNames,
   operationKindSchema,
   OperationJournal,
   OperationService,
@@ -21,7 +25,7 @@ import {
   PermissionPolicyStore,
   type PermissionGrant,
 } from "../core/policy/permissions.js";
-import { runScan } from "../core/scanner/scan.js";
+import { createHubManagedLookup, runScan } from "../core/scanner/scan.js";
 import { SkillMdCache } from "../core/scanner/skill-md-cache.js";
 import { SnapshotStore } from "../core/snapshots/store.js";
 import { ApprovedRootStore } from "../core/storage/approved-roots.js";
@@ -30,12 +34,29 @@ import { CustomPlatformStore } from "../core/storage/custom-platform-store.js";
 import { createAppContext, type AppContext } from "../core/storage/app-context.js";
 import { ProjectsManager } from "../core/storage/projects.js";
 import { findPackageRoot } from "../core/packaging/package-root.js";
-import { buildServer, listenLocalOnly, LOOPBACK_HOST } from "../server/app.js";
 import { loopbackOrigins } from "../server/security/local-only.js";
 import { BOOTSTRAP_FRAGMENT_PARAM } from "../server/security/sessions.js";
-import type { OperationExecutionResult, OperationPlan } from "../shared/contracts/operations.js";
+import type {
+  CatalogHealthDto,
+  CatalogRevisionDto,
+  CatalogSkillDto,
+} from "../shared/contracts/catalog.js";
+import type {
+  OperationExecutionResult,
+  OperationItemPlan,
+  OperationKind,
+  OperationPlan,
+} from "../shared/contracts/operations.js";
+// Escape codes or line breaks in untrusted text, such as names of scanned
+// directories, could otherwise forge what the user reads before confirming.
+import { escapeUnsafeText as safeTerminalText } from "../shared/safe-text.js";
 import { findAvailablePort } from "./find-port.js";
 import { openBrowser } from "./open-browser.js";
+
+// `core/catalog/service.js` and `server/app.js` load `node:sqlite`. Node does that
+// for every static import before it runs the first line of any module, so also
+// before the warning is suppressed above. Both MUST be imported dynamically, and
+// nothing that is imported statically here may import them.
 
 const DEFAULT_PORT = 4317;
 
@@ -58,6 +79,13 @@ Usage:
   agent-skill-hub permissions list [options]
   agent-skill-hub permissions grant --root <dir> --permission <p> --confirm [options]
   agent-skill-hub permissions revoke <grantId> --confirm [options]
+  agent-skill-hub catalog status [options]
+  agent-skill-hub catalog list [options]
+  agent-skill-hub catalog show <skillId> [options]
+  agent-skill-hub catalog import <instanceId> --confirm [options]
+  agent-skill-hub catalog verify [options]
+  agent-skill-hub catalog fsck [options]
+  agent-skill-hub catalog retire <skillId> --confirm [options]
 
 start options:
   --port <number>   Preferred port (default ${DEFAULT_PORT}; next free port on conflict)
@@ -69,9 +97,20 @@ scan options:
   --home <dir>      Override the home directory (testing/demos)
 
 plan options (a dry run: nothing is changed):
-  --kind <kind>     archive, unlink-symlink, remove-broken-symlink or restore
+  --kind <kind>     archive, unlink-symlink, remove-broken-symlink, restore,
+                    deploy-managed or update-managed
   --instance <id>   Target from the latest scan; repeat for several
   --restore-op <id> Journaled operation to restore (with --kind restore)
+  --skill <id>      Catalog skill to install (with --kind deploy-managed)
+  --revision <id>   Its revision to install (with both managed kinds)
+  --target-root <r> "${HOME_TARGET_ROOT_ID}", or the id of a project, an approved root or a scanned
+                    root (with --kind deploy-managed)
+  --path <rel>      Directory to create below that root, such as
+                    .claude/skills/my-skill (with --kind deploy-managed)
+  --platform <id>   Platform it is meant for (optional, with --kind deploy-managed)
+  --installation <id>  Managed installation to replace (with --kind update-managed)
+  --marker          Also write .hub-managed.json into the copy (both managed kinds);
+                    an update keeps an existing marker unless --no-marker is given
   --out <file>      Write the plan here instead of to standard output
   --home <dir>      Override the home directory (testing/demos)
 
@@ -100,6 +139,20 @@ permissions options (what plan, apply and rollback may do, and where):
   --confirm         Required to grant or revoke; without it nothing is changed
   --home <dir>      Override the home directory (testing/demos)
 
+catalog options (the catalog keeps immutable copies of skills in the Hub's own directory):
+  --skill <id>      import: add a revision to this skill instead of a new skill
+  --slug <s>        import: short name of the new skill
+  --name <display>  import: display name of the new skill
+  --note <text>     import: reminder stored with the revision
+  --installation <id>  verify: check only this installation; repeat for several
+  --confirm         Required to import or retire; without it nothing is changed.
+                    Importing from outside the home directory needs read-content
+  --json            Print the result as JSON and nothing else
+  --home <dir>      Override the home directory (testing/demos)
+
+  status and list exit with 1 when the catalog is suspended, fsck when it finds an
+  error, and verify when an installation is not what the catalog recorded.
+
 Other:
   -h, --help        Show this help
   -v, --version     Show the version
@@ -114,29 +167,26 @@ async function runScanCommand(argv: string[]): Promise<void> {
     options: { home: { type: "string" } },
     strict: true,
   });
-  const context = createAppContext({ homeDir: values.home });
+  const { context, projects, approvedRoots, snapshots, catalog, journal } = await openServices(
+    values.home,
+  );
   const customStore = new CustomPlatformStore(context.customPlatformsFile);
   const registry = new PlatformRegistry(
     loadBuiltinPlatforms(),
     (await customStore.load()).platforms,
   );
-  const config = (await new ConfigStore(context.configFile).load()).config;
-  const approvedRoots = new ApprovedRootStore(
-    context.approvedRootsFile,
-    context.homeDir,
-    context.os,
-  );
-  await approvedRoots.load();
   const cache = await SkillMdCache.load(context.skillMdCacheFile);
 
   const snapshot = await runScan({
     context,
     platformDefs: registry.listAll(),
-    projects: config.projects,
+    projects: projects.list(),
     approvedRoots: approvedRoots.list(),
     cache,
+    lookupHubManagedVerified: createHubManagedLookup(catalog, context.os),
+    ignoredDirNames: await listPendingStagingDirNames(journal),
   });
-  await new SnapshotStore(context.snapshotsDir).save(snapshot);
+  await snapshots.save(snapshot);
   await cache.save();
 
   const { stats } = snapshot;
@@ -150,6 +200,38 @@ async function runScanCommand(argv: string[]): Promise<void> {
     `issues: ${stats.issueCount} · cache: ${stats.hashCacheHits} hits / ${stats.hashCacheMisses} misses`,
   );
   console.log(`snapshot: ${path.join(context.snapshotsDir, "current.json")}`);
+}
+
+/**
+ * Says at startup what an interrupted operation left behind, which is otherwise
+ * only seen by those who look at the journal. Changes nothing: recovery moves
+ * files, so it is left to an explicit command.
+ */
+async function warnAboutJournal(context: AppContext): Promise<void> {
+  try {
+    const { suspended, corruptedFiles, pendingOperations } = await new OperationJournal(
+      context,
+    ).inspectHealth();
+    if (suspended) {
+      console.warn(
+        `warning: operations are suspended by ${corruptedFiles.length} corrupted journal ` +
+          "record(s); inspect them with: agent-skill-hub journal",
+      );
+    }
+    if (pendingOperations.length > 0) {
+      console.warn(
+        `warning: ${pendingOperations.length} operation(s) are unfinished; ` +
+          "resolve them with: agent-skill-hub journal --recover",
+      );
+    }
+  } catch (error) {
+    // The journal is no reason not to start: browsing works without it.
+    console.warn(
+      safeTerminalText(
+        `warning: the operation journal could not be read: ${(error as Error).message}`,
+      ),
+    );
+  }
 }
 
 async function runStart(argv: string[]): Promise<void> {
@@ -175,6 +257,7 @@ async function runStart(argv: string[]): Promise<void> {
     }
   }
 
+  const { buildServer, listenLocalOnly, LOOPBACK_HOST } = await import("../server/app.js");
   const context = createAppContext({ homeDir: values.home });
   // Phase 6 §3.2: pick the port first so the server can be configured with
   // its exact production origin instead of trusting every localhost port.
@@ -186,6 +269,7 @@ async function runStart(argv: string[]): Promise<void> {
     autoWatch: values.watch,
     security: { allowedOrigins: loopbackOrigins(chosenPort) },
   });
+  await warnAboutJournal(context);
   const address = await listenLocalOnly(app, chosenPort);
   if (chosenPort !== port) {
     console.log(`port ${port} is busy; using ${chosenPort} instead`);
@@ -237,10 +321,11 @@ function openPermissions({ permissionsFile, homeDir, os }: AppContext): Permissi
   return new PermissionPolicyStore(permissionsFile, { homeDir, os });
 }
 
-/** The service the HTTP API uses, over the same files. */
-async function openOperations(homeDir: string | undefined): Promise<OperationService> {
+/** The services the HTTP API uses, over the same files. */
+async function openServices(homeDir: string | undefined) {
   const context = createAppContext({ homeDir });
   const configStore = new ConfigStore(context.configFile);
+  const projects = new ProjectsManager(configStore, (await configStore.load()).config, context.os);
   const approvedRoots = new ApprovedRootStore(
     context.approvedRootsFile,
     context.homeDir,
@@ -248,30 +333,18 @@ async function openOperations(homeDir: string | undefined): Promise<OperationSer
   );
   await approvedRoots.load();
   const snapshots = new SnapshotStore(context.snapshotsDir);
-  return new OperationService({
+  const shared = {
     context,
-    journal: new OperationJournal(context),
     permissions: openPermissions(context),
-    projects: new ProjectsManager(configStore, (await configStore.load()).config, context.os),
+    projects,
     approvedRoots,
     getSnapshot: () => snapshots.loadCurrent(),
-  });
-}
-
-/** Control characters (C0, DEL, C1), line separators and bidirectional overrides. */
-const UNSAFE_IN_TERMINAL = /[\p{Cc}\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
-
-/**
- * One line of output with untrusted parts, such as names of scanned directories
- * or messages quoting them. Escape codes or line breaks in them could otherwise
- * forge what the user reads before confirming. Escaped, not dropped, because a
- * path that silently lost a character would name a different entry.
- */
-function safeTerminalText(value: string): string {
-  return value.replace(
-    UNSAFE_IN_TERMINAL,
-    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
+  };
+  const { CatalogService } = await import("../core/catalog/service.js");
+  const catalog = new CatalogService(shared);
+  const journal = new OperationJournal(context);
+  const operations = new OperationService({ ...shared, journal, catalog });
+  return { context, projects, approvedRoots, snapshots, catalog, journal, operations };
 }
 
 /** A mistake in the command line, reported without a stack trace. */
@@ -286,6 +359,7 @@ async function runOperationCommand(run: () => Promise<void>): Promise<void> {
       error instanceof UsageError ||
       error instanceof JournalError ||
       error instanceof OperationServiceError ||
+      isCatalogError(error) ||
       error instanceof PermissionPolicyError ||
       error instanceof FileLockTimeoutError ||
       String((error as NodeJS.ErrnoException).code).startsWith("ERR_PARSE_ARGS_");
@@ -297,14 +371,21 @@ async function runOperationCommand(run: () => Promise<void>): Promise<void> {
   }
 }
 
+function describePlanItem(item: OperationItemPlan): string {
+  const { kind, target, backupPath, destinationPath, catalogRef } = item;
+  if (kind === "restore") {
+    return `${backupPath} -> ${destinationPath}`;
+  }
+  const backup = backupPath === null ? "" : ` (backup: ${backupPath})`;
+  return catalogRef === undefined
+    ? `${target.lexicalPath}${backup}`
+    : `revision ${catalogRef.revisionId} -> ${target.lexicalPath}${backup}`;
+}
+
 function describePlan(plan: OperationPlan): string {
   return [
     `plan ${plan.planId}: ${plan.kind}, ${plan.riskLevel} risk`,
-    ...plan.items.map((item) =>
-      item.kind === "restore"
-        ? `  ${item.backupPath} -> ${item.destinationPath}`
-        : `  ${item.target.lexicalPath} (backup: ${item.backupPath})`,
-    ),
+    ...plan.items.map((item) => `  ${describePlanItem(item)}`),
     ...plan.warnings.map((warning) => `warning: ${warning}`),
     ...plan.blockers.map((blocker) => `blocked: ${blocker}`),
     `expires: ${plan.expiresAt}`,
@@ -315,12 +396,36 @@ function describePlan(plan: OperationPlan): string {
 }
 
 /**
- * The plan for standard output. JSON leaves DEL, C1 and bidirectional characters
- * as they are. They only occur inside strings, where the escape means the same,
- * so the plan and its digest stay valid.
+ * JSON for standard output, which leaves DEL, C1 and bidirectional characters as
+ * they are. They only occur inside strings, where the escape means the same, so
+ * the content, such as a plan and its digest, stays valid.
  */
-function printablePlanJson(plan: OperationPlan): string {
-  return exportPlanJson(plan).split("\n").map(safeTerminalText).join("\n");
+function printableJson(json: string): string {
+  return json.split("\n").map(safeTerminalText).join("\n");
+}
+
+interface PlanOptions {
+  needs: readonly string[];
+  takes: readonly string[];
+}
+
+const ON_INSTANCES: PlanOptions = { needs: ["instance"], takes: [] };
+
+/** The options that say what a plan is about; every other one is refused. */
+const PLAN_OPTIONS: Record<OperationKind, PlanOptions> = {
+  archive: ON_INSTANCES,
+  "unlink-symlink": ON_INSTANCES,
+  "remove-broken-symlink": ON_INSTANCES,
+  restore: { needs: ["restore-op"], takes: [] },
+  "deploy-managed": {
+    needs: ["skill", "revision", "target-root", "path"],
+    takes: ["platform", "marker"],
+  },
+  "update-managed": { needs: ["installation", "revision"], takes: ["marker"] },
+};
+
+function flags(names: readonly string[]): string {
+  return names.map((name) => `--${name}`).join(", ");
 }
 
 async function runPlanCommand(argv: string[]): Promise<void> {
@@ -330,32 +435,49 @@ async function runPlanCommand(argv: string[]): Promise<void> {
       kind: { type: "string" },
       instance: { type: "string", multiple: true },
       "restore-op": { type: "string" },
+      skill: { type: "string" },
+      revision: { type: "string" },
+      "target-root": { type: "string" },
+      path: { type: "string" },
+      platform: { type: "string" },
+      installation: { type: "string" },
+      marker: { type: "boolean" },
       out: { type: "string" },
       home: { type: "string" },
     },
+    allowNegative: true,
     strict: true,
   });
   const kind = operationKindSchema.safeParse(values.kind);
   if (!kind.success) {
     throw new UsageError(`--kind must be one of: ${operationKindSchema.options.join(", ")}`);
   }
-  const isRestore = kind.data === "restore";
-  if (isRestore !== (values["restore-op"] !== undefined)) {
-    throw new UsageError("--kind restore needs --restore-op, and no other kind takes it");
+  const { needs, takes } = PLAN_OPTIONS[kind.data];
+  const given = Object.keys(values).filter((name) => !["kind", "out", "home"].includes(name));
+  if (needs.some((name) => !given.includes(name))) {
+    throw new UsageError(`--kind ${kind.data} needs ${flags(needs)}`);
   }
-  if (isRestore === (values.instance !== undefined)) {
-    throw new UsageError("every kind except restore needs at least one --instance");
+  const unexpected = given.filter((name) => !needs.includes(name) && !takes.includes(name));
+  if (unexpected.length > 0) {
+    throw new UsageError(`--kind ${kind.data} does not take ${flags(unexpected)}`);
   }
 
-  const operations = await openOperations(values.home);
+  const { operations } = await openServices(values.home);
   const plan = await operations.plan({
     kind: kind.data,
     selectedInstanceIds: values.instance,
     restoreOperationId: values["restore-op"],
+    skillId: values.skill,
+    revisionId: values.revision,
+    targetRootId: values["target-root"],
+    relativePath: values.path,
+    platformId: values.platform,
+    installationId: values.installation,
+    writeMarker: values.marker,
   });
   if (values.out === undefined) {
     // Keeps standard output pure JSON, so it can be redirected to a file.
-    process.stdout.write(printablePlanJson(plan));
+    process.stdout.write(printableJson(exportPlanJson(plan)));
     console.error(describePlan(plan));
   } else {
     await writeFileAtomic(path.resolve(values.out), exportPlanJson(plan), { mode: 0o600 });
@@ -409,7 +531,7 @@ async function runApplyCommand(argv: string[]): Promise<void> {
   } catch (error) {
     throw new UsageError(`cannot read the plan ${values.plan}: ${(error as Error).message}`);
   }
-  const operations = await openOperations(values.home);
+  const { operations } = await openServices(values.home);
   const result = await operations.apply({
     plan,
     expectedPlanDigest: values.digest,
@@ -434,7 +556,7 @@ async function runRollbackCommand(argv: string[]): Promise<void> {
       "rollback needs exactly one operation id and --confirm; see the journal command",
     );
   }
-  const operations = await openOperations(values.home);
+  const { operations } = await openServices(values.home);
   reportResult(await operations.rollback(operationId), "ROLLED_BACK");
 }
 
@@ -455,7 +577,7 @@ async function runJournalCommand(argv: string[]): Promise<void> {
         "undone here; add --confirm to do it",
     );
   }
-  const operations = await openOperations(values.home);
+  const { operations } = await openServices(values.home);
   if (values.quarantine !== undefined) {
     const quarantinedPath = await operations.quarantineCorrupt(values.quarantine);
     console.log(safeTerminalText(`moved ${values.quarantine} aside to ${quarantinedPath}`));
@@ -612,6 +734,230 @@ async function runPermissionsCommand([action, ...argv]: string[]): Promise<void>
   }
 }
 
+/** Every catalog command takes these. */
+const CATALOG_OPTIONS = {
+  json: { type: "boolean", default: false },
+  home: { type: "string" },
+} as const;
+
+/** With --json the result alone, so that it can be piped; otherwise its description. */
+function printResult(json: boolean, result: object, describe: () => string[]): void {
+  if (json) {
+    console.log(printableJson(JSON.stringify(result, null, 2)));
+  } else {
+    printLines(describe());
+  }
+}
+
+function reportSuspension({ suspended, suspendReason }: CatalogHealthDto, json: boolean): void {
+  if (!suspended) {
+    return;
+  }
+  process.exitCode = 1;
+  if (!json) {
+    console.error(
+      safeTerminalText(`the skill catalog is suspended: ${suspendReason ?? "unknown"}`),
+    );
+    console.error("nothing can be changed in it; inspect it with: catalog fsck");
+  }
+}
+
+function describeSkill({ skillId, slug, displayName, lifecycleState }: CatalogSkillDto): string {
+  const label = displayName === slug ? slug : `${slug} (${displayName})`;
+  return `${skillId}  ${label}${lifecycleState === "active" ? "" : `  ${lifecycleState}`}`;
+}
+
+function describeRevision(revision: CatalogRevisionDto): string {
+  const { revisionId, createdAt, treeDigest, fileCount, totalBytes, note } = revision;
+  return (
+    `${revisionId}  ${createdAt}  tree ${treeDigest.slice(0, 12)}, ` +
+    `${fileCount} files, ${totalBytes} bytes${note === null ? "" : `  ${note}`}`
+  );
+}
+
+async function runCatalogStatusCommand(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, options: CATALOG_OPTIONS, strict: true });
+  const { catalog } = await openServices(values.home);
+  const health = await catalog.getHealth();
+  printResult(values.json, health, () => [
+    `catalog: ${health.suspended ? "suspended" : health.initialized ? "ready" : "not created yet"}`,
+    ...(health.schemaVersion === null ? [] : [`schema version: ${health.schemaVersion}`]),
+    `skills: ${health.skillCount}, revisions: ${health.revisionCount}, ` +
+      `installations: ${health.installationCount}`,
+    `objects: ${health.objectCount}, ${health.totalObjectBytes} bytes`,
+  ]);
+  reportSuspension(health, values.json);
+}
+
+async function runCatalogListCommand(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, options: CATALOG_OPTIONS, strict: true });
+  const { catalog } = await openServices(values.home);
+  const list = await catalog.listSkills();
+  printResult(values.json, list, () => {
+    if (list.skills.length === 0) {
+      return ["no skills are in the catalog"];
+    }
+    return list.skills.flatMap((skill) => {
+      const drift = Object.entries(skill.driftCounts)
+        .filter(([, count]) => count > 0)
+        .map(([state, count]) => `${count} ${state}`);
+      return [
+        describeSkill(skill),
+        ...(skill.headRevision === null ? [] : [`  head: ${describeRevision(skill.headRevision)}`]),
+        `  revisions: ${skill.revisionCount}, installations: ${skill.installationCount}` +
+          (drift.length === 0 ? "" : ` (${drift.join(", ")})`),
+      ];
+    });
+  });
+  reportSuspension(list.health, values.json);
+}
+
+async function runCatalogShowCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: CATALOG_OPTIONS,
+    allowPositionals: true,
+    strict: true,
+  });
+  const [skillId, ...extra] = positionals;
+  if (skillId === undefined || extra.length > 0) {
+    throw new UsageError("catalog show needs exactly one skill id; see catalog list");
+  }
+  const { catalog } = await openServices(values.home);
+  const detail = await catalog.getSkillDetail(skillId);
+  printResult(values.json, detail, () => [
+    describeSkill(detail.skill),
+    "revisions:",
+    ...detail.revisions.map(
+      (revision) =>
+        `  ${describeRevision(revision)}` +
+        (revision.revisionId === detail.skill.headRevisionId ? "  (head)" : ""),
+    ),
+    ...(detail.installations.length === 0 ? [] : ["installations:"]),
+    ...detail.installations.flatMap((installation) => [
+      `  ${installation.installationId}  ${installation.driftState}  ${installation.lexicalPath}`,
+      `    revision: ${installation.installedRevisionId}`,
+    ]),
+    ...(detail.sources.length === 0 ? [] : ["sources:"]),
+    ...detail.sources.map(
+      ({ kind, localOrigin, upstreamRef }) =>
+        `  ${kind}  ${localOrigin ?? upstreamRef ?? "unknown origin"}`,
+    ),
+  ]);
+}
+
+async function runCatalogImportCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      ...CATALOG_OPTIONS,
+      skill: { type: "string" },
+      slug: { type: "string" },
+      name: { type: "string" },
+      note: { type: "string" },
+      confirm: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+    strict: true,
+  });
+  const [instanceId, ...extra] = positionals;
+  if (instanceId === undefined || extra.length > 0 || !values.confirm) {
+    throw new UsageError(
+      "catalog import needs exactly one instance id from the latest scan and --confirm",
+    );
+  }
+  const { catalog } = await openServices(values.home);
+  const imported = await catalog.importFromInstance({
+    instanceId,
+    skillId: values.skill,
+    slug: values.slug,
+    displayName: values.name,
+    note: values.note,
+    confirm: values.confirm,
+  });
+  printResult(values.json, imported, () => [
+    `imported ${describeSkill(imported.skill)}`,
+    `  revision: ${describeRevision(imported.revision)}`,
+    `  objects: ${imported.storedObjectCount} stored, ${imported.reusedObjectCount} reused`,
+    ...imported.warnings.map((warning) => `warning: ${warning}`),
+  ]);
+}
+
+async function runCatalogVerifyCommand(argv: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: argv,
+    options: { ...CATALOG_OPTIONS, installation: { type: "string", multiple: true } },
+    strict: true,
+  });
+  const { catalog } = await openServices(values.home);
+  const verified = await catalog.verifyInstallations({ installationIds: values.installation });
+  printResult(values.json, verified, () =>
+    verified.results.length === 0
+      ? ["no installations are managed by the catalog"]
+      : verified.results.flatMap(({ installationId, driftState, lexicalPath, reasons }) => [
+          `${installationId}  ${driftState}  ${lexicalPath}`,
+          ...reasons.map((reason) => `  ${reason}`),
+        ]),
+  );
+  if (verified.results.some(({ driftState }) => driftState !== "current")) {
+    process.exitCode = 1;
+  }
+}
+
+async function runCatalogFsckCommand(argv: string[]): Promise<void> {
+  const { values } = parseArgs({ args: argv, options: CATALOG_OPTIONS, strict: true });
+  const { catalog } = await openServices(values.home);
+  const report = await catalog.runFsck();
+  printResult(values.json, report, () => [
+    `checked ${report.checkedRevisions} revisions, ${report.checkedManifests} manifests and ` +
+      `${report.checkedObjects} objects: ${report.ok ? "ok" : "errors found"}`,
+    ...report.issues.map(
+      ({ severity, code, subject, message }) => `${severity} ${code} ${subject}: ${message}`,
+    ),
+  ]);
+  if (!report.ok) {
+    process.exitCode = 1;
+  }
+}
+
+async function runCatalogRetireCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: { ...CATALOG_OPTIONS, confirm: { type: "boolean", default: false } },
+    allowPositionals: true,
+    strict: true,
+  });
+  const [skillId, ...extra] = positionals;
+  if (skillId === undefined || extra.length > 0 || !values.confirm) {
+    throw new UsageError("catalog retire needs exactly one skill id and --confirm");
+  }
+  const { catalog } = await openServices(values.home);
+  const skill = await catalog.retireSkill({ skillId, confirm: values.confirm });
+  printResult(values.json, skill, () => [
+    describeSkill(skill),
+    "it accepts no new revisions; what is stored and installed stays as it is",
+  ]);
+}
+
+const CATALOG_COMMANDS: ReadonlyMap<string | undefined, (argv: string[]) => Promise<void>> =
+  new Map([
+    ["status", runCatalogStatusCommand],
+    ["list", runCatalogListCommand],
+    ["show", runCatalogShowCommand],
+    ["import", runCatalogImportCommand],
+    ["verify", runCatalogVerifyCommand],
+    ["fsck", runCatalogFsckCommand],
+    ["retire", runCatalogRetireCommand],
+  ]);
+
+async function runCatalogCommand([action, ...argv]: string[]): Promise<void> {
+  const run = CATALOG_COMMANDS.get(action);
+  if (run === undefined) {
+    throw new UsageError(`catalog needs one of: ${[...CATALOG_COMMANDS.keys()].join(", ")}`);
+  }
+  await run(argv);
+}
+
 const [command, ...rest] = process.argv.slice(2);
 if (command === undefined || command === "start" || command.startsWith("-")) {
   const argv = command === undefined || command === "start" ? rest : [command, ...rest];
@@ -634,6 +980,8 @@ if (command === undefined || command === "start" || command.startsWith("-")) {
   await runOperationCommand(() => runJournalCommand(rest));
 } else if (command === "permissions") {
   await runOperationCommand(() => runPermissionsCommand(rest));
+} else if (command === "catalog") {
+  await runOperationCommand(() => runCatalogCommand(rest));
 } else if (command === "help") {
   printHelp();
 } else if (command === "version") {

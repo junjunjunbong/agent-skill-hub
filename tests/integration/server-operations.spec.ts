@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import fastify, { type FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 import { OperationJournal } from "../../src/core/operations/journal.js";
-import { OperationService } from "../../src/core/operations/service.js";
+import { OperationService, OperationServiceError } from "../../src/core/operations/service.js";
 import { PermissionPolicyStore } from "../../src/core/policy/permissions.js";
 import { createAppContext } from "../../src/core/storage/app-context.js";
 import { buildServer } from "../../src/server/app.js";
@@ -384,6 +384,40 @@ describe("operations API", () => {
     registerOperationRoutes(app, {});
     const response = await app.inject({ method: "GET", url: "/api/v1/operations/journal" });
     expect(response.statusCode).toBe(503);
+  });
+
+  it("uses the status codes of the catalog API when the catalog is in the way", async () => {
+    for (const [code, status] of [
+      ["catalog-unavailable", 503],
+      ["catalog-suspended", 409],
+      ["catalog-busy", 409],
+    ] as const) {
+      const operations: Pick<OperationService, "plan" | "rollback"> = {
+        plan: () => Promise.reject(new OperationServiceError("catalog-unavailable", "injected")),
+        rollback: async () =>
+          ({
+            state: "COMMITTED",
+            errors: [{ code, message: "injected" }],
+          }) as unknown as OperationExecutionResult,
+      };
+      const app = fastify();
+      servers.push(app);
+      registerOperationRoutes(app, { operations: operations as OperationService });
+      const planned = await app.inject({
+        method: "POST",
+        url: "/api/v1/operations/plan",
+        payload: { kind: "archive", selectedInstanceIds: ["a"] },
+      });
+      expect(planned.statusCode).toBe(503);
+      expect(planned.json()).toMatchObject({ error: "catalog-unavailable" });
+      const refused = await app.inject({
+        method: "POST",
+        url: "/api/v1/operations/op-1/rollback",
+        payload: { confirm: true },
+      });
+      expect(refused.statusCode, code).toBe(status);
+      expect(refused.json()).toMatchObject({ error: code, result: { state: "COMMITTED" } });
+    }
   });
 });
 

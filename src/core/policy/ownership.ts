@@ -25,6 +25,13 @@ export const OWNERSHIP_REASON = {
   filesystemReadOnly: "filesystem-readonly",
   /** Not proof of being read-only: writability simply was never established. */
   writabilityUnverified: "writability-unverified",
+  /**
+   * A hub marker without a catalog record behind it. A diagnostic only: such a
+   * directory is judged like any other local one and does not become read-only.
+   */
+  fakeOrUntrackedHubMarker: "fake-or-untracked-hub-marker",
+  /** A hub marker that the catalog could not be asked about; a diagnostic as well. */
+  hubMarkerUnverified: "hub-marker-unverified",
 } as const;
 
 export interface OwnershipInput {
@@ -37,8 +44,23 @@ export interface OwnershipInput {
   os: SupportedOs;
   /** Optional live filesystem writability signal captured by walker (null if unknown). */
   fsWritable?: boolean | null;
-  /** Optional explicit marker detected inside the directory (e.g. .hub-managed.json). */
+  /**
+   * Optional explicit marker detected inside the directory (e.g. .hub-managed.json).
+   * Only a claim; `hubManagedVerified` decides whenever it is supplied.
+   */
   hasHubManagedMarker?: boolean;
+  /**
+   * Whether the catalog DB (`managed_installations`), the sole authority for
+   * `hub-managed`, has a record of this installation. Callers with access to
+   * the DB MUST pass a boolean: `true` means hub-managed even when the marker
+   * file is gone, `false` means a marker on disk is fake or untracked. `null`
+   * means that the DB could not answer, for example because it is suspended: a
+   * marker is then neither believed nor called fake.
+   *
+   * Leaving it undefined keeps the Phase 7 behavior of trusting
+   * `hasHubManagedMarker`, for callers that have no catalog to ask.
+   */
+  hubManagedVerified?: boolean | null;
   /**
    * Optional explicit known vendor/plugin/system path prefixes. Absolute hints
    * match as prefixes; `$HOME`-rooted or relative ones match anywhere as a
@@ -288,7 +310,8 @@ function protectedSourceOf(
  * When writability was never probed (`fsWritable` null/undefined, or there is
  * no resolved target to have probed) the result is `readOnly: false` with
  * `writeAuthority: "read-only"` and reason `writability-unverified`: no noisy
- * health finding, but no mutation authority either.
+ * health finding, but no mutation authority either. Likewise a hub marker the
+ * catalog does not back is reported without affecting `readOnly`.
  */
 export function classifyOwnership(input: OwnershipInput): OwnershipClassification {
   const source = protectedSourceOf(input);
@@ -315,14 +338,23 @@ export function classifyOwnership(input: OwnershipInput): OwnershipClassificatio
   if (!readOnly && !fsWritable) {
     reasons.push(OWNERSHIP_REASON.writabilityUnverified);
   }
+  // Pushed after `readOnly` is settled, because it must not raise H015.
+  const isUnverifiedMarker =
+    input.hasHubManagedMarker === true && input.hubManagedVerified === null;
+  if (source === null && input.hasHubManagedMarker === true && input.hubManagedVerified === false) {
+    reasons.push(OWNERSHIP_REASON.fakeOrUntrackedHubMarker);
+  } else if (source === null && isUnverifiedMarker) {
+    reasons.push(OWNERSHIP_REASON.hubMarkerUnverified);
+  }
 
   let ownership: SkillOwnershipKind;
   if (source !== null) {
     ownership = source.ownership;
-  } else if (outside || unreadable) {
-    // Content that may not or cannot be read proves nothing about its owner.
+  } else if (outside || unreadable || isUnverifiedMarker) {
+    // Content that may not or cannot be read proves nothing about its owner, and
+    // neither does a marker without anyone to back it.
     ownership = "unknown";
-  } else if (input.hasHubManagedMarker === true) {
+  } else if (input.hubManagedVerified ?? input.hasHubManagedMarker === true) {
     ownership = "hub-managed";
   } else {
     ownership = fsWritable || fsReadOnly ? "local-unmanaged" : "unknown";
@@ -362,8 +394,8 @@ export function classifyObservationOwnership(
  * True when the directory carries the Hub's marker as a regular file. Uses
  * lstat, so a symlinked marker never counts. The marker is a claim and not
  * proof, since a downloaded skill can ship one: it labels ownership but never
- * raises write authority, and in-place updates should also check it against
- * the Hub's own deployment records.
+ * raises write authority. Callers with a catalog must back it with
+ * `hubManagedVerified`.
  */
 export async function detectHubManagedMarker(dirPath: string): Promise<boolean> {
   try {

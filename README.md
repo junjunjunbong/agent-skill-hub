@@ -15,7 +15,7 @@
 [![npm](https://img.shields.io/npm/v/agent-skill-hub?style=flat-square&color=4f46e5)](https://www.npmjs.com/package/agent-skill-hub)
 [![CI](https://img.shields.io/github/actions/workflow/status/junjunjunbong/agent-skill-hub/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/junjunjunbong/agent-skill-hub/actions/workflows/ci.yml)
 [![License](https://img.shields.io/npm/l/agent-skill-hub?style=flat-square&color=10b981)](LICENSE)
-[![Node](https://img.shields.io/badge/node-%E2%89%A522-339933?style=flat-square&logo=node.js&logoColor=white)](package.json)
+[![Node](https://img.shields.io/badge/node-%E2%89%A522.13-339933?style=flat-square&logo=node.js&logoColor=white)](package.json)
 [![pnpm](https://img.shields.io/badge/pnpm-%E2%89%A510-f69220?style=flat-square&logo=pnpm&logoColor=white)](package.json)
 [![Platforms](https://img.shields.io/badge/platforms-60%20built--in-6366f1?style=flat-square)](#supported-platforms-60-built-in)
 
@@ -41,7 +41,7 @@ Agent Skills (`SKILL.md` directories) scatter quickly across **Claude Code**, **
 **Agent Skill Hub** stays **localhost-only, offline-first, and read-only by default** — turning that tangled filesystem graph into an auditable inventory with byte-accurate digests, reverse symlink impact analysis, fail-closed permissions, and crash-recoverable local operations.
 
 > [!NOTE]
-> **Release status:** `v0.3.0` is published on npm (`main`). On `feat/phase7-foundation` ([PR #1](https://github.com/junjunjunbong/agent-skill-hub/pull/1)), **Phase 7A/7B** (canonical `treeDigest`, reverse symlink impact, ownership/permissions model, Grok Build, atomic/locked storage, grant management UI/CLI, journaled `archive`/`unlink`/`remove-broken`/`restore`/`rollback`) is implemented with **0 known prod audit advisories** and awaiting 3-OS CI merge.
+> **Release status:** `v0.3.0` is published on npm. `main` includes **Phase 7A/7B** ([PR #1](https://github.com/junjunjunbong/agent-skill-hub/pull/1): `treeDigest`, reverse symlink impact, ownership/permissions model, Grok Build, atomic/locked storage, grant UI/CLI, journaled local operations, 0 known prod audit advisories). On `feat/phase8-managed-catalog`, **Phase 8** adds the SQLite-backed Managed Catalog (`node:sqlite`), immutable content-addressed revisions, drift detection, `deploy-managed`/`update-managed` (copy-only), `/api/v1/catalog/*`, `catalog` CLI commands, and the Library UI.
 
 ### Key Features
 
@@ -53,6 +53,7 @@ Agent Skills (`SKILL.md` directories) scatter quickly across **Claude Code**, **
 | **Reverse symlink impact** | Cycle-safe BFS traces aliases, nested targets, and transitive symlink chains — archiving a shared `~/.agents/skills` directory explicitly surfaces every dependent symlink and platform (e.g. `claude-code`). |
 | **Journal & rollback** | Every direct change writes `JOURNAL_PREPARED` *before* the first filesystem mutation, verifies post-state, blocks cross-volume `EXDEV` moves, supports retryable rollback, and suspends mutations on journal corruption. |
 | **60 built-in platforms** | Schema-validated registry with shared-root deduplication, evidence-level detection (`directory-present` vs `installation-detected`), custom platforms, and collision preservation (`listCollisions`). |
+| **Managed Catalog & Library** | Explicitly adopt skills (`Observe → Import → Manage`) into a local SQLite catalog (`node:sqlite`, zero native addons) with immutable `skill_revisions`, deduplicated `objects/sha256` blobs, copy-only deployment, drift detection, and `catalog fsck`. |
 | **Hardened localhost security** | `127.0.0.1`-only bind, exact-origin allowlist, one-time fragment bootstrap → `HttpOnly; SameSite=Strict` in-memory cookie, CSRF header, live `(dev, ino)` boundary checks, CSP (`form-action 'none'`), and inert Markdown preview. |
 
 ---
@@ -82,13 +83,19 @@ Captured directly from a clean production build against an isolated demo home (`
       <p align="center"><sub><b>Settings → Operation grants</b> — explicit per-directory grants (all unchecked by default), confirmation gate, live status, and one-click revoke.</sub></p>
     </td>
   </tr>
+  <tr>
+    <td colspan="2" valign="top" align="center">
+      <img src="docs/assets/library.png" alt="Managed Catalog Library" width="82%" />
+      <p align="center"><sub><b>Library (Phase 8)</b> — SQLite-backed Managed Catalog showing immutable SHA-256 revisions, risk flags (<code>scripts</code>, <code>hooks</code>, <code>mcp</code>), lifecycle states (<code>active</code> / <code>retired</code>), and live drift checks (<code>current</code> vs <code>drifted</code>).</sub></p>
+    </td>
+  </tr>
 </table>
 
 ---
 
 ## Quick Start
 
-Requires **Node.js ≥ 22**.
+Requires **Node.js ≥ 22.13** (for built-in `node:sqlite`).
 
 ```bash
 # Run without global install (opens browser with a one-time session link)
@@ -235,6 +242,10 @@ Highlighted platforms: **Claude Code** · **Codex CLI** · **Grok Build** · **H
 | Apply confirmed plan | `agent-skill-hub apply --plan plan.json --digest <planDigest> --confirm` |
 | Roll back an operation | `agent-skill-hub rollback <operation-id> --confirm` |
 | Inspect / recover journal | `agent-skill-hub journal [--recover] [--quarantine <file> --confirm]` |
+| Catalog status / list / show | `agent-skill-hub catalog status\|list\|show <skill-id> [--json]` |
+| Import skill into catalog | `agent-skill-hub catalog import <instance-id> --confirm [--note <text>] [--json]` |
+| Verify managed drift / fsck | `agent-skill-hub catalog verify [--json]` · `agent-skill-hub catalog fsck [--json]` |
+| Retire catalog skill (soft) | `agent-skill-hub catalog retire <skill-id> --confirm [--json]` |
 
 ---
 
@@ -260,6 +271,10 @@ Everything stays under `$HOME/.agent-skill-hub/`:
 | `config.json` | approved project roots |
 | `approved-roots.json` | approved extra scan/read roots |
 | `platforms.custom.json` | your custom platforms |
+| `catalog.db` | SQLite WAL managed catalog (`0600`, portable vs local-only tables) |
+| `objects/sha256/` | write-once content-addressed skill file blobs (`0444`) |
+| `manifests/v1/` | canonical serialized `treeDigest` manifests (`0444`) |
+| `staging/` / `backups/` | transient import staging and pre-migration SQLite backups |
 | `permissions.json` | explicit per-directory operation grants (`0600`) |
 | `journal/records/` | durable operation journal records (`0600`) |
 | `archive/` | reversible archives and link backups |
@@ -287,13 +302,14 @@ All endpoints below except `/api/v1/health` and `/api/v1/session/exchange` requi
 | `POST` / `GET` | `/api/v1/scans`, `/api/v1/skill-variants`, `/api/v1/instances` | run scans & browse inventory |
 | `GET` | `/api/v1/problems`, `/api/v1/changes` | `H001–H015` diagnostics & snapshot diffs |
 | `POST` | `/api/v1/prompts/preview` | impact analysis & deterministic agent prompt |
-| `POST` / `GET` | `/api/v1/operations/plan`, `/apply`, `/:id/rollback`, `/journal`, `/recover`, `/journal/quarantine` | journaled local operations & recovery |
+| `POST` / `GET` | `/api/v1/operations/plan`, `/apply`, `/:id/rollback`, `/journal`, `/recover`, `/journal/quarantine` | journaled local operations (`archive`, `unlink`, `restore`, `deploy-managed`, `update-managed`) & recovery |
+| `GET` / `POST` | `/api/v1/catalog/health`, `/skills`, `/skills/:id`, `/revisions/:id`, `/import`, `/installations/verify`, `/skills/:id/retire`, `/fsck` | Managed Catalog inventory, immutable revisions, import, drift verification & fsck |
 
 ---
 
 ## Development
 
-Requires **pnpm ≥ 10** and **Node.js ≥ 22**.
+Requires **pnpm ≥ 10** and **Node.js ≥ 22.13**.
 
 ```bash
 pnpm install

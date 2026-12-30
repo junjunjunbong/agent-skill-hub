@@ -16,7 +16,25 @@ import type { ServerState } from "../state.js";
  * Ids issued by the server. The alphabet has no separators, so nothing that
  * looks like a path is accepted even where an id is expected.
  */
-const issuedIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
+export const issuedIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
+
+/**
+ * Where below a root named by id something is installed. Whatever could lead out
+ * of that root is no valid request; names that are merely not portable are left
+ * to the planner, whose blocker says what is wrong with them.
+ */
+const relativePathSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine(
+    (value) =>
+      !/^(?:\/|[a-z]:)/i.test(value) &&
+      !value.includes("\\") &&
+      !value.includes("\0") &&
+      !value.split("/").includes(".."),
+    "must be a relative path with / between names and without ..",
+  );
 
 const planBodySchema = z.discriminatedUnion("kind", [
   z.strictObject({
@@ -28,6 +46,23 @@ const planBodySchema = z.discriminatedUnion("kind", [
     kind: z.literal("restore"),
     restoreOperationId: issuedIdSchema,
     restoreItemIds: z.array(issuedIdSchema).min(1).max(100).optional(),
+    dryRunOnly: z.boolean().optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("deploy-managed"),
+    skillId: issuedIdSchema,
+    revisionId: issuedIdSchema,
+    targetRootId: issuedIdSchema,
+    relativePath: relativePathSchema,
+    writeMarker: z.boolean().optional(),
+    platformId: issuedIdSchema.optional(),
+    dryRunOnly: z.boolean().optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("update-managed"),
+    installationId: issuedIdSchema,
+    revisionId: issuedIdSchema,
+    writeMarker: z.boolean().optional(),
     dryRunOnly: z.boolean().optional(),
   }),
 ]);
@@ -70,6 +105,11 @@ const NOT_FOUND_CODES: ReadonlySet<string> = new Set([
   "not-a-corrupt-file",
 ]);
 
+/** 503 as in the catalog routes: nothing is wrong with the request or its target. */
+function statusOf(code: string | undefined): number {
+  return code === "catalog-unavailable" ? 503 : 409;
+}
+
 /** Sends the 400 itself and returns null when the body does not match. */
 async function parseBody<T>(
   schema: z.ZodType<T>,
@@ -99,7 +139,7 @@ async function sendResult(
     return;
   }
   const [first] = result.errors;
-  await reply.code(409).send({
+  await reply.code(statusOf(first?.code)).send({
     error: first?.code ?? "operation-failed",
     message: first?.message ?? `the operation ended as ${result.state}`,
     result,
@@ -116,7 +156,7 @@ async function sendOperationError(reply: FastifyReply, error: unknown): Promise<
   }
   if (error instanceof OperationServiceError || error instanceof JournalError) {
     await reply
-      .code(NOT_FOUND_CODES.has(error.code) ? 404 : 409)
+      .code(NOT_FOUND_CODES.has(error.code) ? 404 : statusOf(error.code))
       .send({ error: error.code, message: error.message });
     return;
   }
@@ -125,8 +165,9 @@ async function sendOperationError(reply: FastifyReply, error: unknown): Promise<
 
 /**
  * Safe local operations (plan §17 Phase 7), registered behind the session and
- * CSRF guards like every other route. Clients name targets only by id: a plan
- * is made from server-side state, and applying it takes its exact digest plus
+ * CSRF guards like every other route. Clients name targets only by id, plus, to
+ * install a catalog revision, a checked path below a root named by id: a plan is
+ * made from server-side state, and applying it takes its exact digest plus
  * an explicit confirmation. Rolling back takes the same confirmation.
  */
 export function registerOperationRoutes(

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import fastify, { type FastifyError, type FastifyInstance } from "fastify";
 import fastifyStatic from "@fastify/static";
+import { CatalogService } from "../core/catalog/service.js";
 import { loadBuiltinPlatforms } from "../core/platform-registry/load-builtin.js";
 import { PlatformRegistry } from "../core/platform-registry/registry.js";
 import { SnapshotStore } from "../core/snapshots/store.js";
@@ -30,6 +31,7 @@ import { registerChangeRoutes } from "./routes/changes.js";
 import { registerPromptRoutes } from "./routes/prompts.js";
 import { registerOperationRoutes } from "./routes/operations.js";
 import { registerPermissionRoutes } from "./routes/permissions.js";
+import { registerCatalogRoutes } from "./routes/catalog.js";
 import { ScanService } from "./scan-service.js";
 import { AutoRescanController } from "./auto-rescan.js";
 import type { ServerState } from "./state.js";
@@ -162,12 +164,29 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     );
   }
 
-  const scans = new ScanService({
+  const permissions = new PermissionPolicyStore(opts.context.permissionsFile, {
+    homeDir: opts.context.homeDir,
+    os: opts.context.os,
+  });
+  // Scans and the catalog need each other: a scan asks the catalog what is
+  // managed, and an import looks its instance up in the current snapshot, which
+  // is only read once a request comes in.
+  const catalog = new CatalogService({
+    context: opts.context,
+    permissions,
+    projects,
+    approvedRoots,
+    getSnapshot: () => scans.getCurrent(),
+  });
+  const journal = new OperationJournal(opts.context);
+  const scans: ScanService = new ScanService({
     context: opts.context,
     registry,
     projects,
     approvedRoots,
     snapshots: new SnapshotStore(opts.context.snapshotsDir),
+    catalog,
+    journal,
   });
   // Serve the last persisted snapshot right away after a restart (plan §19).
   await scans.init();
@@ -190,18 +209,34 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     });
   }
 
-  const permissions = new PermissionPolicyStore(opts.context.permissionsFile, {
-    homeDir: opts.context.homeDir,
-    os: opts.context.os,
-  });
   const operations = new OperationService({
     context: opts.context,
-    journal: new OperationJournal(opts.context),
+    journal,
     permissions,
     projects,
     approvedRoots,
     getSnapshot: () => scans.getCurrent(),
+    catalog,
   });
+
+  // Only reported: resolving them changes files, which takes a decision.
+  try {
+    const { suspended, corruptedFiles, pendingOperations } = await journal.inspectHealth();
+    if (suspended || pendingOperations.length > 0) {
+      app.log.warn(
+        {
+          corruptedRecords: corruptedFiles.length,
+          pendingOperations: pendingOperations.map(({ operationId, state }) => ({
+            operationId,
+            state,
+          })),
+        },
+        "the operation journal needs attention; run: agent-skill-hub journal --recover",
+      );
+    }
+  } catch (error) {
+    app.log.warn({ err: error }, "the operation journal could not be read");
+  }
 
   const state: ServerState = {
     context: opts.context,
@@ -213,6 +248,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     scans,
     operations,
     permissions,
+    catalog,
   };
 
   app.get("/api/v1/health", async () => ({
@@ -231,6 +267,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
   registerPromptRoutes(app, state);
   registerOperationRoutes(app, state);
   registerPermissionRoutes(app, state);
+  registerCatalogRoutes(app, state);
 
   if (opts.serveStatic === true) {
     const webRoot = path.join(findPackageRoot(import.meta.url), "dist", "web");

@@ -77,6 +77,12 @@ export interface WalkRootOptions {
   boundaryRealDirs: readonly string[];
   maxDepth?: number;
   excludedDirNames?: ReadonlySet<string>;
+  /**
+   * Exact names of directories to pass over without a trace, on top of
+   * `excludedDirNames`. Only for what the caller knows to be temporary: anything
+   * hidden here is hidden from the user as well.
+   */
+  ignoredDirNames?: ReadonlySet<string>;
 }
 
 async function isFile(candidate: string): Promise<boolean> {
@@ -348,7 +354,11 @@ export async function walkRoot(
       });
 
     for (const entry of dirEntries) {
-      if (excluded.has(entry.name)) {
+      if (
+        excluded.has(entry.name) ||
+        // Only a real directory: a link of that name is not the caller's.
+        (entry.isDirectory() && opts.ignoredDirNames?.has(entry.name))
+      ) {
         continue;
       }
       const childLexical = path.join(dirLexical, entry.name);

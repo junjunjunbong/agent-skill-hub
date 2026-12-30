@@ -8,6 +8,7 @@ import type {
 } from "../../shared/contracts/operations.js";
 import type { ScanSnapshot } from "../../shared/contracts/scans.js";
 import { SUPPORTED_OS } from "../../shared/os.js";
+import type { CatalogService } from "../catalog/service.js";
 import type { PermissionPolicyStore } from "../policy/permissions.js";
 import type { AppContext } from "../storage/app-context.js";
 import type { FileLockOptions } from "../storage/atomic.js";
@@ -22,7 +23,16 @@ import {
   type RecoveryResult,
 } from "./executor.js";
 import { operationItemSchema, operationKindSchema, type OperationJournal } from "./journal.js";
-import { planOperation } from "./planner.js";
+import {
+  isCatalogError,
+  isCatalogSuspension,
+  isManagedOperation,
+  planOperationWithCatalog,
+  type DeployRequest,
+  type InstallationLookup,
+  type UpdateRequest,
+} from "./planner.js";
+import { inspectManagedItem } from "./preflight.js";
 
 /** Plans kept for a later apply; the oldest is dropped beyond this. */
 export const MAX_STORED_PLANS = 50;
@@ -45,7 +55,13 @@ export const operationPlanSchema: z.ZodType<OperationPlan> = z.strictObject({
   dryRunOnly: z.boolean(),
 });
 
-export type OperationServiceErrorCode = "plan-not-found" | "invalid-plan";
+export type OperationServiceErrorCode =
+  | "plan-not-found"
+  | "invalid-plan"
+  /** A managed kind was requested from a service that has no catalog. */
+  | "catalog-not-configured"
+  /** The catalog could not say who manages a directory, so nothing was decided. */
+  | "catalog-unavailable";
 
 export class OperationServiceError extends Error {
   constructor(
@@ -69,20 +85,47 @@ export interface OperationServiceDeps {
   permissions: PermissionPolicyStore;
   /** `ProjectsManager` and `ApprovedRootStore` satisfy these. */
   projects: RefreshableList<{ id?: string; path: string }>;
-  approvedRoots: RefreshableList<{ path: string; realPath?: string }>;
+  approvedRoots: RefreshableList<{ id?: string; path: string; realPath?: string }>;
   getSnapshot: () => ScanSnapshot | null | Promise<ScanSnapshot | null>;
+  /**
+   * Needed for `deploy-managed` and `update-managed`. When supplied it also is
+   * the only authority on what is hub-managed, for every kind of operation.
+   */
+  catalog?: CatalogService;
   /** Replaceable in tests. */
   fs?: OperationFs;
   hooks?: OperationHooks;
   lock?: FileLockOptions;
 }
 
-/** Targets are named by the ids of the snapshot or journal, never by path. */
+/**
+ * Targets are named by the ids of the snapshot, journal or catalog, never by an
+ * absolute path. Only `deploy-managed` takes a path at all, relative to a root
+ * that is named by id; it must be free of `..`, `\`, and names that are not
+ * valid on Windows.
+ */
 export interface PlanRequest {
   kind: OperationKind;
   selectedInstanceIds?: readonly string[] | undefined;
   restoreOperationId?: string | undefined;
   restoreItemIds?: readonly string[] | undefined;
+  /** `deploy-managed`: the skill, which `revisionId` must belong to. */
+  skillId?: string | undefined;
+  /** `deploy-managed` and `update-managed`: the revision to install. */
+  revisionId?: string | undefined;
+  /**
+   * `deploy-managed`: `HOME_TARGET_ROOT_ID`, or the id of a project, of an
+   * approved root or of a root in the snapshot.
+   */
+  targetRootId?: string | undefined;
+  /** `deploy-managed`: where below that root, e.g. `.claude/skills/my-skill`. */
+  relativePath?: string | undefined;
+  /** `deploy-managed`: defaults to the only platform observing the location. */
+  platformId?: string | undefined;
+  /** `update-managed`: the installation to replace. */
+  installationId?: string | undefined;
+  /** Both managed kinds: also write the auxiliary `.hub-managed.json`. */
+  writeMarker?: boolean | undefined;
   /** Marks a plan that is only for reading and can never be applied. */
   dryRunOnly?: boolean | undefined;
 }
@@ -116,6 +159,8 @@ export class OperationService {
   /** Changes nothing. A refused request yields a plan that lists its blockers. */
   async plan(request: PlanRequest): Promise<OperationPlan> {
     const { context, journal } = this.deps;
+    const { kind, selectedInstanceIds, restoreOperationId, restoreItemIds, dryRunOnly } = request;
+    this.requireCatalogFor(kind);
     const {
       policy,
       projectPaths,
@@ -124,8 +169,11 @@ export class OperationService {
       approvedRoots,
       permissionsRecovered,
     } = await this.loadAuthority();
-    const { kind, selectedInstanceIds, restoreOperationId, restoreItemIds, dryRunOnly } = request;
-    const plan = planOperation({
+    const { homeDir, os, archiveDir } = context;
+    const catalogDeps = this.catalogDeps();
+    const deploy = deployRequestOf(request);
+    const update = updateRequestOf(request);
+    const plan = await planOperationWithCatalog({
       snapshot: await this.deps.getSnapshot(),
       kind,
       ...(selectedInstanceIds === undefined ? {} : { selectedInstanceIds }),
@@ -133,11 +181,29 @@ export class OperationService {
       ...(restoreItemIds === undefined ? {} : { restoreItemIds }),
       ...(dryRunOnly === undefined ? {} : { dryRunOnly }),
       ...(kind === "restore" ? { journalRecords: await journal.list() } : {}),
-      archiveDir: context.archiveDir,
+      ...(deploy === null ? {} : { deploy }),
+      ...(update === null ? {} : { update }),
+      ...catalogDeps,
+      checkLive: (item) =>
+        inspectManagedItem(item, {
+          homeDir,
+          os,
+          archiveDir,
+          stateDir: context.configDir,
+          policy,
+          projectPaths,
+          approvedRootPaths,
+          projects,
+          approvedRoots,
+          ...catalogDeps,
+        }),
+      homeDir,
+      os,
+      archiveDir,
       policy,
       boundaries: await resolveLiveBoundaries({
-        homeDir: context.homeDir,
-        os: context.os,
+        homeDir,
+        os,
         projectPaths,
         approvedRootPaths,
         projects,
@@ -164,9 +230,11 @@ export class OperationService {
   /** See `executePlan` for what the possible results mean. */
   async apply(request: ApplyRequest): Promise<OperationExecutionResult> {
     const { expectedPlanDigest, confirm } = request;
+    const plan = this.resolvePlan(request);
+    this.requireCatalogFor(plan.kind);
     return executePlan({
       ...this.environment(),
-      plan: this.resolvePlan(request),
+      plan,
       expectedPlanDigest,
       confirm,
     });
@@ -175,8 +243,9 @@ export class OperationService {
   /**
    * Needs current grants, like applying does: `restore-owned` to put an entry
    * back, and `archive-owned` or `unlink-owned` to undo a restore, whichever the
-   * original operation needed. Without them the result says `permission-denied`
-   * and the journal stays as it is. See `rollbackOperation`.
+   * original operation needed. A managed operation needs what applying it did.
+   * Without them the result says `permission-denied` and the journal stays as it
+   * is. See `rollbackOperation`.
    */
   rollback(operationId: string): Promise<OperationExecutionResult> {
     return rollbackOperation({ ...this.environment(), operationId });
@@ -222,6 +291,34 @@ export class OperationService {
     return stored;
   }
 
+  private requireCatalogFor(kind: OperationKind): void {
+    if (isManagedOperation(kind) && this.deps.catalog === undefined) {
+      throw new OperationServiceError(
+        "catalog-not-configured",
+        `${kind} needs the skill catalog, which is not configured here`,
+      );
+    }
+  }
+
+  /** What planning, preflight and execution alike have to ask the catalog with. */
+  private catalogDeps(): Pick<OperationEnvironment, "catalog" | "lookupInstallationByRealPath"> {
+    const { catalog } = this.deps;
+    if (catalog === undefined) {
+      return {};
+    }
+    const lookupInstallationByRealPath: InstallationLookup = async (realPath) => {
+      try {
+        return await catalog.lookupInstallationByRealPath(realPath);
+      } catch (error) {
+        // Planning and preflight turn a suspension into a refusal of their own.
+        throw isCatalogError(error) && !isCatalogSuspension(error)
+          ? new OperationServiceError("catalog-unavailable", error.message)
+          : error;
+      }
+    };
+    return { catalog, lookupInstallationByRealPath };
+  }
+
   private async loadAuthority() {
     const { permissions, projects, approvedRoots } = this.deps;
     await projects.refresh?.();
@@ -256,11 +353,31 @@ export class OperationService {
       journal,
       homeDir: context.homeDir,
       archiveDir: context.archiveDir,
+      stateDir: context.configDir,
       os: context.os,
+      ...this.catalogDeps(),
       loadAuthority: () => this.loadAuthority(),
       ...(fs === undefined ? {} : { fs }),
       ...(hooks === undefined ? {} : { hooks }),
       ...(lock === undefined ? {} : { lock }),
     };
   }
+}
+
+/** Null when something is missing, which the plan then says. */
+function deployRequestOf(request: PlanRequest): DeployRequest | null {
+  const { skillId, revisionId, targetRootId, relativePath, platformId, writeMarker } = request;
+  return skillId === undefined ||
+    revisionId === undefined ||
+    targetRootId === undefined ||
+    relativePath === undefined
+    ? null
+    : { skillId, revisionId, targetRootId, relativePath, platformId, writeMarker };
+}
+
+function updateRequestOf(request: PlanRequest): UpdateRequest | null {
+  const { installationId, revisionId, writeMarker } = request;
+  return installationId === undefined || revisionId === undefined
+    ? null
+    : { installationId, revisionId, writeMarker };
 }

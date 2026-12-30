@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { CATALOG_EXCLUDED_ROOT_FILE_NAMES } from "../../shared/contracts/catalog.js";
 import type {
   SkillInstanceDto,
   SkillVariantDto,
@@ -22,7 +23,7 @@ export const DEFAULT_MAX_DIGEST_DEPTH = 64;
  *
  * `computeTreeDigest` itself excludes nothing by default. A strict digest and
  * a scan digest of the same package agree only while none of these exist, so
- * code verifying a digest recorded by a scan has to pass the same two sets.
+ * code verifying a digest recorded by a scan has to pass `SCAN_DIGEST_EXCLUSIONS`.
  * `dist`, `build` and `target` stay covered: skills do ship built content.
  */
 export const SCAN_DIGEST_EXCLUDED_DIR_NAMES: ReadonlySet<string> = new Set([
@@ -39,6 +40,15 @@ export const SCAN_DIGEST_EXCLUDED_DIR_NAMES: ReadonlySet<string> = new Set([
 /** Files a scan leaves out of its digests: Finder metadata, never skill content. */
 export const SCAN_DIGEST_EXCLUDED_FILE_NAMES: ReadonlySet<string> = new Set([".DS_Store"]);
 
+/** Everything a scan leaves out, for computing and for verifying its digests alike. */
+export const SCAN_DIGEST_EXCLUSIONS = {
+  excludedDirNames: SCAN_DIGEST_EXCLUDED_DIR_NAMES,
+  excludedFileNames: SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+  // The Hub's marker carries a nonce of its own in every copy, so covering it
+  // would report identical managed copies as conflicting.
+  excludedRootFileNames: CATALOG_EXCLUDED_ROOT_FILE_NAMES,
+} as const;
+
 export interface ComputeTreeDigestOptions {
   /**
    * Directory names the caller declares to be outside the package. Nothing is
@@ -50,6 +60,8 @@ export interface ComputeTreeDigestOptions {
   excludedDirNames?: ReadonlySet<string>;
   /** Regular-file names outside the package, under the same terms as `excludedDirNames`. */
   excludedFileNames?: ReadonlySet<string>;
+  /** Regular-file names excluded only at depth 0 (the skill root), never in subdirectories. */
+  excludedRootFileNames?: ReadonlySet<string>;
   /**
    * Cap on the bytes hashed across the whole package (default unlimited);
    * exceeding it stops the walk and makes the result incomplete.
@@ -261,7 +273,10 @@ export async function computeTreeDigest(
         await visit(childAbsolute, rel, depth + 1);
       } else if (!dirent.isFile()) {
         incompleteReasons.push(`special-file:${rel}`);
-      } else if (opts.excludedFileNames?.has(dirent.name)) {
+      } else if (
+        opts.excludedFileNames?.has(dirent.name) ||
+        (depth === 0 && opts.excludedRootFileNames?.has(dirent.name))
+      ) {
         continue;
       } else if (entries.length >= maxEntries) {
         incompleteReasons.push(`max-entries-exceeded:${maxEntries}`);

@@ -23,11 +23,7 @@ import {
   type RootScanInput,
   type ScannedEntry,
 } from "../identity/assemble.js";
-import {
-  computeTreeDigest,
-  SCAN_DIGEST_EXCLUDED_DIR_NAMES,
-  SCAN_DIGEST_EXCLUDED_FILE_NAMES,
-} from "../identity/tree-digest.js";
+import { computeTreeDigest, SCAN_DIGEST_EXCLUSIONS } from "../identity/tree-digest.js";
 import { normalizePathForId, rootIdFor } from "../paths.js";
 import { resolvePlatforms } from "../platform-registry/resolve.js";
 import { evaluateRootPath } from "../platform-registry/status.js";
@@ -53,6 +49,34 @@ export interface RunScanOptions {
    * gives a browse-only scan that records nothing about content equality.
    */
   computeDigest?: boolean;
+  /**
+   * Whether the catalog has a record of the directory at this real path, the
+   * sole authority for `hub-managed`. When supplied, a `.hub-managed.json`
+   * without such a record is reported as fake or untracked; when omitted, the
+   * marker alone decides as it did in Phase 7. Asked once per real path, after
+   * everything was walked. A lookup that fails, such as on a suspended catalog,
+   * does not abort the scan: a marker is then reported as unverified, neither
+   * believed nor called fake. See `createHubManagedLookup`.
+   */
+  lookupHubManagedVerified?: (realPath: string) => boolean | Promise<boolean>;
+  /** Unfinished copies of running operations; see `WalkRootOptions`. */
+  ignoredDirNames?: ReadonlySet<string>;
+}
+
+/**
+ * Answers `lookupHubManagedVerified` for one scan with a single read of the
+ * catalog, made when the first question comes in. Create a new one per scan.
+ */
+export function createHubManagedLookup(
+  /** `CatalogService` satisfies it. */
+  catalog: { listManagedRealPaths(): Promise<ReadonlySet<string> | null> },
+  os: SupportedOs,
+): (realPath: string) => Promise<boolean> {
+  let managed: Promise<ReadonlySet<string> | null> | undefined;
+  return async (realPath) => {
+    managed ??= catalog.listManagedRealPaths();
+    return (await managed)?.has(normalizePathForId(realPath, os)) ?? false;
+  };
 }
 
 /**
@@ -146,8 +170,7 @@ function createDigestMemo(
         boundaryRealDirs,
         maxBytes: SCAN_DIGEST_MAX_BYTES,
         maxEntries: SCAN_DIGEST_MAX_ENTRIES,
-        excludedDirNames: SCAN_DIGEST_EXCLUDED_DIR_NAMES,
-        excludedFileNames: SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+        ...SCAN_DIGEST_EXCLUSIONS,
       }).then(({ digest, complete, incompleteReasons, entries }) => ({
         digest,
         complete,
@@ -171,21 +194,58 @@ function skillMdIssue(error: unknown): SkillIssue {
 }
 
 /**
- * Settles the ownership of entries that look plugin- or system-owned only
- * because of where the user keeps the project or approved root itself, such as
- * `~/dev/plugins/my-app`. The assembler does not know that directory, so those
- * entries are classified again with it.
+ * Asks about each real path once; the answers are keyed by its normalized form,
+ * and null when there was none.
  */
-function reclassifyBelowApprovedBase(
+async function lookupHubManaged(
+  instances: readonly SkillInstanceDto[],
+  lookup: NonNullable<RunScanOptions["lookupHubManagedVerified"]>,
+  os: SupportedOs,
+): Promise<Map<string, boolean | null>> {
+  const realPaths = new Map<string, string>();
+  for (const { resolvedPath } of instances) {
+    if (resolvedPath !== null) {
+      realPaths.set(normalizePathForId(resolvedPath, os), resolvedPath);
+    }
+  }
+  return new Map(
+    await mapWithConcurrency(
+      [...realPaths],
+      ENTRY_CONCURRENCY,
+      async ([key, realPath]): Promise<[string, boolean | null]> => {
+        try {
+          return [key, (await lookup(realPath)) === true];
+        } catch {
+          return [key, null];
+        }
+      },
+    ),
+  );
+}
+
+/**
+ * Classifies entries again with what the assembler does not know:
+ *
+ * - The project or approved root they are in. Some look plugin- or system-owned
+ *   only because of where the user keeps it, such as `~/dev/plugins/my-app`.
+ * - Whether the catalog has a record of them, which overrides any marker file.
+ */
+function reclassifyWithContext(
   inventory: AssembledInventory,
   approvedBaseOf: (instance: SkillInstanceDto) => ApprovedBase | null,
   walkedByPath: ReadonlyMap<string, WalkedSkillDir>,
+  hubManaged: ReadonlyMap<string, boolean | null>,
   os: SupportedOs,
 ): void {
   for (const instance of inventory.instances) {
     const base = approvedBaseOf(instance);
     const walked = walkedByPath.get(normalizePathForId(instance.lexicalPath, os));
-    if (base === null || walked === undefined || instance.writeAuthority !== "protected") {
+    const hubManagedVerified =
+      instance.resolvedPath === null
+        ? undefined
+        : hubManaged.get(normalizePathForId(instance.resolvedPath, os));
+    const isMisplaced = base !== null && instance.writeAuthority === "protected";
+    if (walked === undefined || (!isMisplaced && hubManagedVerified === undefined)) {
       continue;
     }
     const observations = inventory.observations.filter(
@@ -201,8 +261,9 @@ function reclassifyBelowApprovedBase(
       os,
       fsWritable: walked.fsWritable,
       hasHubManagedMarker: walked.hasHubManagedMarker,
-      approvedRootPath: base.path,
-      approvedRootRealPath: base.realPath,
+      ...(hubManagedVerified === undefined ? {} : { hubManagedVerified }),
+      approvedRootPath: base?.path ?? null,
+      approvedRootRealPath: base?.realPath ?? null,
     });
     instance.readOnly = classification.readOnly;
     instance.ownership = classification.ownership;
@@ -416,6 +477,7 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
       os: context.os,
       boundaryRealDirs: boundaries,
       ...(opts.maxDepth === undefined ? {} : { maxDepth: opts.maxDepth }),
+      ...(opts.ignoredDirNames === undefined ? {} : { ignoredDirNames: opts.ignoredDirNames }),
     });
     const entries = await mapWithConcurrency(
       walk.skillDirs,
@@ -517,10 +579,13 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
       walkedByPath.set(key, walked);
     }
   }
-  reclassifyBelowApprovedBase(
+  reclassifyWithContext(
     inventory,
     (instance) => baseByRoot.get(`${instance.scope}\0${instance.sourceRootId}`) ?? null,
     walkedByPath,
+    opts.lookupHubManagedVerified === undefined
+      ? new Map()
+      : await lookupHubManaged(inventory.instances, opts.lookupHubManagedVerified, context.os),
     context.os,
   );
 

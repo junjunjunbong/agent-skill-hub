@@ -31,6 +31,13 @@ export const CATALOG_EXCLUDED_DIR_NAMES: ReadonlySet<string> = new Set([
 export const CATALOG_EXCLUDED_FILE_NAMES: ReadonlySet<string> = new Set([".DS_Store"]);
 
 /**
+ * Auxiliary files excluded only at the package root during catalog import and
+ * drift checks so writing `.hub-managed.json` never makes a copy look drifted,
+ * while a nested file with the same name stays covered by the digest.
+ */
+export const CATALOG_EXCLUDED_ROOT_FILE_NAMES: ReadonlySet<string> = new Set([".hub-managed.json"]);
+
+/**
  * Heavy or VCS directories refused by default on catalog import rather than
  * silently dropped or copied into the immutable object store.
  */

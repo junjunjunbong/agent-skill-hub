@@ -6,6 +6,7 @@ import { z } from "zod";
 import {
   CATALOG_EXCLUDED_DIR_NAMES,
   CATALOG_EXCLUDED_FILE_NAMES,
+  CATALOG_EXCLUDED_ROOT_FILE_NAMES,
   CATALOG_REJECTED_DIR_NAMES,
   DEFAULT_MAX_CATALOG_BYTES,
   DEFAULT_MAX_CATALOG_ENTRIES,
@@ -391,6 +392,7 @@ export class ObjectStore {
     const result = await computeTreeDigest(rootReal, {
       excludedDirNames: CATALOG_EXCLUDED_DIR_NAMES,
       excludedFileNames: CATALOG_EXCLUDED_FILE_NAMES,
+      excludedRootFileNames: CATALOG_EXCLUDED_ROOT_FILE_NAMES,
       maxBytes,
       maxEntries,
       os,

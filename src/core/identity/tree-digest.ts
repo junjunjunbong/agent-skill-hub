@@ -50,6 +50,8 @@ export interface ComputeTreeDigestOptions {
   excludedDirNames?: ReadonlySet<string>;
   /** Regular-file names outside the package, under the same terms as `excludedDirNames`. */
   excludedFileNames?: ReadonlySet<string>;
+  /** Regular-file names excluded only at depth 0 (the skill root), never in subdirectories. */
+  excludedRootFileNames?: ReadonlySet<string>;
   /**
    * Cap on the bytes hashed across the whole package (default unlimited);
    * exceeding it stops the walk and makes the result incomplete.
@@ -261,7 +263,10 @@ export async function computeTreeDigest(
         await visit(childAbsolute, rel, depth + 1);
       } else if (!dirent.isFile()) {
         incompleteReasons.push(`special-file:${rel}`);
-      } else if (opts.excludedFileNames?.has(dirent.name)) {
+      } else if (
+        opts.excludedFileNames?.has(dirent.name) ||
+        (depth === 0 && opts.excludedRootFileNames?.has(dirent.name))
+      ) {
         continue;
       } else if (entries.length >= maxEntries) {
         incompleteReasons.push(`max-entries-exceeded:${maxEntries}`);

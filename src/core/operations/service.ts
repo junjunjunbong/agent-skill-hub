@@ -57,13 +57,19 @@ export class OperationServiceError extends Error {
   }
 }
 
+interface RefreshableList<T> {
+  list(): readonly T[];
+  /** Rereads the list from disk; without it, `list()` has to be current already. */
+  refresh?(): Promise<void>;
+}
+
 export interface OperationServiceDeps {
   context: AppContext;
   journal: OperationJournal;
   permissions: PermissionPolicyStore;
   /** `ProjectsManager` and `ApprovedRootStore` satisfy these. */
-  projects: { list(): readonly { id?: string; path: string }[] };
-  approvedRoots: { list(): readonly { path: string; realPath?: string }[] };
+  projects: RefreshableList<{ id?: string; path: string }>;
+  approvedRoots: RefreshableList<{ path: string; realPath?: string }>;
   getSnapshot: () => ScanSnapshot | null | Promise<ScanSnapshot | null>;
   /** Replaceable in tests. */
   fs?: OperationFs;
@@ -90,21 +96,34 @@ export interface ApplyRequest {
   confirm: boolean;
 }
 
+const PERMISSIONS_RECOVERED =
+  "permissions.json was corrupted, backed up, and reset to empty; " +
+  "no operations are authorized until grants are recreated";
+
 /**
  * The one way to plan, apply and undo operations, shared by the HTTP API and
  * the CLI so both enforce the same rules. Permissions and approved locations
- * are read again for every call.
+ * are read from disk again for every call, since another process sharing this
+ * home may have revoked them.
  */
 export class OperationService {
   private readonly plans = new Map<string, OperationPlan>();
+  /** The store reports this once, but it stays relevant until grants exist again. */
+  private permissionsRecovered = false;
 
   constructor(private readonly deps: OperationServiceDeps) {}
 
   /** Changes nothing. A refused request yields a plan that lists its blockers. */
   async plan(request: PlanRequest): Promise<OperationPlan> {
     const { context, journal } = this.deps;
-    const { policy, projectPaths, approvedRootPaths, projects, approvedRoots } =
-      await this.loadAuthority();
+    const {
+      policy,
+      projectPaths,
+      approvedRootPaths,
+      projects,
+      approvedRoots,
+      permissionsRecovered,
+    } = await this.loadAuthority();
     const { kind, selectedInstanceIds, restoreOperationId, restoreItemIds, dryRunOnly } = request;
     const plan = planOperation({
       snapshot: await this.deps.getSnapshot(),
@@ -124,6 +143,9 @@ export class OperationService {
         projects,
         approvedRoots,
       }),
+      projects,
+      approvedRoots,
+      extraWarnings: permissionsRecovered ? [PERMISSIONS_RECOVERED] : [],
     });
     this.plans.set(plan.planId, plan);
     for (const planId of this.plans.keys()) {
@@ -150,6 +172,12 @@ export class OperationService {
     });
   }
 
+  /**
+   * Needs current grants, like applying does: `restore-owned` to put an entry
+   * back, and `archive-owned` or `unlink-owned` to undo a restore, whichever the
+   * original operation needed. Without them the result says `permission-denied`
+   * and the journal stays as it is. See `rollbackOperation`.
+   */
   rollback(operationId: string): Promise<OperationExecutionResult> {
     return rollbackOperation({ ...this.environment(), operationId });
   }
@@ -196,10 +224,20 @@ export class OperationService {
 
   private async loadAuthority() {
     const { permissions, projects, approvedRoots } = this.deps;
+    await projects.refresh?.();
+    await approvedRoots.refresh?.();
     const projectRecords = projects.list();
     const approvedRecords = approvedRoots.list();
+    const { policy, recoveredFromCorruption } = await permissions.load();
+    if (recoveredFromCorruption) {
+      // Not only in the next plan: an apply or rollback can be what notices it.
+      process.emitWarning(PERMISSIONS_RECOVERED);
+    }
+    this.permissionsRecovered =
+      recoveredFromCorruption || (this.permissionsRecovered && policy.grants.length === 0);
     return {
-      policy: (await permissions.load()).policy,
+      policy,
+      permissionsRecovered: this.permissionsRecovered,
       projectPaths: projectRecords.map((project) => project.path),
       approvedRootPaths: approvedRecords.map((root) => root.path),
       projects: projectRecords.filter(

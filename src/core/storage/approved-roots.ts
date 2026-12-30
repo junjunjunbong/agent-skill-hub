@@ -62,6 +62,15 @@ async function readIfPresent(filePath: string): Promise<string | null> {
   }
 }
 
+/** Nothing is approved by a file that cannot be understood. */
+function parseRoots(raw: string): ApprovedRootRecord[] {
+  try {
+    return approvedRootsFileSchema.parse(JSON.parse(raw)).roots;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Persists the extra user-approved scan/read roots (plan §13.6, Phase 6
  * §3.3) to $HOME/.agent-skill-hub/approved-roots.json. Adding a root is the
@@ -94,6 +103,20 @@ export class ApprovedRootStore {
       return { recoveredFromCorruption: false };
     }
     return this.adopt(raw);
+  }
+
+  /**
+   * Takes over what is on disk now, so that approvals revoked by another
+   * process stop counting here too. Unlike `load()` it never moves the file: a
+   * plain read holds no file lock and could move aside what someone just saved.
+   * A missing or corrupted file approves nothing. One that cannot be read
+   * rejects and leaves memory as it was, so callers must not go on.
+   */
+  refresh(): Promise<void> {
+    return this.serialize(async () => {
+      const raw = await readIfPresent(this.filePath);
+      this.roots = raw === null ? [] : parseRoots(raw);
+    });
   }
 
   private async adopt(raw: string): Promise<ApprovedRootsLoadResult> {

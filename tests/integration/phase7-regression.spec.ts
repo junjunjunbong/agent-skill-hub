@@ -620,28 +620,19 @@ describe("5: a user's own directory below one named plugins", PARALLEL, () => {
     expect((await hub.preflight(plan)).failures).toEqual([]);
   }
 
-  // The controls: the same steps work where no parent is named `plugins`, so
-  // the expected failures below cannot come from anything else.
+  // The controls: the same steps where no parent is named `plugins`.
   it.each(APPROVALS)("restores elsewhere (%s)", (approval) => archiveAndRestore(approval, "apps"));
   it.skipIf(!isPosix).each(APPROVALS)(
     "passes preflight through a link elsewhere (%s)",
     (approval) => preflightThroughLink(approval, "apps"),
   );
 
-  // BUG (src/core/operations/planner.ts, draftRestore): classifyOwnership is
-  // called without approvedRootPath/approvedRootRealPath, so the `plugins`
-  // segment above the project makes the restore "plugin-managed". What the Hub
-  // archived itself can then only come back through a rollback. Drop `.fails`
-  // once fixed.
-  it.fails.each(APPROVALS)("can be restored from the archive (%s)", (approval) =>
+  it.each(APPROVALS)("can be restored from the archive (%s)", (approval) =>
     archiveAndRestore(approval, "plugins"),
   );
 
-  // BUG (src/core/operations/preflight.ts, ownershipScopeFor): only the path as
-  // approved is passed on, not where it really leads. The scan passes both, so
-  // an unblocked plan is refused with `ownership-changed`. Drop `.fails` once
-  // fixed.
-  it.skipIf(!isPosix).fails.each(APPROVALS)(
+  // Preflight has to know where the approved path really leads, as the scan does.
+  it.skipIf(!isPosix).each(APPROVALS)(
     "can be archived when it was approved through a link (%s)",
     (approval) => preflightThroughLink(approval, "plugins"),
   );
@@ -1160,7 +1151,7 @@ describe("server security surface", PARALLEL, () => {
     const routes: InjectOptions[] = [
       { method: "GET", url: "/api/v1/operations/plans/plan-x" },
       { method: "GET", url: "/api/v1/operations/journal" },
-      ...["plan", "apply", "op-x/rollback", "recover"].map((route) => ({
+      ...["plan", "apply", "op-x/rollback", "recover", "journal/quarantine"].map((route) => ({
         method: "POST" as const,
         url: `/api/v1/operations/${route}`,
         payload: {},

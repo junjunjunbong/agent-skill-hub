@@ -12,6 +12,7 @@ import { createAppContext } from "../../src/core/storage/app-context.js";
 import { buildServer } from "../../src/server/app.js";
 import {
   registerOperationRoutes,
+  type JournalQuarantineResponse,
   type OperationJournalResponse,
   type OperationPlanResponse,
 } from "../../src/server/routes/operations.js";
@@ -291,6 +292,78 @@ describe("operations API", () => {
     const journal = await inject({ method: "GET", url: "/api/v1/operations/journal" });
     expect(journal.json()).toMatchObject({ health: { suspended: true }, records: [] });
     expect(await exists(skillDir)).toBe(true);
+  });
+
+  it("moves aside only a corrupted record, and only when that is confirmed", async () => {
+    const { homeDir, skillDir } = await newHome();
+    await grantOn(homeDir, path.dirname(skillDir));
+    const app = await newServer(homeDir);
+    const inject = await authedInject(app);
+    const plan = await planArchive(inject, await scanFor(inject, skillDir));
+    const confirmation = {
+      planId: plan.planId,
+      expectedPlanDigest: plan.planDigest,
+      confirm: true,
+    };
+    const applied = await post(inject, "apply", confirmation);
+    const { operationId } = applied.json() as OperationExecutionResult;
+    const recordsDir = path.join(createAppContext({ homeDir }).journalDir, "records");
+    await fs.writeFile(path.join(recordsDir, "op-bad.json"), "{ torn", "utf8");
+    const url = "journal/quarantine";
+    const fileName = "op-bad.json";
+
+    const anonymous = await app.inject({
+      method: "POST",
+      url: `/api/v1/operations/${url}`,
+      payload: { fileName, confirm: true },
+    });
+    expect(anonymous.statusCode).toBe(401);
+    for (const body of [
+      {},
+      { fileName },
+      { fileName, confirm: false },
+      { fileName: "", confirm: true },
+      { fileName, confirm: true, path: recordsDir },
+    ]) {
+      expect((await post(inject, url, body)).statusCode, JSON.stringify(body)).toBe(400);
+    }
+    for (const name of [`${operationId}.json`, "missing.json", "../../permissions.json"]) {
+      const response = await post(inject, url, { fileName: name, confirm: true });
+      expect(response.statusCode, name).toBe(404);
+      expect(response.json()).toMatchObject({ error: "not-a-corrupt-file" });
+    }
+    expect((await fs.readdir(recordsDir)).sort()).toEqual([fileName, `${operationId}.json`].sort());
+
+    const moved = await post(inject, url, { fileName, confirm: true });
+    expect(moved.statusCode).toBe(200);
+    const { quarantinedPath } = moved.json() as JournalQuarantineResponse;
+    expect(path.dirname(quarantinedPath)).toBe(recordsDir);
+    expect(await fs.readFile(quarantinedPath, "utf8")).toBe("{ torn");
+    expect((await post(inject, url, { fileName, confirm: true })).statusCode).toBe(404);
+    expect((await post(inject, `${operationId}/rollback`)).statusCode).toBe(200);
+  });
+
+  it("refuses a rollback without a grant and allows it once there is one", async () => {
+    const { homeDir, skillDir } = await newHome();
+    await grantOn(homeDir, path.dirname(skillDir));
+    const inject = await authedInject(await newServer(homeDir));
+    const plan = await planArchive(inject, await scanFor(inject, skillDir));
+    const applied = await post(inject, "apply", {
+      planId: plan.planId,
+      expectedPlanDigest: plan.planDigest,
+      confirm: true,
+    });
+    const { operationId } = applied.json() as OperationExecutionResult;
+    await grantOn(homeDir, path.dirname(skillDir), ["archive-owned"]);
+    const refused = await post(inject, `${operationId}/rollback`);
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toMatchObject({
+      error: "permission-denied",
+      result: { state: "COMMITTED", changedPaths: [] },
+    });
+    expect(await exists(skillDir)).toBe(false);
+    await grantOn(homeDir, path.dirname(skillDir), ["restore-owned"]);
+    expect((await post(inject, `${operationId}/rollback`)).statusCode).toBe(200);
   });
 
   it("answers 503 when the server has no operation service", async () => {

@@ -11,6 +11,7 @@ import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
 import {
   classifyOwnership,
   detectHubManagedMarker,
+  findDeepestApprovedRoot,
   type OwnershipClassification,
 } from "../policy/ownership.js";
 import {
@@ -234,12 +235,10 @@ async function checkExistingItem(item: OperationItemPlan, context: LiveContext):
     hasHubManagedMarker = await detectHubManagedMarker(resolvedPath);
   }
 
-  const scoped = ownershipScopeFor(lexicalPath, context);
   const classification = classifyOwnership({
+    ...findDeepestApprovedRoot(lexicalPath, context),
     lexicalPath,
     resolvedPath,
-    scope: scoped.scope,
-    ...(scoped.approvedRootPath === undefined ? {} : { approvedRootPath: scoped.approvedRootPath }),
     linkType,
     sourceKinds: [],
     issues: [],
@@ -293,12 +292,10 @@ async function checkRestoreItem(item: OperationItemPlan, context: LiveContext): 
 
   const parent = await locateParent(destinationPath, "invalid-destination", context);
   await assertVacant(destinationPath);
-  const scoped = ownershipScopeFor(destinationPath, context);
   const classification = classifyOwnership({
+    ...findDeepestApprovedRoot(destinationPath, context),
     lexicalPath: destinationPath,
     resolvedPath: parent.entryRealPath,
-    scope: scoped.scope,
-    ...(scoped.approvedRootPath === undefined ? {} : { approvedRootPath: scoped.approvedRootPath }),
     linkType: target.linkType,
     sourceKinds: [],
     issues: [],
@@ -541,23 +538,6 @@ async function lstatOrNull(entryPath: string): Promise<Stats | null> {
       entryPath,
     );
   }
-}
-
-function ownershipScopeFor(
-  lexicalPath: string,
-  context: LiveContext,
-): { scope: "global" | "project" | "custom"; approvedRootPath?: string } {
-  const project = context.projects.find((entry) => isPathInside(entry.path, lexicalPath, context.os));
-  if (project !== undefined) {
-    return { scope: "project", approvedRootPath: project.path };
-  }
-  const approved = context.approvedRoots.find((entry) =>
-    isPathInside(entry.path, lexicalPath, context.os),
-  );
-  if (approved !== undefined) {
-    return { scope: "custom", approvedRootPath: approved.path };
-  }
-  return { scope: "global" };
 }
 
 function isInsideAny(boundaries: readonly string[], target: string, os: SupportedOs): boolean {

@@ -146,7 +146,7 @@ describe("OperationJournal lifecycle", () => {
     expect((await journal.inspectHealth()).pendingOperations).toEqual([]);
   });
 
-  it("allows undoing a committed operation and nothing after that", async () => {
+  it("allows undoing a committed operation once, and retrying a blocked rollback", async () => {
     const { journal } = await newJournal();
     await journal.create(record("op-1", { state: "COMMITTED" }));
     await journal.transition("op-1", "ROLLED_BACK");
@@ -154,7 +154,15 @@ describe("OperationJournal lifecycle", () => {
       JournalTransitionError,
     );
     expect(ALLOWED_TRANSITIONS.ROLLED_BACK).toEqual([]);
-    expect(ALLOWED_TRANSITIONS.ROLLBACK_BLOCKED).toEqual([]);
+
+    await journal.create(record("op-2", { state: "COMMITTED" }));
+    await journal.transition("op-2", "ROLLBACK_BLOCKED");
+    await expect(journal.transition("op-2", "COMMITTED")).rejects.toBeInstanceOf(
+      JournalTransitionError,
+    );
+    await journal.transition("op-2", "ROLLBACK_BLOCKED");
+    expect((await journal.transition("op-2", "ROLLED_BACK")).state).toBe("ROLLED_BACK");
+    expect(ALLOWED_TRANSITIONS.ROLLBACK_BLOCKED).toEqual(["ROLLED_BACK", "ROLLBACK_BLOCKED"]);
   });
 
   it("refuses an illegal transition and leaves the record untouched", async () => {
@@ -363,7 +371,7 @@ describe("OperationJournal corruption handling", () => {
 });
 
 describe("OperationJournal recovery information", () => {
-  it("reports exactly the operations an interruption left unfinished", async () => {
+  it("reports exactly the operations left unfinished or blocked", async () => {
     const { journal } = await newJournal();
     const states = Object.keys(ALLOWED_TRANSITIONS) as OperationState[];
     for (const state of states) {
@@ -377,6 +385,7 @@ describe("OperationJournal recovery information", () => {
       "FAILED",
       "JOURNAL_PREPARED",
       "RECOVERY_REQUIRED",
+      "ROLLBACK_BLOCKED",
       "VERIFIED",
     ]);
     expect(pendingOperations.find((entry) => entry.state === "APPLYING")).toEqual({

@@ -6,6 +6,7 @@ import type {
   JournalRecord,
   OperationExecutionResult,
   OperationItemPlan,
+  OperationKind,
   OperationPlan,
   OperationState,
   RecoveryReport,
@@ -17,7 +18,7 @@ import {
   SCAN_DIGEST_EXCLUDED_FILE_NAMES,
 } from "../identity/tree-digest.js";
 import { isPathInside, pathModuleFor } from "../paths.js";
-import type { PermissionPolicy } from "../policy/permissions.js";
+import { hasPermission, type PermissionPolicy } from "../policy/permissions.js";
 import type { FileLockOptions } from "../storage/atomic.js";
 import {
   resolveLiveBoundaries,
@@ -32,7 +33,7 @@ import {
   type OperationJournal,
   type TransitionOptions,
 } from "./journal.js";
-import { isLinkType } from "./planner.js";
+import { describeOperationBlocker, isLinkType, permissionForOperation } from "./planner.js";
 import { preflightPlan } from "./preflight.js";
 
 /** Every filesystem call that changes or inspects a target; replaceable in tests. */
@@ -135,7 +136,13 @@ interface Run {
   archiveDir: string;
   authority: LiveAuthority;
   boundaries: BoundarySet;
+  /** Null when home cannot be resolved; see `hasPermission`. */
+  homeRealPath: string | null;
+  /** The directories this run itself put back, by their place. */
+  putBackHere: Map<string, EntryIdentity>;
 }
+
+type EntryIdentity = Pick<Stats, "dev" | "ino">;
 
 /** Holds the operation lock around `fn` and refuses to start on a damaged journal. */
 function withRun<T>(env: OperationEnvironment, fn: (run: Run) => Promise<T>): Promise<T> {
@@ -145,14 +152,17 @@ function withRun<T>(env: OperationEnvironment, fn: (run: Run) => Promise<T>): Pr
       throw new JournalSuspendedError(corruptedFiles);
     }
     const authority = await env.loadAuthority();
+    const fs = env.fs ?? nodeOperationFs;
     return fn({
       journal: env.journal,
       os: env.os,
-      fs: env.fs ?? nodeOperationFs,
+      fs,
       hooks: env.hooks ?? {},
       archiveDir: env.archiveDir,
       authority,
       boundaries: await resolveLiveBoundaries({ homeDir: env.homeDir, os: env.os, ...authority }),
+      homeRealPath: await fs.realpath(env.homeDir).catch(() => null),
+      putBackHere: new Map(),
     });
   }, env.lock);
 }
@@ -218,7 +228,19 @@ export async function executePlan(input: ExecutePlanInput): Promise<OperationExe
  * Undoes one journaled operation, whether it was committed or interrupted.
  * Nothing is ever overwritten: an item whose place is taken, or whose backup no
  * longer is what was put there, stays as it is and blocks the rollback, while
- * the remaining items are still brought back.
+ * the remaining items are still brought back. Once the obstacle is gone, a
+ * blocked rollback can be requested again and continues with what is left.
+ *
+ * A rollback changes live locations like any other operation, so it needs the
+ * grants that are in force now, not those from when the operation was applied:
+ *
+ * - Putting an archived or unlinked entry back needs `restore-owned`.
+ * - Undoing a restore takes a live entry away again, so it needs what the
+ *   original operation needed: `archive-owned` or `unlink-owned`.
+ *
+ * Without them nothing happens at all: the result carries `permission-denied`
+ * and the unchanged record, so the rollback works once the grant exists. The
+ * automatic undo of a failed apply is exempt (see `unwind`).
  *
  * Rejects when the journal is suspended, the operation is unknown, or it is in
  * a state that cannot be rolled back.
@@ -233,9 +255,17 @@ export async function rollbackOperation(input: RollbackInput): Promise<Operation
     if (!ALLOWED_TRANSITIONS[record.state].includes("ROLLED_BACK")) {
       throw new JournalTransitionError(operationId, record.state, "ROLLED_BACK");
     }
+    const refusals = await refuseRollback(record, run);
+    if (refusals.length > 0) {
+      return resultOf(record, { errors: refusals });
+    }
     const { restoredPaths, errors } = await undoItems(run, record);
     const finished = await (errors[0] === undefined
-      ? advance(run, record, "ROLLED_BACK", { note: "rolled back on request" })
+      ? advance(run, record, "ROLLED_BACK", {
+          note: "rolled back on request",
+          // What blocked an earlier attempt is resolved now.
+          ...(record.state === "ROLLBACK_BLOCKED" ? { error: null } : {}),
+        })
       : advance(run, record, "ROLLBACK_BLOCKED", {
           note: joinMessages(errors),
           error: errors[0],
@@ -243,6 +273,59 @@ export async function rollbackOperation(input: RollbackInput): Promise<Operation
     await tidyArchive(run, finished);
     return resultOf(finished, { changedPaths: restoredPaths, restoredPaths, errors });
   });
+}
+
+/** One refusal for every item whose rollback no current grant allows. */
+async function refuseRollback(record: JournalRecord, run: Run): Promise<JournalErrorInfo[]> {
+  const refusals: JournalErrorInfo[] = [];
+  for (const item of record.items) {
+    const kind = await undoingAmountsTo(item, record, run);
+    if (kind === null) {
+      continue;
+    }
+    const place = placeOf(item);
+    const isGranted = hasPermission(
+      run.authority.policy,
+      await realPlaceOf(place, run),
+      permissionForOperation(kind),
+      run.os,
+      { homeRealPath: run.homeRealPath },
+    );
+    if (!isGranted) {
+      refusals.push({
+        code: "permission-denied",
+        message: `${place}: ${describeOperationBlocker("permission-not-granted", kind)}`,
+      });
+    }
+  }
+  return refusals;
+}
+
+/** The operation that undoing an item is equal to; null when it changes no live entry. */
+async function undoingAmountsTo(
+  item: OperationItemPlan,
+  record: JournalRecord,
+  run: Run,
+): Promise<OperationKind | null> {
+  if (item.kind !== "restore") {
+    return mappingOf(record, item)?.restoredAt == null ? "restore" : null;
+  }
+  // Without its original operation `undoRestore` never takes an entry away.
+  return (await run.journal.findBackupOrigin(item.itemId, backupPathOf(item)))?.kind ?? null;
+}
+
+/**
+ * Where a place really is, which is what grants cover. The entry itself is not
+ * followed, and directories that are gone by now are taken as written.
+ */
+async function realPlaceOf(place: string, run: Run): Promise<string> {
+  const p = pathModuleFor(run.os);
+  const parentPath = p.dirname(place);
+  if (parentPath === place) {
+    return place;
+  }
+  const realParent = await run.fs.realpath(parentPath).catch(() => realPlaceOf(parentPath, run));
+  return p.join(realParent, p.basename(place));
 }
 
 /**
@@ -544,7 +627,11 @@ function joinMessages(errors: readonly JournalErrorInfo[]): string {
   return errors.map(({ message }) => message).join("; ");
 }
 
-/** Puts back what this run already changed, the failed item included. */
+/**
+ * Puts back what this run already changed, the failed item included. Needs no
+ * grant of its own: it only reverts, under the same lock, what the user has just
+ * confirmed, and refusing would leave the operation half done.
+ */
 async function unwind(
   run: Run,
   record: JournalRecord,
@@ -574,11 +661,17 @@ async function undoItems(
       const undone = await attempt(() => undoRestore(item, wasApplied, origin, run));
       if ("failure" in undone) {
         errors.push(undone.failure);
-      } else if (undone.value === "reverted") {
-        if (origin !== null && mappingOf(origin, item)?.restoredAt != null) {
+      } else {
+        // `untouched` after it was applied: an earlier undo moved the entry back
+        // into the archive but was interrupted before this was recorded. Left as
+        // restored, nothing could ever bring the entry out of the archive again.
+        const isArchivedAgain = undone.value === "reverted" || wasApplied;
+        if (isArchivedAgain && origin !== null && mappingOf(origin, item)?.restoredAt != null) {
           await journal.updateBackupMapping(origin.operationId, item.itemId, { restoredAt: null });
         }
-        restoredPaths.push(placeOf(item));
+        if (undone.value === "reverted") {
+          restoredPaths.push(placeOf(item));
+        }
       }
     } else if (mappingOf(record, item)?.restoredAt == null) {
       const undone = await attempt(() => undoRemoval(item, wasApplied, run));
@@ -703,6 +796,14 @@ async function undoRestore(
   if (here.status !== "original") {
     throw new StepError("target-changed", `${place}: the restored entry ${describeEntry(here)}`);
   }
+  if (!here.verified && !(await isPutBackHere(place, run))) {
+    // Without a digest any directory looks like the restored one.
+    throw new StepError(
+      "target-unverified",
+      `${place}: no digest was recorded, so this may be another directory than the restored one; ` +
+        "it was left alone and can be archived with a new plan instead",
+    );
+  }
   await expectWritableParent(place, run);
   if (isLink) {
     await expectBackup(item, run);
@@ -728,9 +829,19 @@ async function putBack(item: OperationItemPlan, run: Run): Promise<void> {
     // works across volumes, and keeps the backup whatever happens next.
     await createLink(item, place, run);
   } else {
+    // Moving keeps the identity, by which an automatic undo knows it again.
+    const { dev, ino } = await run.fs.lstat(backupPath);
     await moveEntry(backupPath, place, run);
+    run.putBackHere.set(place, { dev, ino });
   }
   await expectUnchanged(item, run);
+}
+
+/** Whether the entry is the very directory this run moved there. */
+async function isPutBackHere(place: string, run: Run): Promise<boolean> {
+  const moved = run.putBackHere.get(place);
+  const here = moved === undefined ? null : await lstatOrNull(place, run);
+  return here !== null && here.dev === moved?.dev && here.ino === moved.ino;
 }
 
 /**

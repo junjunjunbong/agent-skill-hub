@@ -1,4 +1,5 @@
 import { collectProblems } from "../health/problems.js";
+import { recordedTreeDigest } from "../identity/tree-digest.js";
 import type {
   DiffInstanceRefDto,
   LinkChangeDto,
@@ -62,6 +63,41 @@ function projectInstances(snapshot: ScanSnapshot): Map<string, DiffInstanceRefDt
   );
 }
 
+function hasVerifiedContent(
+  variant: SkillVariantDto | undefined,
+  instance: SkillInstanceDto | undefined,
+): boolean {
+  return typeof recordedTreeDigest(variant, instance) === "string";
+}
+
+/**
+ * Verified digests settle the question on both sides; otherwise the scan
+ * metadata decides, so an unverifiable package still surfaces its changes.
+ */
+function filesChanged(
+  beforeInstance: SkillInstanceDto,
+  afterInstance: SkillInstanceDto,
+  beforeVariant: SkillVariantDto | undefined,
+  afterVariant: SkillVariantDto | undefined,
+): boolean {
+  if (
+    hasVerifiedContent(beforeVariant, beforeInstance) &&
+    hasVerifiedContent(afterVariant, afterInstance)
+  ) {
+    return (
+      recordedTreeDigest(beforeVariant, beforeInstance) !==
+      recordedTreeDigest(afterVariant, afterInstance)
+    );
+  }
+  return (
+    beforeVariant?.manifestHash !== afterVariant?.manifestHash ||
+    beforeInstance.modifiedAt !== afterInstance.modifiedAt ||
+    beforeInstance.sizeBytes !== afterInstance.sizeBytes ||
+    beforeInstance.fileCount !== afterInstance.fileCount ||
+    beforeInstance.treeTruncated !== afterInstance.treeTruncated
+  );
+}
+
 function modifiedFields(
   beforeInstance: SkillInstanceDto,
   afterInstance: SkillInstanceDto,
@@ -72,13 +108,7 @@ function modifiedFields(
   if (beforeVariant?.skillMdHash !== afterVariant?.skillMdHash) {
     fields.push("skill-md");
   }
-  if (
-    beforeVariant?.manifestHash !== afterVariant?.manifestHash ||
-    beforeInstance.modifiedAt !== afterInstance.modifiedAt ||
-    beforeInstance.sizeBytes !== afterInstance.sizeBytes ||
-    beforeInstance.fileCount !== afterInstance.fileCount ||
-    beforeInstance.treeTruncated !== afterInstance.treeTruncated
-  ) {
+  if (filesChanged(beforeInstance, afterInstance, beforeVariant, afterVariant)) {
     fields.push("files");
   }
   if (
@@ -109,6 +139,7 @@ function modifiedFields(
 function takeExactMoves(
   removed: Map<string, DiffInstanceRefDto>,
   added: Map<string, DiffInstanceRefDto>,
+  isExactContent: (before: DiffInstanceRefDto, after: DiffInstanceRefDto) => boolean,
 ): MovedInstanceDto[] {
   const oldByVariant = new Map<string, DiffInstanceRefDto[]>();
   const newByVariant = new Map<string, DiffInstanceRefDto[]>();
@@ -135,6 +166,11 @@ function takeExactMoves(
     const before = oldValues[0];
     const after = newValues[0];
     if (before === undefined || after === undefined) {
+      continue;
+    }
+    // Sharing a variant id only means sharing the fast fingerprint. Pairs that
+    // fail the content check stay available to the medium-confidence estimate.
+    if (!isExactContent(before, after)) {
       continue;
     }
     removed.delete(before.id);
@@ -324,10 +360,26 @@ export function diffSnapshots(
     }
   }
 
+  const isExactContent = (beforeRef: DiffInstanceRefDto, afterRef: DiffInstanceRefDto): boolean => {
+    const beforeDigest = recordedTreeDigest(
+      beforeVariants.get(beforeRef.variantId),
+      beforeInstances.get(beforeRef.id),
+    );
+    const afterDigest = recordedTreeDigest(
+      afterVariants.get(afterRef.variantId),
+      afterInstances.get(afterRef.id),
+    );
+    // Neither side ever recorded a digest: keep the v0.3.0 variant-id semantics.
+    if (beforeDigest === undefined && afterDigest === undefined) {
+      return true;
+    }
+    return typeof beforeDigest === "string" && beforeDigest === afterDigest;
+  };
+
   const removedCandidates = new Map([...beforeRefs].filter(([id]) => !afterRefs.has(id)));
   const addedCandidates = new Map([...afterRefs].filter(([id]) => !beforeRefs.has(id)));
   const moved = [
-    ...takeExactMoves(removedCandidates, addedCandidates),
+    ...takeExactMoves(removedCandidates, addedCandidates, isExactContent),
     ...takeUniqueGroupMoves(removedCandidates, addedCandidates),
   ].sort((left, right) => comparePath(left.before, right.before));
   const added = [...addedCandidates.values()].sort(comparePath);

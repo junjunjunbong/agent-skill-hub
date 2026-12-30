@@ -316,4 +316,114 @@ describe("snapshot diff", () => {
       expect.objectContaining({ fields: ["files"] }),
     ]);
   });
+
+  describe("package content digests", () => {
+    const DIGEST_A = "a".repeat(64);
+    const DIGEST_B = "b".repeat(64);
+    type Content = Pick<SkillInstanceDto, "treeDigest" | "contentComplete">;
+    const verified = (treeDigest: string): Content => ({ treeDigest, contentComplete: true });
+    const INCOMPLETE: Content = { treeDigest: null, contentComplete: false };
+
+    /** Same fast fingerprint on both sides; only paths and digest records vary. */
+    function diffOf(
+      before: { path: string; content: Content; over?: Partial<SkillInstanceDto> },
+      after: { path: string; content: Content; over?: Partial<SkillInstanceDto> },
+      recordOn: "instance" | "variant" = "instance",
+    ) {
+      const side = (scanId: string, { path, content, over }: typeof before): ScanSnapshot => {
+        const shared = variant("v", "g", "Skill", "hash");
+        const onInstance = recordOn === "instance" ? content : {};
+        return snapshot(
+          scanId,
+          [recordOn === "variant" ? { ...shared, ...content } : shared],
+          [instance(path, "v", path, { ...onInstance, ...over })],
+          [],
+        );
+      };
+      return diffSnapshots(
+        side("20260717T010000000Z-aaaaaa", before),
+        side("20260717T020000000Z-bbbbbb", after),
+      );
+    }
+
+    it.each(["instance", "variant"] as const)(
+      "reports an equal-size script edit recorded on the %s as modified files",
+      (recordOn) => {
+        const diff = diffOf(
+          { path: "/skills/one", content: verified(DIGEST_A) },
+          { path: "/skills/one", content: verified(DIGEST_B) },
+          recordOn,
+        );
+        expect(diff.modified).toEqual([expect.objectContaining({ fields: ["files"] })]);
+        expect(diff.summary.total).toBe(1);
+      },
+    );
+
+    it("does not report files when verified content only had its mtime touched", () => {
+      const diff = diffOf(
+        { path: "/skills/one", content: verified(DIGEST_A) },
+        {
+          path: "/skills/one",
+          content: verified(DIGEST_A),
+          over: { modifiedAt: "2026-07-17T02:00:00.000Z" },
+        },
+      );
+      expect(diff.summary.total).toBe(0);
+    });
+
+    it.each([
+      ["incomplete on both sides", INCOMPLETE, INCOMPLETE],
+      ["incomplete before", INCOMPLETE, verified(DIGEST_A)],
+      ["incomplete after", verified(DIGEST_A), INCOMPLETE],
+      ["unrecorded before", {}, verified(DIGEST_A)],
+    ])("falls back to metadata when content is %s", (_label, before, after) => {
+      const diff = diffOf(
+        { path: "/skills/one", content: before },
+        { path: "/skills/one", content: after, over: { sizeBytes: 11 } },
+      );
+      expect(diff.modified).toEqual([expect.objectContaining({ fields: ["files"] })]);
+    });
+
+    it("keeps a verified identical move at high confidence", () => {
+      const diff = diffOf(
+        { path: "/skills/old", content: verified(DIGEST_A) },
+        { path: "/skills/new", content: verified(DIGEST_A) },
+      );
+      expect(diff.moved).toEqual([
+        expect.objectContaining({ confidence: "high", contentModified: false }),
+      ]);
+    });
+
+    it.each(["instance", "variant"] as const)(
+      "does not call differing digests on the %s an exact move",
+      (recordOn) => {
+        const diff = diffOf(
+          { path: "/skills/old", content: verified(DIGEST_A) },
+          { path: "/skills/new", content: verified(DIGEST_B) },
+          recordOn,
+        );
+        expect(diff.moved).toEqual([
+          expect.objectContaining({ confidence: "medium", contentModified: true }),
+        ]);
+      },
+    );
+
+    it.each([
+      ["incomplete on both sides", INCOMPLETE, INCOMPLETE],
+      ["incomplete before", INCOMPLETE, verified(DIGEST_A)],
+      ["incomplete after", verified(DIGEST_A), INCOMPLETE],
+      ["unrecorded before", {}, verified(DIGEST_A)],
+      [
+        "marked incomplete despite a digest",
+        { treeDigest: DIGEST_A, contentComplete: false },
+        verified(DIGEST_A),
+      ],
+    ])("never emits a high-confidence move when content is %s", (_label, before, after) => {
+      const diff = diffOf(
+        { path: "/skills/old", content: before },
+        { path: "/skills/new", content: after },
+      );
+      expect(diff.moved.map((entry) => entry.confidence)).toEqual(["medium"]);
+    });
+  });
 });

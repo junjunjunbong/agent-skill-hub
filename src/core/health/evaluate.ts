@@ -11,6 +11,7 @@ import type {
 } from "../../shared/contracts/skills.js";
 import { HEALTH_RULES, healthRuleByCode, type HealthRuleId } from "../../shared/health-rules.js";
 import type { SupportedOs } from "../../shared/os.js";
+import { recordedTreeDigest } from "../identity/tree-digest.js";
 import { isPathInside, normalizePathForId } from "../paths.js";
 
 export interface HealthEvaluationInput {
@@ -123,46 +124,72 @@ export function evaluateHealth(input: HealthEvaluationInput): HealthEvaluationRe
   const instanceById = new Map(instances.map((instance) => [instance.id, instance]));
   const variantById = new Map(input.variants.map((variant) => [variant.id, variant]));
 
-  // H005: one content-identical variant installed at multiple real paths.
+  // H005: identical content installed at multiple real paths. A variant only
+  // shares the fast fingerprint, so its members are split by recorded digest and
+  // unverified ones never count as copies. Members without any digest record
+  // (v0.3.0 snapshots, fast scans) keep the fingerprint semantics.
   for (const variant of input.variants) {
     if (variant.skillMdHash.length === 0) {
       continue;
     }
-    const members = variant.instanceIds
-      .map((id) => instanceById.get(id))
-      .filter((instance): instance is SkillInstanceDto => instance !== undefined);
-    const realPaths = new Set(
-      members.map((instance) =>
-        normalizePathForId(instance.resolvedPath ?? instance.lexicalPath, input.os),
-      ),
-    );
-    if (realPaths.size > 1) {
-      for (const instance of members) {
-        addRuleIssue(
-          instance,
-          "H005",
-          `the same skill content is installed at ${realPaths.size} real paths`,
-        );
+    const membersByDigest = new Map<string | undefined, SkillInstanceDto[]>();
+    for (const instanceId of variant.instanceIds) {
+      const instance = instanceById.get(instanceId);
+      const digest = recordedTreeDigest(variant, instance);
+      if (instance === undefined || digest === null) {
+        continue;
+      }
+      const members = membersByDigest.get(digest);
+      if (members === undefined) {
+        membersByDigest.set(digest, [instance]);
+      } else {
+        members.push(instance);
+      }
+    }
+    for (const members of membersByDigest.values()) {
+      const realPaths = new Set(
+        members.map((instance) =>
+          normalizePathForId(instance.resolvedPath ?? instance.lexicalPath, input.os),
+        ),
+      );
+      if (realPaths.size > 1) {
+        for (const instance of members) {
+          addRuleIssue(
+            instance,
+            "H005",
+            `the same skill content is installed at ${realPaths.size} real paths`,
+          );
+        }
       }
     }
   }
 
-  // H006: one normalized name points at multiple SKILL.md content hashes.
+  // H006: one normalized name points at multiple contents, seen either in the
+  // SKILL.md hashes or in the verified package digests behind them.
   for (const group of input.groups) {
     const variants = group.variantIds
       .map((id) => variantById.get(id))
       .filter((variant): variant is SkillVariantDto => variant !== undefined);
     const hashes = new Set(variants.map((variant) => variant.skillMdHash).filter(Boolean));
-    if (hashes.size > 1) {
+    const digests = new Set(
+      variants
+        .filter((variant) => variant.skillMdHash.length > 0)
+        .flatMap((variant) =>
+          variant.instanceIds.map((id) => recordedTreeDigest(variant, instanceById.get(id))),
+        )
+        .filter((digest) => typeof digest === "string"),
+    );
+    if (hashes.size > 1 || digests.size > 1) {
+      const name = JSON.stringify(group.displayName);
+      const message =
+        hashes.size > 1
+          ? `skill name ${name} has ${Math.max(hashes.size, digests.size)} content variants`
+          : `skill name ${name} has ${digests.size} differing package content digests although SKILL.md matches`;
       for (const variant of variants) {
         for (const instanceId of variant.instanceIds) {
           const instance = instanceById.get(instanceId);
           if (instance !== undefined) {
-            addRuleIssue(
-              instance,
-              "H006",
-              `skill name ${JSON.stringify(group.displayName)} has ${hashes.size} content variants`,
-            );
+            addRuleIssue(instance, "H006", message);
           }
         }
       }

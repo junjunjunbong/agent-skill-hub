@@ -1,235 +1,329 @@
-# Agent Skill Hub
+<div align="center">
 
-[![npm](https://img.shields.io/npm/v/agent-skill-hub)](https://www.npmjs.com/package/agent-skill-hub)
-[![CI](https://github.com/junjunjunbong/agent-skill-hub/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/junjunjunbong/agent-skill-hub/actions/workflows/ci.yml)
-[![license](https://img.shields.io/npm/l/agent-skill-hub)](LICENSE)
-![node](https://img.shields.io/node/v/agent-skill-hub)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
+  <img alt="Agent Skill Hub" src="docs/assets/banner-light.svg" width="100%" />
+</picture>
 
-A **localhost-only** web app for browsing every Agent Skill installed on your
-machine and in your projects — per platform, per path, per instance — and for
-generating safe, agent-ready prompts to edit or clean them up.
+<br />
 
-Agent Skills (`SKILL.md` directories) accumulate across tools: Claude Code,
-Codex CLI, Cursor, Gemini CLI, shared `~/.agents/skills` directories,
-per-project skill folders, symlinks between all of them. This hub scans those
-locations, deduplicates what is actually the same skill, shows which platform
-sees which copy through which path, flags problems (broken links, duplicate
-conflicts, invalid frontmatter), and generates careful prompts for your
-coding agent when something needs fixing — while itself staying **read-only**
-and fully offline.
+**One localhost hub to discover, verify, diagnose, and safely manage every `SKILL.md` across 60 AI agent platforms.**
 
-> Status: **v0.3.0 is published** on npm (`main`). On `feat/phase7-foundation`,
-> **Phase 7A (correctness & security hardening) and Phase 7B (planner,
-> journal, preflight, archive/unlink/broken-symlink/restore executor, API, and
-> CLI)** are implemented and verified locally (not yet released). Next up:
-> grant management UI/CLI, managed catalog (Phase 8), platform adapters
-> (Phase 9), and remote device sync (Phase 11).
+<br />
 
-## Install and first run
+[![npm](https://img.shields.io/npm/v/agent-skill-hub?style=flat-square&color=4f46e5)](https://www.npmjs.com/package/agent-skill-hub)
+[![CI](https://img.shields.io/github/actions/workflow/status/junjunjunbong/agent-skill-hub/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/junjunjunbong/agent-skill-hub/actions/workflows/ci.yml)
+[![License](https://img.shields.io/npm/l/agent-skill-hub?style=flat-square&color=10b981)](LICENSE)
+[![Node](https://img.shields.io/badge/node-%E2%89%A522-339933?style=flat-square&logo=node.js&logoColor=white)](package.json)
+[![pnpm](https://img.shields.io/badge/pnpm-%E2%89%A510-f69220?style=flat-square&logo=pnpm&logoColor=white)](package.json)
+[![Platforms](https://img.shields.io/badge/platforms-60%20built--in-6366f1?style=flat-square)](#supported-platforms-60-built-in)
 
-Requires Node.js ≥ 22. No global install needed:
+<br />
+
+[Why](#why-agent-skill-hub) ·
+[Screenshots](#screenshots) ·
+[Quick Start](#quick-start) ·
+[Architecture](#architecture-flow) ·
+[Platforms](#supported-platforms-60-built-in) ·
+[CLI](#cli-cheat-sheet) ·
+[Security](#security-model) ·
+[Docs](#documentation)
+
+</div>
+
+---
+
+## Why Agent Skill Hub?
+
+Agent Skills (`SKILL.md` directories) scatter quickly across **Claude Code**, **Codex CLI**, **Grok Build**, **Hermes**, **Cursor**, **Gemini CLI**, shared `~/.agents/skills` roots, project folders, and symlinks connecting them all. Cleaning up the wrong copy silently breaks another tool.
+
+**Agent Skill Hub** stays **localhost-only, offline-first, and read-only by default** — turning that tangled filesystem graph into an auditable inventory with byte-accurate digests, reverse symlink impact analysis, fail-closed permissions, and crash-recoverable local operations.
+
+> [!NOTE]
+> **Release status:** `v0.3.0` is published on npm (`main`). On `feat/phase7-foundation` ([PR #1](https://github.com/junjunjunbong/agent-skill-hub/pull/1)), **Phase 7A/7B** (canonical `treeDigest`, reverse symlink impact, ownership/permissions model, Grok Build, atomic/locked storage, grant management UI/CLI, journaled `archive`/`unlink`/`remove-broken`/`restore`/`rollback`) is implemented with **0 known prod audit advisories** and awaiting 3-OS CI merge.
+
+### Key Features
+
+| Pillar | What you get |
+| --- | --- |
+| **Read-only by default** | Scans and diagnoses your machine without modifying a single skill file; Prompt Center generates deterministic prompts for coding agents when you prefer hands-off edits. |
+| **Fail-closed permissions** | Reading `$HOME` never grants write or export rights. Direct operations require explicit per-directory grants in `permissions.json` (`0600`), exact `planDigest` matching, and `--confirm` / `confirm: true`. |
+| **Canonical `treeDigest`** | Full SHA-256 package content hashing over raw bytes and executable bits (no 500-file blind spot, `O_NOFOLLOW`, torn-read checks). Catches equal-size, same-mtime script edits that metadata hashes miss. |
+| **Reverse symlink impact** | Cycle-safe BFS traces aliases, nested targets, and transitive symlink chains — archiving a shared `~/.agents/skills` directory explicitly surfaces every dependent symlink and platform (e.g. `claude-code`). |
+| **Journal & rollback** | Every direct change writes `JOURNAL_PREPARED` *before* the first filesystem mutation, verifies post-state, blocks cross-volume `EXDEV` moves, supports retryable rollback, and suspends mutations on journal corruption. |
+| **60 built-in platforms** | Schema-validated registry with shared-root deduplication, evidence-level detection (`directory-present` vs `installation-detected`), custom platforms, and collision preservation (`listCollisions`). |
+| **Hardened localhost security** | `127.0.0.1`-only bind, exact-origin allowlist, one-time fragment bootstrap → `HttpOnly; SameSite=Strict` in-memory cookie, CSRF header, live `(dev, ino)` boundary checks, CSP (`form-action 'none'`), and inert Markdown preview. |
+
+---
+
+## Screenshots
+
+Captured directly from a clean production build against an isolated demo home (`/tmp/skill-hub-demo`) at **1280px+ / 2× DPR** — no real home paths included.
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/dashboard.png" alt="Agent Skill Hub Dashboard" width="100%" />
+      <p align="center"><sub><b>Dashboard</b> — 60 built-in platforms, live scan timing, and deduplicated shared roots observed by 9 platforms.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/skills.png" alt="All Skills Inventory" width="100%" />
+      <p align="center"><sub><b>All Skills</b> — virtualized inventory surfacing verified duplicates (<code>H005</code>), equal-size script conflicts (<code>H006</code>), broken links (<code>H001</code>), and invalid frontmatter (<code>H003</code>).</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/prompt-center.png" alt="Prompt Center Reverse Symlink Impact" width="100%" />
+      <p align="center"><sub><b>Prompt Center</b> — archiving <code>paper-review</code> surfaces the reverse symlink in <code>.claude/skills</code>, flags <code>claude-code</code>, and escalates to <b>HIGH RISK</b>.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/settings-grants.png" alt="Settings Operation Grants" width="100%" />
+      <p align="center"><sub><b>Settings → Operation grants</b> — explicit per-directory grants (all unchecked by default), confirmation gate, live status, and one-click revoke.</sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Quick Start
+
+Requires **Node.js ≥ 22**.
 
 ```bash
+# Run without global install (opens browser with a one-time session link)
 npx agent-skill-hub
 ```
 
-or install it:
-
 ```bash
+# Or install globally
 npm install -g agent-skill-hub
 agent-skill-hub
 ```
 
-What happens on start:
+```bash
+# Headless / SSH — print the one-time session link instead of launching a browser
+agent-skill-hub start --no-open --watch
 
-1. The server binds to `127.0.0.1` on port 4317 (or the next free port) and
-   **only** ever listens on localhost.
-2. Your browser opens with a **one-time session link**
-   (`http://127.0.0.1:<port>/#bootstrap=<token>`). The token travels in the
-   URL fragment, is exchanged once for an `HttpOnly` session cookie, and is
-   scrubbed from the address bar. Other local pages and processes cannot use
-   the API without it.
-3. An initial scan runs in the background; results appear as soon as it
-   finishes.
+# One-shot CLI scan without starting the web server
+agent-skill-hub scan
+```
 
-Useful flags:
+> [!TIP]
+> The server always binds to `127.0.0.1` (default port `4317`, falling back to the next free port). Your session token travels in the URL fragment (`#bootstrap=…`), is exchanged once for an `HttpOnly` memory-only cookie, and is immediately scrubbed from the address bar.
 
-- `--no-open` — do not open a browser; print the one-time session link once
-  in the terminal instead (valid ~15 minutes; restart for a fresh one).
-- `--port <n>` — preferred port (falls back to the next free port).
-- `--watch` — debounce file changes in scanned roots into automatic rescans.
-- `--home <dir>` — treat `<dir>` as the home directory (testing/demos).
-- `agent-skill-hub scan` — one-shot CLI scan without the server.
+---
 
-If your session ever shows “Session required” (server restarted, session
-expired), restart `agent-skill-hub` — every session lives only in server
-memory, by design.
+## Architecture Flow
 
-## What it does
+Direct local operations are separated into **Observed state** (`ScanSnapshot`), **Authorized scope** (`permissions.json` + live boundaries), and **Crash-recoverable execution** (`OperationJournal`).
 
-- **60 built-in platforms** (Claude Code, Codex CLI, Cursor, Gemini CLI,
-  Grok Build, Hermes, …) registered in a single schema-validated data file
-  with per-OS, $HOME-rooted candidate paths, plus your own custom platforms
-  with collision preservation and evidence-level detection.
-- **Shared-root deduplication**: directories read by several platforms (e.g.
-  `$HOME/.agents/skills`, shared by 8 platforms) are merged by real path into
-  one scan root with many platform observations — including through symlinks.
-- **Web UI**: Dashboard, Platforms, All Skills, All Instances, Projects,
-  Problems (H001–H015 health rules), Changes (snapshot history + diff),
-  Prompt Center, and Settings — with search, filters, virtualized lists, and
-  JSON/CSV export.
-- **Prompt Center**: deterministic Generic/Codex/Claude Code prompts for
-  Inspect, Edit, Disable, Unlink, Archive, Delete, and Repair link. Impact
-  and risk are calculated from the current snapshot; Delete is always
-  archive-first. Optional history stores bounded metadata only — never
-  prompt bodies or your instructions.
-- **Approved roots (Settings)**: skills behind symlinks that leave your home
-  directory stay unread until you explicitly approve the target directory.
-  Approvals are validated (no filesystem roots, no home ancestors, no
-  overlaps) and enforced again on every content read.
-- **Phase 7 local operations (foundation on `feat/phase7-foundation`)**:
-  canonical content `treeDigest`, reverse symlink dependency impact analysis,
-  honest ownership/read-only classification, explicit `permissions.json`
-  grants, crash-recoverable transaction journal, immutable `OperationPlan`,
-  live `preflightPlan`, and safe `archive`, `unlink-symlink`,
-  `remove-broken-symlink`, `restore`, `rollback`, and `recover` via both
-  `/api/v1/operations/*` and CLI (`plan`, `apply`, `rollback --confirm`,
-  `journal`). Manage per-directory grants in Settings → Operation grants, via
-  `/api/v1/permissions/*`, or via CLI (`permissions list`,
-  `permissions grant --confirm`, `permissions revoke --confirm`).
+```mermaid
+flowchart LR
+  Scan["1. Scan\n(walk · treeDigest · H001–H015)"]
+  Plan["2. Plan\n(reverse deps · ownership · planDigest)"]
+  Grants["permissions.json\n(0600, per-directory)"]
+  Preflight["3. Preflight\n(live lstat · readlink · digest · boundaries)"]
+  Journal["4. Journal\n(JOURNAL_PREPARED pre-mutation)"]
+  Exec["5. Execute & Verify\n(archive · unlink · remove-broken · restore)"]
+  Done["COMMITTED"]
+  Recover["Rollback / Recovery\n(ROLLED_BACK · ROLLBACK_BLOCKED · RECOVERY_REQUIRED)"]
 
-## Where your data lives
+  Scan --> Plan
+  Grants -. "fail-closed check" .-> Plan
+  Plan -- "confirm + planDigest" --> Preflight
+  Preflight --> Journal
+  Journal --> Exec
+  Exec --> Done
+  Exec -. "failure / crash" .-> Recover
+  Done -. "rollback --confirm" .-> Recover
+```
 
-Everything the app writes stays under `$HOME/.agent-skill-hub/`:
+- **Cross-process safety:** `withFileLock` + `fsync` + exclusive temp-file rename across `approved-roots.json`, `config.json`, `permissions.json`, and `journal/records/`.
+- **No silent corruption reset:** unlike caches (`skill-md.json`), a corrupted journal record suspends mutations until explicitly quarantined (`journal --quarantine <file> --confirm`).
 
-| Path                    | Contents                                   |
-| ----------------------- | ------------------------------------------ |
-| `config.json`           | approved project roots                     |
-| `approved-roots.json`   | approved extra roots                       |
-| `permissions.json`      | explicit local operation grants (0600)     |
-| `journal/records/`      | durable operation journal records (0600)   |
-| `archive/`              | reversible archives & link backups         |
-| `locks/`                | cross-process advisory lock files          |
-| `platforms.custom.json` | your custom platforms                      |
-| `snapshots/`            | current scan snapshot + bounded history    |
-| `cache/`                | SKILL.md parse/hash cache                  |
-| `prompt-history.json`   | optional prompt metadata (opt-in, bounded) |
+---
 
-**Uninstall / reset**: remove the package (`npm uninstall -g agent-skill-hub`)
-and delete `$HOME/.agent-skill-hub/`. The app never modifies your skill
-files, so there is nothing else to restore. If a state file is ever corrupted
-the app backs it up as `*.corrupt-<timestamp>.bak` next to the original and
-continues with defaults — delete or inspect those at your leisure.
+## Supported Platforms (60 Built-in)
 
-## Security model
+Highlighted platforms: **Claude Code** · **Codex CLI** · **Grok Build** · **Hermes** · **Cursor** · **Gemini CLI** · **Antigravity** · **Kiro CLI** · **GitHub Copilot** · **Warp** · **Aider** · **Windsurf**
 
-- Binds to `127.0.0.1` **only**; other interfaces are not supported.
-- Host-header allowlist (DNS-rebinding guard) and an **exact-origin**
-  allowlist — other localhost ports are rejected, CORS stays disabled.
-- Every API surface except health, static UI assets, and the bootstrap
-  exchange requires the in-memory session (HttpOnly, `SameSite=Strict`
-  cookie); every state-changing request additionally requires the
-  per-session `X-Agent-Skill-Hub-CSRF` header and a JSON content type.
-- Content reads re-check both the stored lexical path and the live realpath
-  against the currently-approved boundaries (home, projects, approved roots)
-  on **every request** — a symlink swapped after a scan, or a boundary
-  removed a second ago, is refused.
-- Logs mask your home directory to `~` and redact
-  token/cookie/session/CSRF-bearing fields; unexpected errors return an
-  opaque `internal-error` body with no stack or path.
-- No shell execution for user input, no telemetry, no external network
-  requests at runtime. Direct local filesystem actions require explicit
-  per-root permission grants in `permissions.json`, live preflight, exact
-  `planDigest` confirmation, and durable pre-mutation journaling.
-- Strict CSP (`default-src 'self'; img-src 'self' data:; form-action 'none'; …`)
-  and Markdown preview blocks all embedded images and unsafe link schemes.
+9 platforms share `$HOME/.agents/skills` (**Central Skills**), merged into a single scan root with per-platform observations. Add your own custom platforms declaratively in the UI or via `/api/v1/custom-platforms`; built-in ID collisions preserve your custom definition instead of overwriting it.
 
-See [SECURITY.md](SECURITY.md) for the threat model and how to report
-vulnerabilities.
+<details>
+<summary><b>View all 60 built-in platforms (54 coding · 6 lobster)</b></summary>
 
-## Troubleshooting
+<br />
 
-- **The scan found nothing.** The Platforms page lists every candidate path
-  per platform with its live status (`missing`, `exists-empty`,
-  `exists-with-skills`, …) — a missing directory is a status, not an error.
-  Project-local skills only appear after you add the project directory on
-  the Projects page.
-- **A skill shows an `external-symlink-target` warning.** A symlink points
-  outside your home directory, so its content is deliberately not read.
-  Approve the target directory under Settings → Approved extra roots, then
-  Rescan.
-- **No browser opened** (SSH, headless, or the launch failed). Restart with
-  `agent-skill-hub --no-open` and open the printed one-time link yourself.
-- **“Session required” after a while.** The server restarted or the session
-  expired; sessions are memory-only by design. Restart `agent-skill-hub`
-  for a fresh link.
-- **`permission-denied` on a root.** The app runs with your user's
-  permissions and never elevates; fix the directory permissions or leave it
-  — the rest of the scan is unaffected.
+| Platform | ID | Category | Global root candidates | Project patterns | Shared `.agents` |
+| --- | --- | --- | --- | --- | :---: |
+| Claude Code | `claude-code` | coding | `$HOME/.claude/skills` | `.claude/skills` |  |
+| Codex CLI | `codex` | coding | `$HOME/.agents/skills`, `$HOME/.codex/skills` | `.agents/skills`, `.codex/skills` | ✓ |
+| Cursor | `cursor` | coding | `$HOME/.cursor/skills` | `.cursor/skills` |  |
+| Antigravity | `antigravity` | coding | `$HOME/.agents/skills` | `.agents/skills` | ✓ |
+| Cline | `cline` | coding | `$HOME/.agents/skills` | `.agents/skills` | ✓ |
+| Deep Agents | `deep-agents` | coding | `$HOME/.agents/skills` | `.agents/skills` | ✓ |
+| Dexto | `dexto` | coding | `$HOME/.agents/skills` | `.agents/skills` | ✓ |
+| Firebender | `firebender` | coding | `$HOME/.agents/skills` | `.agents/skills` | ✓ |
+| Gemini CLI | `gemini-cli` | coding | `$HOME/.gemini/skills` | `.gemini/skills` |  |
+| Kimi Code CLI | `kimi-code-cli` | coding | `$HOME/.agents/skills` | `.agents/skills` | ✓ |
+| AiderDesk | `aider-desk` | coding | `$HOME/.aider-desk/skills` | `.aider-desk/skills` |  |
+| Trae | `trae` | coding | `$HOME/.trae/skills` | `.trae/skills` |  |
+| Factory Droid | `factory-droid` | coding | `$HOME/.factory/skills` | `.factory/skills` |  |
+| Junie | `junie` | coding | `$HOME/.junie/skills` | `.junie/skills` |  |
+| Qwen Code | `qwen` | coding | `$HOME/.qwen/skills` | `.qwen/skills` |  |
+| Trae CN | `trae-cn` | coding | `$HOME/.trae-cn/skills` | `.trae/skills`, `.trae-cn/skills` |  |
+| Windsurf | `windsurf` | coding | `$HOME/.codeium/windsurf/skills` | `.windsurf/skills` |  |
+| Qoder | `qoder` | coding | `$HOME/.qoder/skills` | `.qoder/skills` |  |
+| Augment | `augment` | coding | `$HOME/.augment/skills` | `.augment/skills` |  |
+| OpenCode | `opencode` | coding | `$HOME/.opencode/skills` | `.opencode/skills` |  |
+| Kilo Code | `kilocode` | coding | `$HOME/.kilocode/skills` | `.kilocode/skills` |  |
+| OB1 | `ob1` | coding | `$HOME/.ob1/skills` | `.ob1/skills` |  |
+| Amp | `amp` | coding | `$HOME/.amp/skills` | `.amp/skills` |  |
+| Kiro CLI | `kiro` | coding | `$HOME/.kiro/skills` | `.kiro/skills` |  |
+| CodeBuddy | `codebuddy` | coding | `$HOME/.codebuddy/skills` | `.codebuddy/skills` |  |
+| IBM Bob | `bob` | coding | `$HOME/.bob/skills` | `.bob/skills` |  |
+| CodeArts Agent | `codearts-agent` | coding | `$HOME/.codeartsdoer/skills` | `.codeartsdoer/skills` |  |
+| Codemaker | `codemaker` | coding | `$HOME/.codemaker/skills` | `.codemaker/skills` |  |
+| Code Studio | `codestudio` | coding | `$HOME/.codestudio/skills` | `.codestudio/skills` |  |
+| Command Code | `command-code` | coding | `$HOME/.commandcode/skills` | `.commandcode/skills` |  |
+| Continue | `continue` | coding | `$HOME/.continue/skills` | `.continue/skills` |  |
+| Cortex Code | `cortex` | coding | `$HOME/.snowflake/cortex/skills` | `.cortex/skills` |  |
+| Crush | `crush` | coding | `$HOME/.config/crush/skills` | `.crush/skills` |  |
+| Devin for Terminal | `devin` | coding | `$HOME/.config/devin/skills` | `.devin/skills` |  |
+| ForgeCode | `forgecode` | coding | `$HOME/.forge/skills` | `.forge/skills` |  |
+| Goose | `goose` | coding | `$HOME/.config/goose/skills` | `.goose/skills` |  |
+| iFlow CLI | `iflow-cli` | coding | `$HOME/.iflow/skills` | `.iflow/skills` |  |
+| Kode | `kode` | coding | `$HOME/.kode/skills` | `.kode/skills` |  |
+| MCPJam | `mcpjam` | coding | `$HOME/.mcpjam/skills` | `.mcpjam/skills` |  |
+| Mistral Vibe | `mistral-vibe` | coding | `$HOME/.vibe/skills` | `.vibe/skills` |  |
+| Mux | `mux` | coding | `$HOME/.mux/skills` | `.mux/skills` |  |
+| OpenHands | `openhands` | coding | `$HOME/.openhands/skills` | `.openhands/skills` |  |
+| Pi | `pi` | coding | `$HOME/.pi/agent/skills` | `.pi/skills` |  |
+| Rovo Dev | `rovodev` | coding | `$HOME/.rovodev/skills` | `.rovodev/skills` |  |
+| Roo Code | `roo` | coding | `$HOME/.roo/skills` | `.roo/skills` |  |
+| Tabnine CLI | `tabnine-cli` | coding | `$HOME/.tabnine/agent/skills` | `.tabnine/agent/skills` |  |
+| Zencoder | `zencoder` | coding | `$HOME/.zencoder/skills` | `.zencoder/skills` |  |
+| Neovate | `neovate` | coding | `$HOME/.neovate/skills` | `.neovate/skills` |  |
+| Pochi | `pochi` | coding | `$HOME/.pochi/skills` | `.pochi/skills` |  |
+| AdaL | `adal` | coding | `$HOME/.adal/skills` | `.adal/skills` |  |
+| GitHub Copilot | `copilot` | coding | `$HOME/.copilot/skills` | `.copilot/skills` |  |
+| Warp | `warp` | coding | `$HOME/.agents/skills` | `.agents/skills` | ✓ |
+| Aider | `aider` | coding | `$HOME/.aider/skills` | `.aider/skills` |  |
+| Grok Build | `grok` | coding | `$HOME/.grok/skills`, `$HOME/.agents/skills` | `.grok/skills`, `.agents/skills`, `.cursor/skills` | ✓ |
+| Hermes | `hermes` | lobster | `$HOME/.hermes/skills` | `.hermes/skills` |  |
+| OpenClaw | `openclaw` | lobster | `$HOME/.openclaw/skills` | `skills`, `.openclaw/skills` |  |
+| QClaw | `qclaw` | lobster | `$HOME/.qclaw/skills` | `.qclaw/skills` |  |
+| EasyClaw | `easyclaw` | lobster | `$HOME/.easyclaw/skills` | `.easyclaw/skills` |  |
+| AutoClaw | `autoclaw` | lobster | `$HOME/.openclaw-autoclaw/skills` | `.openclaw-autoclaw/skills` |  |
+| WorkBuddy | `workbuddy` | lobster | `$HOME/.workbuddy/skills-marketplace/skills` | `.workbuddy/skills-marketplace/skills` |  |
+
+</details>
+
+---
+
+## CLI Cheat Sheet
+
+| Task | Command |
+| --- | --- |
+| Start Web UI | `agent-skill-hub` *(flags: `--port <n>`, `--no-open`, `--watch`, `--home <dir>`)* |
+| Headless scan | `agent-skill-hub scan [--home <dir>]` |
+| List operation grants | `agent-skill-hub permissions list [--home <dir>]` |
+| Grant permissions | `agent-skill-hub permissions grant --root <dir> --permission archive-owned --confirm` |
+| Revoke a grant | `agent-skill-hub permissions revoke <grant-id> --confirm` |
+| Create action plan (dry-run) | `agent-skill-hub plan --kind archive --instance <id> --out plan.json` |
+| Apply confirmed plan | `agent-skill-hub apply --plan plan.json --digest <planDigest> --confirm` |
+| Roll back an operation | `agent-skill-hub rollback <operation-id> --confirm` |
+| Inspect / recover journal | `agent-skill-hub journal [--recover] [--quarantine <file> --confirm]` |
+
+---
+
+## Security Model
+
+- **Loopback-only & origin-locked:** binds exclusively to `127.0.0.1`, validates loopback `Host`, enforces an exact-origin allowlist (other localhost ports rejected, CORS disabled).
+- **Session & CSRF:** single-use bootstrap token in the URL fragment → `HttpOnly; SameSite=Strict` in-memory cookie; every non-GET request requires `X-Agent-Skill-Hub-CSRF` (constant-time compare) + `application/json`.
+- **Boundary enforcement:** content reads re-verify stored lexical path, live `realpath`, repointing checks, and open-descriptor `(dev, ino)` identity on every request; `SKILL.md` symlinks escaping boundaries are blocked in both the scanner and HTTP routes.
+- **Explicit write authority:** filesystem roots, `$HOME`, and ancestors of `$HOME` cannot receive export or mutation grants; protected sources (`plugin-managed`, `vendor-managed`, `system-builtin`) stay non-mutable.
+- **Browser & log hardening:** strict CSP (`default-src 'self'; img-src 'self' data:; form-action 'none'; …`), inert Markdown preview (images blocked, safe link schemes only), home path `~` masking, secret redaction, and opaque 500 error bodies.
+- **Offline & private:** zero telemetry, zero crash uploads, zero external runtime network requests.
+
+See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability reporting process.
+
+---
+
+## Where Your Data Lives
+
+Everything stays under `$HOME/.agent-skill-hub/`:
+
+| Path | Contents |
+| --- | --- |
+| `config.json` | approved project roots |
+| `approved-roots.json` | approved extra scan/read roots |
+| `platforms.custom.json` | your custom platforms |
+| `permissions.json` | explicit per-directory operation grants (`0600`) |
+| `journal/records/` | durable operation journal records (`0600`) |
+| `archive/` | reversible archives and link backups |
+| `locks/` | cross-process advisory lock files |
+| `snapshots/` | current scan snapshot + bounded history |
+| `cache/` | `SKILL.md` parse/hash cache (safe to delete) |
+| `prompt-history.json` | optional metadata-only prompt history (opt-in) |
+
+**Uninstall / reset:** `npm uninstall -g agent-skill-hub` and delete `$HOME/.agent-skill-hub/`.
+
+---
+
+## API Overview (v1)
+
+All endpoints below except `/api/v1/health` and `/api/v1/session/exchange` require the local session cookie; mutations also require `X-Agent-Skill-Hub-CSRF`.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/v1/health` | liveness probe (no session required) |
+| `POST` / `GET` | `/api/v1/session/exchange`, `/api/v1/session` | one-time bootstrap exchange & CSRF recovery |
+| `GET` | `/api/v1/platforms`, `/api/v1/platforms/:id` | 60 platforms, shared roots, evidence, collisions |
+| `POST` / `PATCH` / `DELETE` | `/api/v1/custom-platforms…` | manage custom platforms |
+| `GET` / `POST` / `DELETE` | `/api/v1/projects…`, `/api/v1/approved-roots…` | manage approved boundaries |
+| `GET` / `POST` / `DELETE` | `/api/v1/permissions`, `/api/v1/permissions/grants…` | list, grant (`confirm: true`), and revoke grants |
+| `POST` / `GET` | `/api/v1/scans`, `/api/v1/skill-variants`, `/api/v1/instances` | run scans & browse inventory |
+| `GET` | `/api/v1/problems`, `/api/v1/changes` | `H001–H015` diagnostics & snapshot diffs |
+| `POST` | `/api/v1/prompts/preview` | impact analysis & deterministic agent prompt |
+| `POST` / `GET` | `/api/v1/operations/plan`, `/apply`, `/:id/rollback`, `/journal`, `/recover`, `/journal/quarantine` | journaled local operations & recovery |
+
+---
 
 ## Development
 
-Requires pnpm ≥ 10.
+Requires **pnpm ≥ 10** and **Node.js ≥ 22**.
 
 ```bash
 pnpm install
-pnpm dev        # Fastify API on 127.0.0.1:4317 + Vite UI on 127.0.0.1:5173
+pnpm dev              # Fastify API (127.0.0.1:4317) + Vite UI (127.0.0.1:5173)
 ```
 
-The dev API prints its own one-time session link pointing at the Vite origin
-(<http://127.0.0.1:5173>) on every restart; open that link, not the bare
-origin. Vite proxies `/api` to the local API so the browser talks to one
-local origin.
-
-If port 4317 is taken (it is also the default OTLP gRPC port), set
-`AGENT_SKILL_HUB_API_PORT=<free port>` — both the dev API and the Vite proxy
-follow it.
-
-### Quality gates
+If port `4317` is occupied, set `AGENT_SKILL_HUB_API_PORT=<free-port>`.
 
 ```bash
-pnpm lint
-pnpm typecheck
-pnpm test
-pnpm build
-pnpm verify:registry               # standalone builtin-registry sanity check
-pnpm audit --prod --audit-level high
-pnpm smoke:package                 # npm pack allowlist + clean npx install/run smoke
+pnpm typecheck                        # node, web, and test tsconfigs
+pnpm lint                             # ESLint
+pnpm verify:registry                  # built-in platform registry invariants
+pnpm test                             # unit, integration, recovery & web tests
+pnpm build                            # Vite UI + Node build
+pnpm audit --prod --audit-level high  # production dependency audit
+pnpm smoke:package                    # tarball allowlist + clean npx smoke test
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for fixture safety rules and the
-security-change checklist.
+---
 
-## API (v1, main surfaces)
+## Documentation
 
-All routes below require the local session; state-changing routes also
-require the CSRF header.
-
-| Method            | Path                                   | Purpose                                 |
-| ----------------- | -------------------------------------- | --------------------------------------- |
-| GET               | `/api/v1/health`                       | liveness (no session required)          |
-| POST              | `/api/v1/session/exchange`             | one-time bootstrap → session cookie     |
-| GET               | `/api/v1/session`                      | session status + CSRF token             |
-| GET               | `/api/v1/platforms`                    | all platforms + deduplicated scan roots |
-| POST/PATCH/DELETE | `/api/v1/custom-platforms…`            | manage custom platforms                 |
-| GET/POST/DELETE   | `/api/v1/projects…`                    | manage approved project roots           |
-| GET/POST/DELETE   | `/api/v1/approved-roots…`              | manage approved extra roots             |
-| POST              | `/api/v1/scans`                        | run and persist a scan                  |
-| GET               | `/api/v1/skill-variants`, `/instances` | inventory                               |
-| GET               | `/api/v1/problems`, `/changes`         | diagnostics and snapshot diffs          |
-| POST              | `/api/v1/prompts/preview`              | calculate impact and generate a prompt  |
-| GET               | `/api/v1/permissions`                  | list operation grants & policy version  |
-| POST              | `/api/v1/permissions/grants`           | create confirmed per-directory grant    |
-| DELETE            | `/api/v1/permissions/grants/:grantId`  | revoke an existing permission grant     |
-| POST              | `/api/v1/operations/plan`              | build an immutable dry-run/action plan  |
-| POST              | `/api/v1/operations/apply`             | apply a confirmed plan with digest      |
-| POST              | `/api/v1/operations/:id/rollback`      | roll back (requires `confirm: true`)    |
-| GET               | `/api/v1/operations/journal`           | inspect journal health and records      |
-| POST              | `/api/v1/operations/recover`           | reconcile pending journal operations    |
-| POST              | `/api/v1/operations/journal/quarantine` | explicitly quarantine a corrupt record |
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module boundaries, identity/digest design, Phase 6 & 7A/7B architecture
+- [SECURITY.md](SECURITY.md) — threat model, security invariants, disclosure policy
+- [docs/DEVELOPMENT_PLAN.md](docs/DEVELOPMENT_PLAN.md) — current status and roadmap (Phases 8–11: Catalog, Adapters, Profiles, Remote Sync)
+- [CHANGELOG.md](CHANGELOG.md) — release history
+- [CONTRIBUTING.md](CONTRIBUTING.md) — fixture safety and security-change checklist
+- [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) — npm publish verification gates
+- [docs/VERIFICATION.md](docs/VERIFICATION.md) — recorded exit-criteria runs
 
 ## License
 
-[Apache-2.0](LICENSE). Registry data is derived from
-[skills-manage](https://github.com/iamzhihuix/skills-manage) — see
-[NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[Apache-2.0](LICENSE). Built-in registry metadata is derived from [skills-manage](https://github.com/iamzhihuix/skills-manage) — see [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

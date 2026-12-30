@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-label="Agent Skill Hub — Local-first inventory and safe management for Agent Skills">
+  <defs>
+    <linearGradient id="bg-dark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#09090b"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#17172b"/>
+    </linearGradient>
+    <radialGradient id="glow-a-dark" cx="0.16" cy="0.22" r="0.58">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-b-dark" cx="0.86" cy="0.72" r="0.5">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent-dark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#4338ca"/>
+    </linearGradient>
+    <pattern id="dots-dark" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.1" fill="#334155" opacity="0.55"/>
+    </pattern>
+    <filter id="glow-core" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="0" stdDeviation="16" flood-color="#6366f1" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.75" y="0.75" width="1278.5" height="318.5" rx="20" fill="url(#bg-dark)" stroke="#27272a" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1278" height="318" rx="20" fill="url(#dots-dark)" opacity="0.65"/>
+  <rect x="1" y="1" width="1278" height="318" rx="20" fill="url(#glow-a-dark)"/>
+  <rect x="1" y="1" width="1278" height="318" rx="20" fill="url(#glow-b-dark)"/>
+
+  <!-- Right-side architectural skill hub diagram -->
+  <g transform="translate(970,160)">
+    <circle cx="0" cy="0" r="118" fill="none" stroke="#6366f1" stroke-width="1" stroke-dasharray="4 6" opacity="0.45"/>
+    <circle cx="0" cy="0" r="76" fill="none" stroke="#334155" stroke-width="1" opacity="0.7"/>
+
+    <g stroke="#64748b" stroke-width="1.5" stroke-opacity="0.6">
+      <line x1="0" y1="0" x2="-96" y2="-68"/>
+      <line x1="0" y1="0" x2="92" y2="-74"/>
+      <line x1="0" y1="0" x2="112" y2="12"/>
+      <line x1="0" y1="0" x2="72" y2="88"/>
+      <line x1="0" y1="0" x2="-66" y2="92"/>
+      <line x1="0" y1="0" x2="-114" y2="18"/>
+    </g>
+
+    <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" font-weight="600" text-anchor="middle">
+      <rect x="-140" y="-84" width="88" height="28" rx="14" fill="#18181b" stroke="#3f3f46"/>
+      <circle cx="-126" cy="-70" r="3.5" fill="#818cf8"/>
+      <text x="-90" y="-66" fill="#e4e4e7">Claude</text>
+
+      <rect x="48" y="-90" width="88" height="28" rx="14" fill="#18181b" stroke="#3f3f46"/>
+      <circle cx="62" cy="-76" r="3.5" fill="#34d399"/>
+      <text x="98" y="-72" fill="#e4e4e7">Codex</text>
+
+      <rect x="68" y="-2" width="84" height="28" rx="14" fill="#18181b" stroke="#3f3f46"/>
+      <circle cx="82" cy="12" r="3.5" fill="#f4f4f5"/>
+      <text x="116" y="16" fill="#e4e4e7">Grok</text>
+
+      <rect x="28" y="74" width="90" height="28" rx="14" fill="#18181b" stroke="#3f3f46"/>
+      <circle cx="42" cy="88" r="3.5" fill="#fbbf24"/>
+      <text x="79" y="92" fill="#e4e4e7">Hermes</text>
+
+      <rect x="-112" y="78" width="90" height="28" rx="14" fill="#18181b" stroke="#3f3f46"/>
+      <circle cx="-98" cy="92" r="3.5" fill="#38bdf8"/>
+      <text x="-61" y="96" fill="#e4e4e7">Cursor</text>
+
+      <rect x="-160" y="4" width="90" height="28" rx="14" fill="#18181b" stroke="#3f3f46"/>
+      <circle cx="-146" cy="18" r="3.5" fill="#a78bfa"/>
+      <text x="-109" y="22" fill="#e4e4e7">Gemini</text>
+    </g>
+
+    <g filter="url(#glow-core)">
+      <polygon points="0,-44 38,-22 38,22 0,44 -38,22 -38,-22" fill="url(#accent-dark)" stroke="#a5b4fc" stroke-opacity="0.4" stroke-width="1"/>
+      <polygon points="0,-36 31,-18 31,18 0,36 -31,18 -31,-18" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.2"/>
+      <path d="M-13,-9 L13,-9 M-13,-1 L4,-1 M-13,7 L-2,7" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" opacity="0.94"/>
+      <circle cx="11" cy="10" r="10" fill="#10b981" stroke="#09090b" stroke-width="2"/>
+      <path d="M7,10 L10,13 L15,7.5" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </g>
+
+  <!-- Left-side brand & copy -->
+  <g transform="translate(76, 68)">
+    <rect x="0" y="0" width="234" height="28" rx="14" fill="#1e1b4b" stroke="#4338ca"/>
+    <circle cx="15" cy="14" r="4" fill="#34d399"/>
+    <text x="27" y="18.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#c7d2fe" letter-spacing="0.6">LOCALHOST · OFFLINE-FIRST</text>
+
+    <text x="0" y="90" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="56" font-weight="800" fill="#fafafa" letter-spacing="-1.6">Agent Skill Hub</text>
+
+    <text x="2" y="128" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="19" font-weight="400" fill="#a1a1aa">
+      Inventory, verify, and safely manage every <tspan font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="17" fill="#a5b4fc" font-weight="600">SKILL.md</tspan> across 60 platforms.
+    </text>
+
+    <g transform="translate(0, 158)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">
+      <rect x="0" y="0" width="128" height="28" rx="6" fill="#18181b" stroke="#3f3f46"/>
+      <text x="64" y="18" text-anchor="middle" fill="#e4e4e7">SHA-256 Digest</text>
+
+      <rect x="138" y="0" width="128" height="28" rx="6" fill="#18181b" stroke="#3f3f46"/>
+      <text x="202" y="18" text-anchor="middle" fill="#e4e4e7">Fail-Closed FS</text>
+
+      <rect x="276" y="0" width="144" height="28" rx="6" fill="#18181b" stroke="#3f3f46"/>
+      <text x="348" y="18" text-anchor="middle" fill="#e4e4e7">Journal &amp; Rollback</text>
+
+      <rect x="430" y="0" width="128" height="28" rx="6" fill="#18181b" stroke="#3f3f46"/>
+      <text x="494" y="18" text-anchor="middle" fill="#e4e4e7">Zero Telemetry</text>
+    </g>
+  </g>
+</svg>

@@ -444,10 +444,10 @@ export function SettingsPage() {
         </h3>
         <p className="mt-1 max-w-3xl text-[13px] text-zinc-600">
           Directories outside your home and projects that this app may scan and read — for example
-          a shared skills directory that platform roots link into. Approving a root is the only
-          place a raw path is accepted; content reads still re-check this boundary on every
-          request. Removing a root blocks reads immediately and drops its skills on the next
-          rescan.
+          a shared skills directory that platform roots link into. Approving a root is one of the
+          deliberate places where a raw path is accepted (alongside projects and operation grants);
+          content reads still re-check this boundary on every request. Removing a root blocks reads
+          immediately and drops its skills on the next rescan.
         </p>
 
         <form

@@ -93,9 +93,10 @@ memory, by design.
   grants, crash-recoverable transaction journal, immutable `OperationPlan`,
   live `preflightPlan`, and safe `archive`, `unlink-symlink`,
   `remove-broken-symlink`, `restore`, `rollback`, and `recover` via both
-  `/api/v1/operations/*` and CLI (`plan`, `apply`, `rollback`, `journal`).
-  Grant management UI/CLI is not yet added, so mutations stay fail-closed
-  until grants exist in `$HOME/.agent-skill-hub/permissions.json`.
+  `/api/v1/operations/*` and CLI (`plan`, `apply`, `rollback --confirm`,
+  `journal`). Manage per-directory grants in Settings → Operation grants, via
+  `/api/v1/permissions/*`, or via CLI (`permissions list`,
+  `permissions grant --confirm`, `permissions revoke --confirm`).
 
 ## Where your data lives
 
@@ -217,9 +218,12 @@ require the CSRF header.
 | GET               | `/api/v1/skill-variants`, `/instances` | inventory                               |
 | GET               | `/api/v1/problems`, `/changes`         | diagnostics and snapshot diffs          |
 | POST              | `/api/v1/prompts/preview`              | calculate impact and generate a prompt  |
+| GET               | `/api/v1/permissions`                  | list operation grants & policy version  |
+| POST              | `/api/v1/permissions/grants`           | create confirmed per-directory grant    |
+| DELETE            | `/api/v1/permissions/grants/:grantId`  | revoke an existing permission grant     |
 | POST              | `/api/v1/operations/plan`              | build an immutable dry-run/action plan  |
 | POST              | `/api/v1/operations/apply`             | apply a confirmed plan with digest      |
-| POST              | `/api/v1/operations/:id/rollback`      | roll back a committed/blocked operation |
+| POST              | `/api/v1/operations/:id/rollback`      | roll back (requires `confirm: true`)    |
 | GET               | `/api/v1/operations/journal`           | inspect journal health and records      |
 | POST              | `/api/v1/operations/recover`           | reconcile pending journal operations    |
 | POST              | `/api/v1/operations/journal/quarantine` | explicitly quarantine a corrupt record |

@@ -229,7 +229,7 @@ export class OperationService {
     const projectRecords = projects.list();
     const approvedRecords = approvedRoots.list();
     const { policy, recoveredFromCorruption } = await permissions.load();
-    if (recoveredFromCorruption) {
+    if (recoveredFromCorruption && !this.permissionsRecovered) {
       // Not only in the next plan: an apply or rollback can be what notices it.
       process.emitWarning(PERMISSIONS_RECOVERED);
     }

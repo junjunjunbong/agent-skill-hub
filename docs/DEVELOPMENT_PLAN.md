@@ -18,17 +18,20 @@ Recorded exit-criteria runs per phase: [VERIFICATION.md](VERIFICATION.md).
 - **Phase 7A & 7B foundation (`feat/phase7-foundation`, local)**: Correctness
   and security hardening (`treeDigest`, reverse symlink dependency index,
   ownership/permissions model, 60-platform registry with Grok Build and
-  collision safety, atomic/locked storage, CSP + Markdown image block) plus
-  the journaled local operations engine (`archive`, `unlink-symlink`,
-  `remove-broken-symlink`, `restore`, `rollback`, `recover`) via both HTTP API
-  and CLI. Two independent cross-reviews (CR1, CR2) were executed and all
-  findings were resolved and verified.
+  collision safety, atomic/locked storage, CSP + Markdown image block),
+  production dependency security upgrades (0 known prod audit advisories),
+  permission grant management (store + `/api/v1/permissions` + CLI
+  `permissions list|grant|revoke` + Settings UI), consistent rollback
+  confirmation (`confirm: true` / `--confirm`), and the journaled local
+  operations engine (`archive`, `unlink-symlink`, `remove-broken-symlink`,
+  `restore`, `rollback`, `recover`) via both HTTP API and CLI. Two independent
+  cross-reviews (CR1, CR2) were executed and all findings were resolved and
+  verified.
 - **Next steps (not yet started)**:
-  1. Permission grant management UI/CLI and rollback confirmation flag.
-  2. Phase 8 managed catalog (`skillId`, immutable revisions, SQLite state,
+  1. Phase 8 managed catalog (`skillId`, immutable revisions, SQLite state,
      drift tracking).
-  3. Phase 9 verified platform adapters (`codex`, `claude-code`, `grok`,
+  2. Phase 9 verified platform adapters (`codex`, `claude-code`, `grok`,
      `hermes` tested against real installed clients).
-  4. Phase 10 profiles & idempotent reconciliation.
-  5. Phase 11 remote device sync (transport-abstracted private Git or E2EE
+  3. Phase 10 profiles & idempotent reconciliation.
+  4. Phase 11 remote device sync (transport-abstracted private Git or E2EE
      backend, device signing keys, 3-way conflict resolution, tombstones).

@@ -347,8 +347,11 @@ src/
   `planDigest`-bound `OperationPlan`, live `preflightPlan`, injectable
   `OperationFs` executor (`archive`, `unlink-symlink`,
   `remove-broken-symlink`, `restore`, `rollback`, `recover`), shared
-  `OperationService`, `/api/v1/operations/*` routes, and CLI `plan`,
-  `apply`, `rollback`, `journal` commands.
+  `OperationService`, `/api/v1/operations/*` routes (including `confirm: true`
+  on rollback), `/api/v1/permissions/*` grant routes + Settings **Operation
+  grants** UI (cross-process locked `PermissionPolicyStore` with sticky
+  corruption notice), and CLI `permissions list|grant|revoke`, `plan`,
+  `apply`, `rollback --confirm`, `journal` commands.
 
 ## Testing
 

@@ -381,6 +381,7 @@ function checkedPermissions(requested: readonly OperationPermission[]): Operatio
  */
 export class PermissionPolicyStore {
   private readonly serialize = createSerialQueue();
+  private lastRecoveredFromCorruption = false;
 
   constructor(
     private readonly filePath: string,
@@ -392,10 +393,17 @@ export class PermissionPolicyStore {
     try {
       raw = await fs.readFile(this.filePath, "utf8");
     } catch {
-      return { policy: structuredClone(DEFAULT_PERMISSION_POLICY), recoveredFromCorruption: false };
+      return {
+        policy: structuredClone(DEFAULT_PERMISSION_POLICY),
+        recoveredFromCorruption: this.lastRecoveredFromCorruption,
+      };
     }
     const policy = parsePolicy(raw);
-    return policy === null ? this.recoverCorruptFile() : { policy, recoveredFromCorruption: false };
+    if (policy !== null) {
+      this.lastRecoveredFromCorruption = false;
+      return { policy, recoveredFromCorruption: false };
+    }
+    return this.recoverCorruptFile();
   }
 
   async save(policy: PermissionPolicy): Promise<void> {
@@ -403,6 +411,7 @@ export class PermissionPolicyStore {
     const body = `${JSON.stringify(payload, null, 2)}\n`;
     // Owner-only and exclusive: this file decides what may be changed on disk.
     await writeFileAtomic(this.filePath, body, { mode: 0o600 });
+    this.lastRecoveredFromCorruption = false;
   }
 
   /**
@@ -558,9 +567,11 @@ export class PermissionPolicyStore {
           return { policy, recoveredFromCorruption: false };
         }
         await backupCorruptFile(this.filePath);
+        this.lastRecoveredFromCorruption = true;
         return lost;
       });
     } catch {
+      this.lastRecoveredFromCorruption = true;
       return lost;
     }
   }

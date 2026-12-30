@@ -83,6 +83,12 @@ Captured directly from a clean production build against an isolated demo home (`
       <p align="center"><sub><b>Settings → Operation grants</b> — explicit per-directory grants (all unchecked by default), confirmation gate, live status, and one-click revoke.</sub></p>
     </td>
   </tr>
+  <tr>
+    <td colspan="2" valign="top" align="center">
+      <img src="docs/assets/library.png" alt="Managed Catalog Library" width="82%" />
+      <p align="center"><sub><b>Library (Phase 8)</b> — SQLite-backed Managed Catalog showing immutable SHA-256 revisions, risk flags (<code>scripts</code>, <code>hooks</code>, <code>mcp</code>), lifecycle states (<code>active</code> / <code>retired</code>), and live drift checks (<code>current</code> vs <code>drifted</code>).</sub></p>
+    </td>
+  </tr>
 </table>
 
 ---

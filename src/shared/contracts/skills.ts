@@ -11,6 +11,43 @@ import type { HealthIssueCode, HealthRuleId } from "../health-rules.js";
 /** Where an instance lives (plan §7.3). */
 export type SkillScope = "global" | "project" | "plugin" | "custom";
 
+/** Who owns or manages a skill installation (Phase 7A/8). */
+export type SkillOwnershipKind =
+  | "hub-managed"
+  | "local-unmanaged"
+  | "external-repository"
+  | "vendor-managed"
+  | "plugin-managed"
+  | "system-builtin"
+  | "unknown";
+
+/** Effective local write authority derived from mode + ownership. */
+export type WriteAuthority = "writable" | "read-only" | "protected";
+
+/** One regular file entry inside a canonical package content manifest. */
+export interface TreeDigestManifestEntry {
+  /** Posix relative path inside the skill directory. */
+  path: string;
+  type: "file";
+  sizeBytes: number;
+  /** SHA-256 hex digest of the raw file bytes. */
+  digest: string;
+  /** Whether the file has executable semantics (best-effort on win32). */
+  executable: boolean;
+}
+
+/** Complete, versioned package-content digest suitable for verification and sync. */
+export interface TreeDigestResult {
+  formatVersion: 1;
+  algorithm: "sha256";
+  /** SHA-256 hex over deterministic JSON serialization of sorted entries (null when incomplete). */
+  digest: string | null;
+  entries: TreeDigestManifestEntry[];
+  /** True iff every file in the package was hashed with no truncation, skip, or error. */
+  complete: boolean;
+  incompleteReasons: string[];
+}
+
 /** How the instance directory exists on disk (plan §7.3). */
 export type InstanceLinkType = "directory" | "symlink" | "junction" | "file" | "unknown";
 
@@ -68,6 +105,10 @@ export interface SkillVariantDto {
    * excludes mtime so identical copies collapse into one variant (plan §17
    * Phase 2 exit criteria); mtime only drives the hash cache. */
   manifestHash: string;
+  /** Full canonical package-content digest when computed (Phase 7A); null if incomplete/uncomputed. */
+  treeDigest?: string | null;
+  /** True iff every regular file in the package was hashed with no truncation, skip, or error. */
+  contentComplete?: boolean;
   name: string;
   description: string | null;
   /** All frontmatter fields preserved as a raw map (plan §9.4). */
@@ -91,6 +132,16 @@ export interface SkillInstanceDto {
   linkType: InstanceLinkType;
   symlinkTarget: string | null;
   readOnly: boolean;
+  /** Classified management ownership (Phase 7A). */
+  ownership?: SkillOwnershipKind;
+  /** Derived write authority (writable vs read-only vs protected). */
+  writeAuthority?: WriteAuthority;
+  /** Explicit reasons explaining read-only/protected classification. */
+  readOnlyReasons?: string[];
+  /** Full canonical package-content digest for this instance (null if incomplete/uncomputed). */
+  treeDigest?: string | null;
+  /** True iff every regular file in this instance was hashed completely. */
+  contentComplete?: boolean;
   projectId: string | null;
   /** The scan root this instance was discovered under. */
   sourceRootId: string;
@@ -114,5 +165,9 @@ export interface PlatformObservationDto {
   sourceKind: ObservationSourceKind;
   effectiveScope: "global" | "project";
   readOnly: boolean;
+  /** Ownership classification seen via this observation route. */
+  ownership?: SkillOwnershipKind;
+  /** Original lexical root path preserving access route across real-path merges. */
+  rootLexicalPath?: string;
   detectedAt: string;
 }

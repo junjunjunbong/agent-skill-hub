@@ -1,4 +1,5 @@
 import { collectProblems } from "../health/problems.js";
+import { recordedTreeDigest } from "../identity/tree-digest.js";
 import type {
   DiffInstanceRefDto,
   LinkChangeDto,
@@ -62,6 +63,47 @@ function projectInstances(snapshot: ScanSnapshot): Map<string, DiffInstanceRefDt
   );
 }
 
+type RecordedDigest = ReturnType<typeof recordedTreeDigest>;
+
+/**
+ * What two digest records say about the content, or null when they cannot
+ * tell. A package that gains or loses its verified status did change, e.g. by
+ * an internal symlink the file listing ignores. A side without any record
+ * (v0.3.0 snapshots, fast scans) proves nothing either way.
+ */
+function digestsDiffer(before: RecordedDigest, after: RecordedDigest): boolean | null {
+  if (before === undefined || after === undefined || (before === null && after === null)) {
+    return null;
+  }
+  return before !== after;
+}
+
+/**
+ * The digest records settle the question where they can; otherwise the scan
+ * metadata decides, so an unverifiable package still surfaces its changes.
+ */
+function filesChanged(
+  beforeInstance: SkillInstanceDto,
+  afterInstance: SkillInstanceDto,
+  beforeVariant: SkillVariantDto | undefined,
+  afterVariant: SkillVariantDto | undefined,
+): boolean {
+  const differ = digestsDiffer(
+    recordedTreeDigest(beforeVariant, beforeInstance),
+    recordedTreeDigest(afterVariant, afterInstance),
+  );
+  if (differ !== null) {
+    return differ;
+  }
+  return (
+    beforeVariant?.manifestHash !== afterVariant?.manifestHash ||
+    beforeInstance.modifiedAt !== afterInstance.modifiedAt ||
+    beforeInstance.sizeBytes !== afterInstance.sizeBytes ||
+    beforeInstance.fileCount !== afterInstance.fileCount ||
+    beforeInstance.treeTruncated !== afterInstance.treeTruncated
+  );
+}
+
 function modifiedFields(
   beforeInstance: SkillInstanceDto,
   afterInstance: SkillInstanceDto,
@@ -72,13 +114,7 @@ function modifiedFields(
   if (beforeVariant?.skillMdHash !== afterVariant?.skillMdHash) {
     fields.push("skill-md");
   }
-  if (
-    beforeVariant?.manifestHash !== afterVariant?.manifestHash ||
-    beforeInstance.modifiedAt !== afterInstance.modifiedAt ||
-    beforeInstance.sizeBytes !== afterInstance.sizeBytes ||
-    beforeInstance.fileCount !== afterInstance.fileCount ||
-    beforeInstance.treeTruncated !== afterInstance.treeTruncated
-  ) {
+  if (filesChanged(beforeInstance, afterInstance, beforeVariant, afterVariant)) {
     fields.push("files");
   }
   if (
@@ -109,6 +145,7 @@ function modifiedFields(
 function takeExactMoves(
   removed: Map<string, DiffInstanceRefDto>,
   added: Map<string, DiffInstanceRefDto>,
+  isExactContent: (before: DiffInstanceRefDto, after: DiffInstanceRefDto) => boolean,
 ): MovedInstanceDto[] {
   const oldByVariant = new Map<string, DiffInstanceRefDto[]>();
   const newByVariant = new Map<string, DiffInstanceRefDto[]>();
@@ -137,6 +174,11 @@ function takeExactMoves(
     if (before === undefined || after === undefined) {
       continue;
     }
+    // Sharing a variant id only means sharing the fast fingerprint. Pairs that
+    // fail the content check stay available to the medium-confidence estimate.
+    if (!isExactContent(before, after)) {
+      continue;
+    }
     removed.delete(before.id);
     added.delete(after.id);
     moved.push({ before, after, confidence: "high", contentModified: false });
@@ -147,6 +189,7 @@ function takeExactMoves(
 function takeUniqueGroupMoves(
   removed: Map<string, DiffInstanceRefDto>,
   added: Map<string, DiffInstanceRefDto>,
+  isContentModified: (before: DiffInstanceRefDto, after: DiffInstanceRefDto) => boolean,
 ): MovedInstanceDto[] {
   const oldByGroup = new Map<string, DiffInstanceRefDto[]>();
   const newByGroup = new Map<string, DiffInstanceRefDto[]>();
@@ -177,7 +220,12 @@ function takeUniqueGroupMoves(
     }
     removed.delete(before.id);
     added.delete(after.id);
-    moved.push({ before, after, confidence: "medium", contentModified: true });
+    moved.push({
+      before,
+      after,
+      confidence: "medium",
+      contentModified: isContentModified(before, after),
+    });
   }
   return moved;
 }
@@ -324,11 +372,34 @@ export function diffSnapshots(
     }
   }
 
+  const digestBefore = (ref: DiffInstanceRefDto): RecordedDigest =>
+    recordedTreeDigest(beforeVariants.get(ref.variantId), beforeInstances.get(ref.id));
+  const digestAfter = (ref: DiffInstanceRefDto): RecordedDigest =>
+    recordedTreeDigest(afterVariants.get(ref.variantId), afterInstances.get(ref.id));
+
+  const isExactContent = (beforeRef: DiffInstanceRefDto, afterRef: DiffInstanceRefDto): boolean => {
+    const beforeDigest = digestBefore(beforeRef);
+    const afterDigest = digestAfter(afterRef);
+    // Neither side ever recorded a digest: keep the v0.3.0 variant-id semantics.
+    if (beforeDigest === undefined && afterDigest === undefined) {
+      return true;
+    }
+    return typeof beforeDigest === "string" && beforeDigest === afterDigest;
+  };
+  // Unverified content keeps a move at medium confidence, but only an actual
+  // difference may be reported as a modification.
+  const isContentModified = (
+    beforeRef: DiffInstanceRefDto,
+    afterRef: DiffInstanceRefDto,
+  ): boolean =>
+    digestsDiffer(digestBefore(beforeRef), digestAfter(afterRef)) ??
+    beforeRef.variantId !== afterRef.variantId;
+
   const removedCandidates = new Map([...beforeRefs].filter(([id]) => !afterRefs.has(id)));
   const addedCandidates = new Map([...afterRefs].filter(([id]) => !beforeRefs.has(id)));
   const moved = [
-    ...takeExactMoves(removedCandidates, addedCandidates),
-    ...takeUniqueGroupMoves(removedCandidates, addedCandidates),
+    ...takeExactMoves(removedCandidates, addedCandidates, isExactContent),
+    ...takeUniqueGroupMoves(removedCandidates, addedCandidates, isContentModified),
   ].sort((left, right) => comparePath(left.before, right.before));
   const added = [...addedCandidates.values()].sort(comparePath);
   const removed = [...removedCandidates.values()].sort(comparePath);

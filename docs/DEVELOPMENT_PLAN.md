@@ -9,27 +9,29 @@ decisions, implementation order (Phase 0–7), and verification criteria.
 
 Recorded exit-criteria runs per phase: [VERIFICATION.md](VERIFICATION.md).
 
-## Current implementation plan
+## Current implementation status
 
-Phase 5 Prompt Center is implemented as four independently verifiable layers:
-
-1. A strict `PromptAction` request schema and deterministic generic/Codex/
-   Claude Code template engine for Inspect, Edit, Disable, Unlink, Archive,
-   Delete, and Repair link.
-2. Current-snapshot ID validation plus graph-derived path, link, platform,
-   shared-root, read-only, warning, and risk analysis. Delete remains
-   archive-first and never grants permanent-delete authority.
-3. Read-only preview/template APIs and opt-in, bounded metadata history that
-   cannot store prompt bodies or user instruction text.
-4. A Prompt Center UI with instance/platform scope, instruction and agent-mode
-   controls, impact preview, clipboard flow, detail-page entry points, and the
-   Rescan -> Changes verification handoff.
-
-The executable exit evidence is recorded in the Phase 5 section of
-[VERIFICATION.md](VERIFICATION.md). Phase 6 security hardening and Phase 7
-direct filesystem actions remain out of scope.
-
-The implementation-ready Phase 6 dependency order, security decisions, test
-matrix, packaging contract, and release stop conditions are recorded in
-[PHASE6_SECURITY_RELEASE_PLAN.md](PHASE6_SECURITY_RELEASE_PLAN.md). Phase 6
-implementation has not started.
+- **Phases 0–6 (v0.3.0, published on `main`)**: Platform registry, scan engine,
+  inventory UI, diagnostics/changes, Prompt Center, and localhost security +
+  3-OS packaging are complete. See [PHASE6_SECURITY_RELEASE_PLAN.md](PHASE6_SECURITY_RELEASE_PLAN.md)
+  and [VERIFICATION.md](VERIFICATION.md).
+- **Phase 7A & 7B foundation (`feat/phase7-foundation`, local)**: Correctness
+  and security hardening (`treeDigest`, reverse symlink dependency index,
+  ownership/permissions model, 60-platform registry with Grok Build and
+  collision safety, atomic/locked storage, CSP + Markdown image block),
+  production dependency security upgrades (0 known prod audit advisories),
+  permission grant management (store + `/api/v1/permissions` + CLI
+  `permissions list|grant|revoke` + Settings UI), consistent rollback
+  confirmation (`confirm: true` / `--confirm`), and the journaled local
+  operations engine (`archive`, `unlink-symlink`, `remove-broken-symlink`,
+  `restore`, `rollback`, `recover`) via both HTTP API and CLI. Two independent
+  cross-reviews (CR1, CR2) were executed and all findings were resolved and
+  verified.
+- **Next steps (not yet started)**:
+  1. Phase 8 managed catalog (`skillId`, immutable revisions, SQLite state,
+     drift tracking).
+  2. Phase 9 verified platform adapters (`codex`, `claude-code`, `grok`,
+     `hermes` tested against real installed clients).
+  3. Phase 10 profiles & idempotent reconciliation.
+  4. Phase 11 remote device sync (transport-abstracted private Git or E2EE
+     backend, device signing keys, 3-way conflict resolution, tombstones).

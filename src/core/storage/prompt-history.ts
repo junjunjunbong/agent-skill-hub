@@ -1,5 +1,4 @@
 import fs from "node:fs/promises";
-import path from "node:path";
 import { z } from "zod";
 import type { PromptHistoryEntryDto } from "../../shared/contracts/prompts.js";
 import {
@@ -7,6 +6,7 @@ import {
   promptAgentFlavorSchema,
   promptModeSchema,
 } from "../../shared/schemas/prompt.js";
+import { backupCorruptFile, createSerialQueue, writeFileAtomic } from "./atomic.js";
 
 export const DEFAULT_PROMPT_HISTORY_LIMIT = 50;
 
@@ -41,6 +41,7 @@ const fileSchema = z.strictObject({
  */
 export class PromptHistoryStore {
   private entries: PromptHistoryEntryDto[] = [];
+  private readonly serialize = createSerialQueue();
 
   constructor(
     private readonly filePath: string,
@@ -59,7 +60,7 @@ export class PromptHistoryStore {
       this.entries = parsed.entries.slice(0, this.limit);
       return { recoveredFromCorruption: false };
     } catch {
-      await this.backupCorruptFile();
+      await backupCorruptFile(this.filePath);
       this.entries = [];
       return { recoveredFromCorruption: true };
     }
@@ -75,26 +76,15 @@ export class PromptHistoryStore {
 
   async add(entry: PromptHistoryEntryDto): Promise<void> {
     const valid = entrySchema.parse(entry);
-    this.entries = [valid, ...this.entries.filter((existing) => existing.id !== valid.id)].slice(
-      0,
-      this.limit,
-    );
-    await this.save();
-  }
-
-  private async save(): Promise<void> {
-    const body = `${JSON.stringify(fileSchema.parse({ schemaVersion: 1, entries: this.entries }), null, 2)}\n`;
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    const tmpPath = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
-    await fs.writeFile(tmpPath, body, "utf8");
-    await fs.rename(tmpPath, this.filePath);
-  }
-
-  private async backupCorruptFile(): Promise<void> {
-    try {
-      await fs.rename(this.filePath, `${this.filePath}.corrupt-${Date.now()}.bak`);
-    } catch {
-      // The next optional history write creates a valid file.
-    }
+    await this.serialize(async () => {
+      const nextEntries = [
+        valid,
+        ...this.entries.filter((existing) => existing.id !== valid.id),
+      ].slice(0, this.limit);
+      const payload = fileSchema.parse({ schemaVersion: 1, entries: nextEntries });
+      // Persist first: a failed write must not leave an entry only in memory.
+      await writeFileAtomic(this.filePath, `${JSON.stringify(payload, null, 2)}\n`);
+      this.entries = nextEntries;
+    });
   }
 }

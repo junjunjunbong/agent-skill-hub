@@ -5,6 +5,7 @@ import {
   type ScannedEntry,
 } from "../../src/core/identity/assemble.js";
 import { normalizeSkillName } from "../../src/core/identity/normalize.js";
+import { sha256Hex } from "../../src/core/ids.js";
 import type { CollectedTree } from "../../src/core/scanner/collect.js";
 import type { SkillMdRecord } from "../../src/core/scanner/skill-md-cache.js";
 import type { WalkedSkillDir } from "../../src/core/scanner/walk.js";
@@ -179,6 +180,113 @@ describe("assembleInventory", () => {
     expect(result.instances[0]?.scope).toBe("project");
     expect(result.instances[0]?.projectId).toBe("project-1");
     expect(result.observations[0]?.effectiveScope).toBe("project");
+  });
+
+  // rootId hashes the real path, so aliased global/project roots share one id
+  // (exactly what runScan produces): scope must not be tracked per rootId.
+  it.each([
+    ["one lexical path", "/h/.codex/skills", "/h/.codex/skills"],
+    ["global root aliasing the project root", "/h/.codex/skills", "/w/proj/.codex/skills"],
+    ["project root aliasing the global root", "/h/.codex/skills", "/h/.codex/skills", "/w/proj/s"],
+  ])(
+    "keeps both global and project observations for a shared rootId: %s",
+    (_label, globalRoot, realRoot, projectRoot = realRoot) => {
+      const at = (rootPath: string) =>
+        entry(`${rootPath}/s`, "s", "sha1", "m1", { realPath: `${realRoot}/s` });
+      const inputs = [
+        root("shared-id", ["codex"], [at(globalRoot)], { lexicalPath: globalRoot }),
+        root("shared-id", ["codex"], [at(projectRoot)], {
+          lexicalPath: projectRoot,
+          scope: "project",
+          projectId: "project-1",
+        }),
+      ];
+      for (const roots of [inputs, [...inputs].reverse()]) {
+        const result = assembleInventory(roots, { os: OS, detectedAt: DETECTED_AT });
+        expect(result.instances).toHaveLength(1);
+        expect(result.observations.map((obs) => [obs.effectiveScope, obs.rootLexicalPath])).toEqual(
+          [
+            ["global", globalRoot],
+            ["project", projectRoot],
+          ],
+        );
+        expect(new Set(result.observations.map((obs) => obs.id)).size).toBe(2);
+        // The global route keeps its documented id whether or not the alias exists.
+        const instanceId = result.instances[0]?.id ?? "";
+        expect(result.observations[0]?.id).toBe(sha256Hex(`codex:${instanceId}:shared-id`));
+      }
+    },
+  );
+
+  it("scopes each observation by its own root when rootIds differ", () => {
+    const shared = entry("/w/proj/.agents/skills/s", "s", "sha1", "m1");
+    const result = assembleInventory(
+      [
+        root("root-g", ["codex"], [shared]),
+        root("root-p", ["warp"], [shared], { scope: "project", projectId: "project-1" }),
+      ],
+      { os: OS, detectedAt: DETECTED_AT },
+    );
+    expect(result.observations.map((obs) => [obs.platformId, obs.effectiveScope])).toEqual([
+      ["codex", "global"],
+      ["warp", "project"],
+    ]);
+    expect(result.observations.every((obs) => !("rootLexicalPath" in obs))).toBe(true);
+  });
+
+  it("populates ownership and write authority on instances and observations", () => {
+    const at = (name: string, over: Partial<WalkedSkillDir>) =>
+      entry(`/h/.claude/skills/${name}`, name, `sha-${name}`, `m-${name}`, over);
+    const result = assembleInventory(
+      [
+        root(
+          "r1",
+          ["claude-code"],
+          [
+            at("a-writable", { fsWritable: true }),
+            at("b-hub", { fsWritable: true, hasHubManagedMarker: true }),
+            at("c-locked", { fsWritable: false }),
+            at("d-unprobed", {}),
+            at("e-vendor", { fsWritable: true }),
+          ],
+        ),
+      ],
+      { os: OS, detectedAt: DETECTED_AT, vendorPathHints: [".claude/skills/e-vendor"] },
+    );
+    expect(
+      result.instances.map((i) => [i.ownership, i.writeAuthority, i.readOnly, i.readOnlyReasons]),
+    ).toEqual([
+      ["local-unmanaged", "writable", false, []],
+      ["hub-managed", "writable", false, []],
+      ["local-unmanaged", "read-only", true, ["filesystem-readonly"]],
+      ["unknown", "read-only", false, ["writability-unverified"]],
+      ["vendor-managed", "protected", true, ["vendor-managed-source"]],
+    ]);
+    expect(result.observations.map((obs) => [obs.ownership, obs.readOnly])).toEqual(
+      result.instances.map((i) => [i.ownership, i.readOnly]),
+    );
+  });
+
+  it("protects an instance reached through any plugin observer, on every route", () => {
+    const shared = entry("/h/.agents/skills/s", "s", "sha1", "m1", { fsWritable: true });
+    const result = assembleInventory(
+      [
+        root("r1", ["codex"], [shared]),
+        root("r2", [], [shared], {
+          observers: [{ platformId: "claude-code", sourceKind: "plugin" }],
+        }),
+      ],
+      { os: OS, detectedAt: DETECTED_AT },
+    );
+    expect(result.instances[0]).toMatchObject({
+      ownership: "plugin-managed",
+      writeAuthority: "protected",
+      readOnly: true,
+    });
+    expect(result.observations.map((obs) => [obs.ownership, obs.readOnly])).toEqual([
+      ["plugin-managed", true],
+      ["plugin-managed", true],
+    ]);
   });
 
   it("groups by normalized name and keeps issues aggregated into variant health", () => {

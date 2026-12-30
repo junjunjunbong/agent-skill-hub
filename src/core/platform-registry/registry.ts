@@ -1,3 +1,4 @@
+import type { PlatformRegistryCollisionDto } from "../../shared/contracts/platforms.js";
 import type { PlatformDefinition } from "../../shared/schemas/platform.js";
 import type {
   CustomPlatformInput,
@@ -19,19 +20,25 @@ export class RegistryError extends Error {
 /**
  * In-memory view over built-in + user-defined platforms. Mutations only touch
  * custom platforms; persistence is handled by the caller via CustomPlatformStore.
+ *
+ * When a release introduces a built-in whose id a user already defined, the
+ * built-in wins and the custom definition is *shadowed*: inactive, but kept and
+ * reported through listCollisions() instead of being dropped.
  */
 export class PlatformRegistry {
   private readonly builtin = new Map<string, PlatformDefinition>();
+  /** Active custom platforms: ids that no built-in claims. */
   private readonly custom = new Map<string, PlatformDefinition>();
+  /** User definitions hidden by a built-in with the same id. */
+  private readonly shadowedCustom = new Map<string, PlatformDefinition>();
 
   constructor(builtins: readonly PlatformDefinition[], customs: readonly PlatformDefinition[]) {
     for (const def of builtins) {
       this.builtin.set(def.id, def);
     }
     for (const def of customs) {
-      if (!this.builtin.has(def.id)) {
-        this.custom.set(def.id, def);
-      }
+      const target = this.builtin.has(def.id) ? this.shadowedCustom : this.custom;
+      target.set(def.id, def);
     }
   }
 
@@ -39,8 +46,39 @@ export class PlatformRegistry {
     return [...this.builtin.values(), ...this.custom.values()];
   }
 
+  /**
+   * Active custom platforms only. Never pass this to CustomPlatformStore.save():
+   * it omits shadowed definitions, so saving it would erase them from disk. Use
+   * listPersistedCustom() for persistence.
+   */
   listCustom(): PlatformDefinition[] {
     return [...this.custom.values()];
+  }
+
+  /** Custom definitions currently hidden by a built-in with the same id. */
+  listShadowedCustom(): PlatformDefinition[] {
+    return [...this.shadowedCustom.values()];
+  }
+
+  /** Every user-defined platform, active and shadowed: the list to write to disk. */
+  listPersistedCustom(): PlatformDefinition[] {
+    return [...this.custom.values(), ...this.shadowedCustom.values()];
+  }
+
+  listCollisions(): PlatformRegistryCollisionDto[] {
+    const collisions: PlatformRegistryCollisionDto[] = [];
+    for (const custom of this.shadowedCustom.values()) {
+      const builtin = this.builtin.get(custom.id);
+      if (builtin !== undefined) {
+        collisions.push({
+          id: custom.id,
+          customDisplayName: custom.displayName,
+          builtinDisplayName: builtin.displayName,
+          reason: "builtin-shadowed-custom",
+        });
+      }
+    }
+    return collisions;
   }
 
   get(id: string): PlatformDefinition | undefined {

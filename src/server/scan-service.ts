@@ -71,6 +71,8 @@ export class ScanService {
     }
     const run = (async (): Promise<ScanSnapshot> => {
       try {
+        await this.deps.projects.refresh();
+        await this.deps.approvedRoots.refresh();
         const cache = await SkillMdCache.load(this.deps.context.skillMdCacheFile);
         const snapshot = await runScan({
           context: this.deps.context,

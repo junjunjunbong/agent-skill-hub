@@ -47,6 +47,8 @@ export const projectRootPatternSchema = z
 export const detectionSignalSchema = z.object({
   kind: z.enum(["directory", "file"]),
   path: pathTemplateSchema,
+  /** Optional flag marking signals tied only to a shared cross-tool root (e.g. $HOME/.agents). */
+  sharedRootOnly: z.boolean().optional(),
 });
 
 export const platformCategorySchema = z.enum(["coding", "lobster", "custom"]);
@@ -60,6 +62,11 @@ export const platformDefinitionSchema = z.object({
   pluginRootResolvers: z.array(z.string().min(1)).optional(),
   sharedRootGroup: z.string().min(1).optional(),
   detectionSignals: z.array(detectionSignalSchema).default([]),
+  aliases: z.array(z.string().min(1).max(64)).optional(),
+  supportsSymlinks: z.union([z.boolean(), z.literal("unknown")]).optional(),
+  nativeDisableSupport: z.union([z.boolean(), z.literal("unknown")]).optional(),
+  docsVerified: z.boolean().optional(),
+  needsRuntimeVerification: z.boolean().optional(),
   enabledByDefault: z.boolean().default(true),
 });
 

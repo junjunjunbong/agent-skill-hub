@@ -1,3 +1,7 @@
+import {
+  buildReverseDependencyIndex,
+  type CombinedDependencyImpact,
+} from "../identity/dependencies.js";
 import { pathModuleFor } from "../paths.js";
 import type {
   GeneratedPrompt,
@@ -31,9 +35,31 @@ function uniqueSorted(values: Iterable<string>): string[] {
   return [...new Set(values)].sort((left, right) => left.localeCompare(right));
 }
 
+// Unicode "Cc" covers C0, DEL and C1; U+2028/2029 also break lines.
+const LINE_BREAKING = /[\p{Cc}\u2028\u2029]/gu;
+
+/**
+ * Untrusted display text on a single line. A frontmatter name may contain
+ * newlines, and with them could forge a whole section of the prompt.
+ */
+function singleLine(value: string): string {
+  return value.replace(LINE_BREAKING, " ").replace(/ {2,}/g, " ").trim();
+}
+
+/**
+ * A path on a single line. Characters are escaped, not dropped: a path that
+ * silently lost its newline could name a different, existing directory.
+ */
+function displayPath(value: string): string {
+  return value.replace(
+    LINE_BREAKING,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 function displayPlatform(id: string, names: ReadonlyMap<string, string>): string {
   const name = names.get(id);
-  return name === undefined ? id : `${name} (${id})`;
+  return name === undefined ? id : `${singleLine(name)} (${id})`;
 }
 
 function archivePath(
@@ -68,6 +94,8 @@ function impactWarnings(
   request: PromptRequest,
   impacts: readonly PromptImpactInstanceDto[],
   selectedInstances: readonly SkillInstanceDto[],
+  /** Impact of the whole selection; selected instances are not dependents in it. */
+  combinedImpact: CombinedDependencyImpact,
 ): string[] {
   const warnings = new Set<string>();
   const mutating = request.action !== "inspect";
@@ -111,6 +139,26 @@ function impactWarnings(
       "The selected platform scope is narrower than actual visibility; changing a shared path may still affect unselected observers.",
     );
   }
+  const dependentCount = combinedImpact.dependentInstanceIds.length;
+  const indirectPlatformIds = uniqueSorted(combinedImpact.indirectPlatformIds);
+  if (mutating && dependentCount > 0) {
+    warnings.add(
+      `HIGH: ${dependentCount} dependent symlink/alias instance(s) point to a selected target or share its content; changing or archiving it can break them and affect: ${indirectPlatformIds.join(", ") || "no observed platforms"}.`,
+    );
+  }
+  const unselectedIndirectIds = indirectPlatformIds.filter(
+    (platformId) => !request.selectedPlatformIds.includes(platformId),
+  );
+  if (request.selectedPlatformIds.length > 0 && unselectedIndirectIds.length > 0) {
+    warnings.add(
+      `The selected platform scope does not cover ${unselectedIndirectIds.join(", ")}; changing a selected target also affects platforms that reach it through dependent links.`,
+    );
+  }
+  if (mutating && impacts.some((impact) => impact.unknownExternalDependents === true)) {
+    warnings.add(
+      "Some roots or link targets could not be scanned; unknown links into a selected target may exist, so the listed impact can be incomplete.",
+    );
+  }
   if (request.action === "delete") {
     warnings.add(
       "Permanent deletion is not authorized by this prompt; archive first and require a separate confirmation after rescan.",
@@ -134,7 +182,12 @@ function riskLevel(
   }
   if (
     request.action === "delete" ||
-    impacts.some((impact) => impact.sharedRoot || impact.readOnly) ||
+    impacts.some(
+      (impact) =>
+        impact.sharedRoot ||
+        impact.readOnly ||
+        (impact.indirectDependentInstanceIds ?? []).length > 0,
+    ) ||
     selectedInstances.some((instance) =>
       instance.issues.some((issue) => issue.ruleId === "H008" || issue.ruleId === "H012"),
     )
@@ -201,13 +254,27 @@ export function generatePrompt(input: {
     }
   }
 
-  const roots = new Map(snapshot.roots.map((root) => [root.rootId, root]));
+  const dependencyIndex = buildReverseDependencyIndex(snapshot);
+  // An edit made through a link lands in its target, so it reaches everything
+  // sharing that target. Every other action touches only the link entry.
+  const dependencyQuery = { throughLinks: request.action === "edit" };
+  const combinedImpact = dependencyIndex.impactOf(selectedIds, dependencyQuery);
+
+  // A global and a project root leading to one directory share its rootId, so
+  // the platforms of all of them observe what happens in there.
+  const platformsByRootId = new Map<string, Set<string>>();
+  for (const root of snapshot.roots) {
+    const ids = platformsByRootId.get(root.rootId) ?? new Set<string>();
+    root.platformIds.forEach((id) => ids.add(id));
+    platformsByRootId.set(root.rootId, ids);
+  }
   const impacts: PromptImpactInstanceDto[] = selectedInstances.map((instance) => {
     const platformIds = uniqueSorted(
       observations
         .filter((observation) => observation.instanceId === instance.id)
         .map((observation) => observation.platformId),
     );
+    const dependencies = dependencyIndex.dependentsOf(instance.id, dependencyQuery);
     return {
       instanceId: instance.id,
       lexicalPath: instance.lexicalPath,
@@ -222,43 +289,62 @@ export function generatePrompt(input: {
         ),
       platformIds,
       selectedPlatformIds: platformIds.filter((platformId) => requestedPlatforms.has(platformId)),
-      sharedRoot: (roots.get(instance.sourceRootId)?.platformIds.length ?? 0) > 1,
+      sharedRoot: (platformsByRootId.get(instance.sourceRootId)?.size ?? 0) > 1,
+      indirectDependentInstanceIds: dependencies.dependentInstanceIds,
+      indirectPlatformIds: dependencies.indirectPlatformIds,
+      unknownExternalDependents: dependencies.unknownExternalDependents,
     };
   });
-  const affectedPaths = uniqueSorted(
-    impacts.flatMap((impact) => [
+  const affectedPaths = uniqueSorted([
+    ...impacts.flatMap((impact) => [
       impact.lexicalPath,
       ...(impact.resolvedPath !== null && impact.resolvedPath !== impact.lexicalPath
         ? [impact.resolvedPath]
         : []),
       ...(impact.symlinkTarget !== null ? [impact.symlinkTarget] : []),
     ]),
-  );
-  const affectedPlatforms = uniqueSorted(impacts.flatMap((impact) => impact.platformIds));
-  const warnings = impactWarnings(request, impacts, selectedInstances);
+    ...combinedImpact.dependentPaths,
+  ]);
+  const affectedPlatforms = uniqueSorted(combinedImpact.allPlatformIds);
+  const warnings = impactWarnings(request, impacts, selectedInstances, combinedImpact);
   const risk = riskLevel(request, impacts, selectedInstances);
   const names = new Map(input.platforms.map((platform) => [platform.id, platform.displayName]));
   const template = ACTION_TEMPLATES[request.action];
+  const skillName = singleLine(variant.name);
   const archiveMappings = selectedInstances.map(
     (instance) =>
-      `${instance.lexicalPath} -> ${archivePath(input.configDir, snapshot, variant.name, instance)}`,
+      `${displayPath(instance.lexicalPath)} -> ${displayPath(archivePath(input.configDir, snapshot, variant.name, instance))}`,
   );
   const targetLines = impacts.flatMap((impact, index) => [
     `Target ${index + 1}:`,
     `- instance id: ${impact.instanceId}`,
-    `- lexical path: ${impact.lexicalPath}`,
-    `- real path: ${impact.resolvedPath ?? "unresolved"}`,
-    `- link: ${impact.linkType}${impact.symlinkTarget === null ? "" : ` -> ${impact.symlinkTarget}`}`,
+    `- lexical path: ${displayPath(impact.lexicalPath)}`,
+    `- real path: ${impact.resolvedPath === null ? "unresolved" : displayPath(impact.resolvedPath)}`,
+    `- link: ${impact.linkType}${impact.symlinkTarget === null ? "" : ` -> ${displayPath(impact.symlinkTarget)}`}`,
     `- scope: ${impact.scope}`,
     `- source: ${impact.readOnly ? "read-only or managed" : "writable"}${impact.sharedRoot ? "; shared root" : ""}`,
     `- observing platforms: ${impact.platformIds.length === 0 ? "none" : impact.platformIds.map((id) => displayPlatform(id, names)).join(", ")}`,
     `- selected platform scope: ${impact.selectedPlatformIds.length === 0 ? "none" : impact.selectedPlatformIds.map((id) => displayPlatform(id, names)).join(", ")}`,
   ]);
+  const dependentIdSet = new Set(combinedImpact.dependentInstanceIds);
+  const dependentLines = snapshot.instances
+    .filter((instance) => dependentIdSet.has(instance.id))
+    .map((instance) => {
+      const platformIds = uniqueSorted(
+        snapshot.observations
+          .filter((observation) => observation.instanceId === instance.id)
+          .map((observation) => observation.platformId),
+      );
+      const link =
+        instance.symlinkTarget === null ? "" : ` -> ${displayPath(instance.symlinkTarget)}`;
+      const platforms = platformIds.map((id) => displayPlatform(id, names)).join(", ") || "none";
+      return `${displayPath(instance.lexicalPath)} (${instance.linkType}${link}; platforms: ${platforms})`;
+    });
 
   const prompt = [
     ...templatePreamble(request.agentFlavor, request.mode),
     "",
-    `# ${template.label}: ${variant.name}`,
+    `# ${template.label}: ${skillName}`,
     "",
     "## Objective",
     template.objective,
@@ -268,7 +354,7 @@ export function generatePrompt(input: {
     `- snapshot id: ${snapshot.scanId}`,
     `- generated at: ${snapshot.generatedAt}`,
     `- variant id: ${variant.id}`,
-    `- skill name: ${variant.name}`,
+    `- skill name: ${skillName}`,
     "Treat these identifiers as stale-sensitive evidence. Before changing anything, confirm the live paths still represent this variant and stop on mismatch.",
     "",
     "## Selected targets",
@@ -276,9 +362,16 @@ export function generatePrompt(input: {
     "",
     "## Complete observed impact",
     "Paths:",
-    ...listLines(affectedPaths),
+    ...listLines(affectedPaths.map(displayPath)),
     "Platforms:",
     ...listLines(affectedPlatforms.map((id) => displayPlatform(id, names))),
+    "Indirect dependents (impact only, not additional targets):",
+    ...listLines(uniqueSorted(dependentLines)),
+    `Unknown external dependents: ${
+      combinedImpact.unknownExternalDependents
+        ? "possible. Some roots or link targets were not scanned, so other links into the selected targets may exist."
+        : "none indicated by this snapshot."
+    }`,
     ...(request.action === "archive" || request.action === "delete"
       ? ["Archive mappings:", ...listLines(archiveMappings)]
       : []),
@@ -308,7 +401,7 @@ export function generatePrompt(input: {
   ].join("\n");
 
   return {
-    title: `${template.label} ${variant.name}`,
+    title: `${template.label} ${skillName}`,
     prompt,
     affectedPaths,
     affectedPlatforms,
@@ -316,5 +409,8 @@ export function generatePrompt(input: {
     riskLevel: risk,
     generatedFromSnapshotId: snapshot.scanId,
     impacts,
+    indirectAffectedInstanceIds: combinedImpact.dependentInstanceIds,
+    indirectAffectedPaths: combinedImpact.dependentPaths,
+    unknownExternalDependents: combinedImpact.unknownExternalDependents,
   };
 }

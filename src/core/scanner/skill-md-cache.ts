@@ -2,7 +2,15 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { SkillIssue } from "../../shared/contracts/skills.js";
-import { parseSkillMd, readSkillMd, type ParsedSkillMd } from "./skill-md.js";
+import { toSupportedOs, type SupportedOs } from "../../shared/os.js";
+import { safeOpenReadVerified, verifyPathWithinBoundaries } from "../storage/boundary.js";
+import {
+  MAX_SKILL_MD_BYTES,
+  parseSkillMd,
+  readSkillMd,
+  type ParsedSkillMd,
+  type SkillMdRead,
+} from "./skill-md.js";
 
 /** Parsed + hashed view of one SKILL.md, produced once per (size, mtime). */
 export interface SkillMdRecord extends ParsedSkillMd {
@@ -15,6 +23,32 @@ export interface SkillMdRecord extends ParsedSkillMd {
 
 interface CacheEntry extends SkillMdRecord {
   mtimeMs: number;
+  /** File identity; absent in cache files written before it was tracked. */
+  dev?: number;
+  ino?: number;
+}
+
+export interface SkillMdReadOptions {
+  /** Re-read and re-hash the bytes even when the cached metadata still matches. */
+  verifyContent?: boolean;
+  /** Same effect as `verifyContent`, for callers that distrust the cache itself. */
+  bypassCache?: boolean;
+  /**
+   * Realpath'd directories the file must live inside. When supplied, a
+   * SKILL.md leading anywhere else rejects with SkillMdBoundaryError, whether
+   * or not the cache already knows it, and nothing of it is read.
+   */
+  boundaryRealDirs?: readonly string[];
+  /** Path semantics of the boundary check; defaults to the running platform. */
+  os?: SupportedOs;
+}
+
+/** A SKILL.md that resolves outside every approved directory. */
+export class SkillMdBoundaryError extends Error {
+  constructor(readonly skillMdPath: string) {
+    super(`SKILL.md resolves outside every approved root: ${skillMdPath}`);
+    this.name = "SkillMdBoundaryError";
+  }
 }
 
 interface CacheFileShape {
@@ -33,6 +67,8 @@ function isCacheEntry(value: unknown): value is CacheEntry {
     typeof entry.sha256 === "string" &&
     typeof entry.sizeBytes === "number" &&
     typeof entry.mtimeMs === "number" &&
+    (entry.dev === undefined || typeof entry.dev === "number") &&
+    (entry.ino === undefined || typeof entry.ino === "number") &&
     typeof entry.name === "string" &&
     typeof entry.frontmatterValid === "boolean" &&
     typeof entry.contentTruncated === "boolean" &&
@@ -44,9 +80,11 @@ function isCacheEntry(value: unknown): value is CacheEntry {
 
 /**
  * Hash-and-parse cache (plan §9.5): keyed by absolute SKILL.md path and
- * validated by size + mtime, so an unchanged file is never re-read on
- * rescan. The cache is a pure accelerator — losing or corrupting it only
- * costs time, so a broken cache file silently resets to empty.
+ * validated by size + mtime (plus file identity when recorded), so an
+ * unchanged file is never re-read on rescan. The cache is a pure accelerator —
+ * losing or corrupting it only costs time, so a broken cache file silently
+ * resets to empty. Metadata cannot prove equal bytes: callers that need proof
+ * pass `verifyContent`.
  */
 export class SkillMdCache {
   private readonly entries = new Map<string, CacheEntry>();
@@ -81,29 +119,51 @@ export class SkillMdCache {
 
   /**
    * Returns the parsed + hashed record for one SKILL.md, reading the file
-   * only when (size, mtime) changed since the cached run.
+   * only when (size, mtime) or the file identity changed since the cached
+   * run, or when `opts` demands the actual bytes. Every actual read counts as
+   * a miss and refreshes the cache entry.
+   *
+   * With `boundaryRealDirs` the live path is verified before the cache is
+   * consulted, so a hit can never outlive the approval it was read under.
    */
-  async read(skillMdPath: string, fallbackName: string): Promise<SkillMdRecord> {
+  async read(
+    skillMdPath: string,
+    fallbackName: string,
+    opts: SkillMdReadOptions = {},
+  ): Promise<SkillMdRecord> {
     // The cache key is the file path, and the fallback name is that path's
     // directory basename, so a hit can never carry a stale fallback name.
-    const stats = await fs.stat(skillMdPath);
+    let verifiedPath: string;
+    try {
+      verifiedPath = await resolveVerified(skillMdPath, opts);
+    } catch (error) {
+      // Also drops what an unverified read may have cached for this path.
+      this.entries.delete(skillMdPath);
+      this.touched.delete(skillMdPath);
+      throw error;
+    }
+    const stats = await fs.stat(verifiedPath);
     const cached = this.entries.get(skillMdPath);
     if (
+      !opts.verifyContent &&
+      !opts.bypassCache &&
       cached !== undefined &&
       cached.sizeBytes === stats.size &&
-      cached.mtimeMs === stats.mtimeMs
+      cached.mtimeMs === stats.mtimeMs &&
+      (cached.dev === undefined || cached.dev === stats.dev) &&
+      (cached.ino === undefined || cached.ino === stats.ino)
     ) {
+      // Entries from older cache files gain identity tracking on first hit.
+      cached.dev ??= stats.dev;
+      cached.ino ??= stats.ino;
       this.hits += 1;
       this.touched.set(skillMdPath, cached);
       return cached;
     }
 
     this.misses += 1;
-    const read = await readSkillMd(skillMdPath);
+    const { read, sha256 } = await readAndHash(skillMdPath, opts);
     const parsed = parseSkillMd(read.content, fallbackName);
-    const sha256 = read.truncated
-      ? await streamSha256(skillMdPath)
-      : createHash("sha256").update(read.buffer).digest("hex");
     const issues: SkillIssue[] = [...parsed.issues];
     if (read.truncated) {
       issues.push({
@@ -119,6 +179,8 @@ export class SkillMdCache {
       sizeBytes: read.sizeBytes,
       contentTruncated: read.truncated,
       mtimeMs: stats.mtimeMs,
+      dev: stats.dev,
+      ino: stats.ino,
     };
     this.entries.set(skillMdPath, entry);
     this.touched.set(skillMdPath, entry);
@@ -145,6 +207,68 @@ export class SkillMdCache {
     await fs.writeFile(tmpPath, JSON.stringify(payload), "utf8");
     await fs.rename(tmpPath, this.filePath);
   }
+}
+
+type BoundaryOptions = Pick<SkillMdReadOptions, "boundaryRealDirs" | "os">;
+
+function refusal(skillMdPath: string, reason: string): Error {
+  return reason === "outside-boundary"
+    ? new SkillMdBoundaryError(skillMdPath)
+    : new Error(`SKILL.md could not be read (${reason}): ${skillMdPath}`);
+}
+
+/**
+ * The scanner already decided that the lexical path belongs to a scan root;
+ * what is left to check is where it leads.
+ */
+function boundarySetFor(skillMdPath: string, boundaryRealDirs: readonly string[]) {
+  return { lexical: [skillMdPath], real: [...boundaryRealDirs] };
+}
+
+/** The path to stat: the verified real path, or the path itself without a boundary. */
+async function resolveVerified(
+  skillMdPath: string,
+  { boundaryRealDirs, os = toSupportedOs(process.platform) }: BoundaryOptions,
+): Promise<string> {
+  if (boundaryRealDirs === undefined) {
+    return skillMdPath;
+  }
+  const live = await verifyPathWithinBoundaries(
+    skillMdPath,
+    boundarySetFor(skillMdPath, boundaryRealDirs),
+    os,
+  );
+  if (!live.allowed) {
+    throw refusal(skillMdPath, live.reason);
+  }
+  return live.realPath;
+}
+
+async function readAndHash(
+  skillMdPath: string,
+  { boundaryRealDirs, os = toSupportedOs(process.platform) }: BoundaryOptions,
+): Promise<{ read: SkillMdRead; sha256: string }> {
+  if (boundaryRealDirs === undefined) {
+    const read = await readSkillMd(skillMdPath);
+    const sha256 = read.truncated
+      ? await streamSha256(skillMdPath)
+      : createHash("sha256").update(read.buffer).digest("hex");
+    return { read, sha256 };
+  }
+  // Re-verified around the open itself: the path may have been swapped since.
+  const read = await safeOpenReadVerified(
+    skillMdPath,
+    boundarySetFor(skillMdPath, boundaryRealDirs),
+    os,
+    { maxBytes: MAX_SKILL_MD_BYTES, hashContent: true },
+  );
+  if (!read.allowed) {
+    throw refusal(skillMdPath, read.reason);
+  }
+  if (read.sha256 === undefined) {
+    throw new Error("verified read returned no hash");
+  }
+  return { read, sha256: read.sha256 };
 }
 
 async function streamSha256(filePath: string): Promise<string> {

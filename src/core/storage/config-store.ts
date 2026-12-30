@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
-import path from "node:path";
 import { z } from "zod";
+import { backupCorruptFile, writeFileAtomic } from "./atomic.js";
 
 const projectRecordSchema = z.strictObject({
   id: z.string().min(1),
@@ -44,25 +44,13 @@ export class ConfigStore {
       const parsed = configFileSchema.parse(JSON.parse(raw));
       return { config: parsed, recoveredFromCorruption: false };
     } catch {
-      await this.backupCorruptFile();
+      await backupCorruptFile(this.filePath);
       return { config: structuredClone(DEFAULT_CONFIG), recoveredFromCorruption: true };
     }
   }
 
   async save(config: AppConfig): Promise<void> {
     const payload = configFileSchema.parse(config);
-    const body = `${JSON.stringify(payload, null, 2)}\n`;
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    const tmpPath = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
-    await fs.writeFile(tmpPath, body, "utf8");
-    await fs.rename(tmpPath, this.filePath);
-  }
-
-  private async backupCorruptFile(): Promise<void> {
-    try {
-      await fs.rename(this.filePath, `${this.filePath}.corrupt-${Date.now()}.bak`);
-    } catch {
-      // Nothing else to do: the next save overwrites the broken file anyway.
-    }
+    await writeFileAtomic(this.filePath, `${JSON.stringify(payload, null, 2)}\n`);
   }
 }

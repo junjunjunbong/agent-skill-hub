@@ -19,6 +19,12 @@ export interface PromptImpactInstanceDto {
   platformIds: string[];
   selectedPlatformIds: string[];
   sharedRoot: boolean;
+  /** Other instances (e.g. leaf symlinks) that point at or resolve to this target. */
+  indirectDependentInstanceIds?: string[];
+  /** Platforms observing this target through reverse symlink/alias chains. */
+  indirectPlatformIds?: string[];
+  /** True when dependencies outside approved scan roots could exist. */
+  unknownExternalDependents?: boolean;
 }
 
 export interface GeneratedPrompt {
@@ -30,6 +36,9 @@ export interface GeneratedPrompt {
   riskLevel: PromptRiskLevel;
   generatedFromSnapshotId: string;
   impacts: PromptImpactInstanceDto[];
+  indirectAffectedInstanceIds?: string[];
+  indirectAffectedPaths?: string[];
+  unknownExternalDependents?: boolean;
 }
 
 export interface PromptPreviewResponse {

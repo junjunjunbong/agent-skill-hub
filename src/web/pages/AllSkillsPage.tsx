@@ -24,7 +24,7 @@ import { hrefTo } from "../lib/router.js";
 
 // One shared grid template keeps the header and virtualized rows aligned.
 const GRID =
-  "grid grid-cols-[minmax(220px,2.2fr)_76px_minmax(150px,1.4fr)_110px_52px_84px_128px_minmax(170px,1.6fr)_36px] items-center gap-x-3 px-3";
+  "grid grid-cols-[minmax(220px,2.2fr)_76px_minmax(150px,1.4fr)_110px_52px_84px_minmax(176px,1.2fr)_minmax(170px,1.6fr)_36px] items-center gap-x-3 px-3";
 
 function SkillRowView({ row }: { row: SkillRow }) {
   const issueCount = row.instances.reduce((sum, instance) => sum + instance.issues.length, 0);
@@ -61,7 +61,11 @@ function SkillRowView({ row }: { row: SkillRow }) {
       <span role="cell">
         <HealthBadge severity={row.worstSeverity} count={issueCount} />
       </span>
-      <span role="cell" className="text-[12px] whitespace-nowrap text-zinc-600">
+      <span
+        role="cell"
+        title={row.latestModifiedAt !== null ? formatDate(row.latestModifiedAt) : undefined}
+        className="min-w-0 truncate text-[12px] text-zinc-600"
+      >
         {formatDate(row.latestModifiedAt)}
       </span>
       <span role="cell" className="truncate font-mono text-[11px] text-zinc-500">
@@ -222,7 +226,7 @@ export function AllSkillsPage({
             <div
               role="table"
               aria-label="All skills"
-              className="flex min-h-0 min-w-[1080px] flex-1 flex-col"
+              className="flex min-h-0 min-w-[1160px] flex-1 flex-col"
             >
               <div
                 role="row"

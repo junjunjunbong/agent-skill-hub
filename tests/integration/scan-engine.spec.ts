@@ -191,14 +191,24 @@ describe("runScan over the full fixture set (Phase 2 exit criteria)", () => {
     const instance = centralInstances[0];
     expect(instance?.lexicalPath).toBe(path.join(homeDir, ".agents", "skills", "central-skill"));
 
-    // One instance, MANY platform observations (plan §8.3): the 8 sharing
+    // One instance, MANY platform observations (plan §8.3): the 9 sharing
     // platforms plus codex through its symlinked candidate.
     const observers = snapshot.observations
       .filter((obs) => obs.instanceId === instance?.id)
       .map((obs) => obs.platformId)
       .sort();
     expect(observers).toEqual(
-      ["antigravity", "cline", "codex", "deep-agents", "dexto", "firebender", "kimi-code-cli", "warp"].sort(),
+      [
+        "antigravity",
+        "cline",
+        "codex",
+        "deep-agents",
+        "dexto",
+        "firebender",
+        "grok",
+        "kimi-code-cli",
+        "warp",
+      ].sort(),
     );
     expect(
       snapshot.observations
@@ -241,12 +251,12 @@ describe("runScan over the full fixture set (Phase 2 exit criteria)", () => {
     expect(projObservations.map((obs) => obs.platformId)).toEqual(["claude-code"]);
     expect(projObservations[0]?.effectiveScope).toBe("project");
 
-    // The shared .agents/skills pattern is observed by all 8 sharing platforms.
+    // The shared .agents/skills pattern is observed by all 9 sharing platforms.
     const agentsSkill = snapshot.instances.find((i) => i.lexicalPath.endsWith("agents-proj"));
     const agentsObservers = snapshot.observations.filter(
       (obs) => obs.instanceId === agentsSkill?.id,
     );
-    expect(agentsObservers.length).toBe(8);
+    expect(agentsObservers.length).toBe(9);
 
     // Project roots appear in the snapshot root list with the project id.
     const projectRoots = snapshot.roots.filter((r) => r.scope === "project");

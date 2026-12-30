@@ -17,6 +17,7 @@ const SHARED_AGENTS_PLATFORMS = [
   "deep-agents",
   "dexto",
   "firebender",
+  "grok",
   "kimi-code-cli",
   "warp",
 ];
@@ -36,12 +37,12 @@ describe("resolvePlatforms scan plan", () => {
     return home.homeDir;
   }
 
-  it("resolves all 59 builtins on an empty home: everything missing, nothing throws", async () => {
+  it("resolves all 60 builtins on an empty home: everything missing, nothing throws", async () => {
     const homeDir = await newHome();
     const defs = loadBuiltinPlatforms();
     const { platforms, scanRoots } = await resolvePlatforms(defs, { homeDir, os: HOST_OS });
 
-    expect(platforms).toHaveLength(59);
+    expect(platforms).toHaveLength(60);
     for (const platform of platforms) {
       for (const root of platform.globalRoots) {
         expect(root.status).toBe("missing");
@@ -61,7 +62,7 @@ describe("resolvePlatforms scan plan", () => {
     expect(scanRoots.every((root) => !root.scannable)).toBe(true);
   });
 
-  it("collapses the shared $HOME/.agents/skills root into ONE scan root with 8 observers", async () => {
+  it("collapses the shared $HOME/.agents/skills root into ONE scan root with 9 observers", async () => {
     const homeDir = await newHome();
     await addSkill(homeDir, ".agents/skills", "shared-skill");
     await addSkill(homeDir, ".claude/skills", "claude-only-skill");
@@ -80,14 +81,14 @@ describe("resolvePlatforms scan plan", () => {
     expect(agentsRoot?.scannable).toBe(true);
     expect(agentsRoot?.status).toBe("exists-with-skills");
 
-    // Each observing platform reports the same rootId and sees the other 7 peers.
+    // Each observing platform reports the same rootId and sees the other 8 peers.
     const codex = platforms.find((p) => p.id === "codex");
     const warp = platforms.find((p) => p.id === "warp");
     const codexAgentsRoot = codex?.globalRoots.find((r) => r.template === "$HOME/.agents/skills");
     const warpAgentsRoot = warp?.globalRoots.find((r) => r.template === "$HOME/.agents/skills");
     expect(codexAgentsRoot?.rootId).toBe(agentsRoot?.rootId);
     expect(warpAgentsRoot?.rootId).toBe(agentsRoot?.rootId);
-    expect(codexAgentsRoot?.sharedWithPlatformIds).toHaveLength(7);
+    expect(codexAgentsRoot?.sharedWithPlatformIds).toHaveLength(8);
 
     // The claude-code root stays separate and unshared.
     const claudeRoot = scanRoots.find(

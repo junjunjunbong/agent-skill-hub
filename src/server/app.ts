@@ -10,6 +10,8 @@ import { CustomPlatformStore } from "../core/storage/custom-platform-store.js";
 import { ApprovedRootStore } from "../core/storage/approved-roots.js";
 import { ProjectsManager } from "../core/storage/projects.js";
 import { PromptHistoryStore } from "../core/storage/prompt-history.js";
+import { OperationJournal, OperationService } from "../core/operations/index.js";
+import { PermissionPolicyStore } from "../core/policy/permissions.js";
 import { findPackageRoot } from "../core/packaging/package-root.js";
 import type { AppContext } from "../core/storage/app-context.js";
 import { registerLocalOnlyGuard } from "./security/local-only.js";
@@ -26,6 +28,8 @@ import { registerApprovedRootRoutes } from "./routes/approved-roots.js";
 import { registerProblemRoutes } from "./routes/problems.js";
 import { registerChangeRoutes } from "./routes/changes.js";
 import { registerPromptRoutes } from "./routes/prompts.js";
+import { registerOperationRoutes } from "./routes/operations.js";
+import { registerPermissionRoutes } from "./routes/permissions.js";
 import { ScanService } from "./scan-service.js";
 import { AutoRescanController } from "./auto-rescan.js";
 import type { ServerState } from "./state.js";
@@ -50,6 +54,21 @@ export interface BuildServerOptions {
     sessions?: SessionManagerOptions;
   };
 }
+
+/**
+ * Defense in depth for the UI: skill content is untrusted, so even if some
+ * reached the page as markup it could not load remote resources, run inline
+ * script, or be framed. Inline styles stay allowed for virtualized lists.
+ */
+const SECURITY_HEADERS = {
+  "content-security-policy":
+    "default-src 'self'; img-src 'self' data:; connect-src 'self'; script-src 'self'; " +
+    "style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; " +
+    "frame-ancestors 'none'; form-action 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "x-frame-options": "DENY",
+} as const;
 
 declare module "fastify" {
   interface FastifyInstance {
@@ -86,6 +105,12 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
       error: error.code ?? "bad-request",
       message: error.message,
     });
+  });
+
+  // Registered before the guards and the static plugin so refusals, errors and
+  // UI assets carry the headers too.
+  app.addHook("onSend", async (_request, reply) => {
+    reply.headers(SECURITY_HEADERS);
   });
 
   registerLocalOnlyGuard(app, { allowedOrigins: opts.security?.allowedOrigins ?? [] });
@@ -165,6 +190,19 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     });
   }
 
+  const permissions = new PermissionPolicyStore(opts.context.permissionsFile, {
+    homeDir: opts.context.homeDir,
+    os: opts.context.os,
+  });
+  const operations = new OperationService({
+    context: opts.context,
+    journal: new OperationJournal(opts.context),
+    permissions,
+    projects,
+    approvedRoots,
+    getSnapshot: () => scans.getCurrent(),
+  });
+
   const state: ServerState = {
     context: opts.context,
     registry,
@@ -173,6 +211,8 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     approvedRoots,
     promptHistory,
     scans,
+    operations,
+    permissions,
   };
 
   app.get("/api/v1/health", async () => ({
@@ -189,6 +229,8 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
   registerProblemRoutes(app, state);
   registerChangeRoutes(app, state);
   registerPromptRoutes(app, state);
+  registerOperationRoutes(app, state);
+  registerPermissionRoutes(app, state);
 
   if (opts.serveStatic === true) {
     const webRoot = path.join(findPackageRoot(import.meta.url), "dist", "web");

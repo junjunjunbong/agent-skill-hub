@@ -22,7 +22,8 @@ function isPermissionError(error: unknown): boolean {
  * and a permission failure never aborts the caller's loop.
  *
  * External symlink targets are reported but their contents are NOT read
- * (plan §14.2): approval-gated external roots arrive in a later phase.
+ * (plan §14.2) unless the target lies in an explicitly approved directory
+ * passed through `additionalBoundaryDirs`.
  */
 export async function evaluateRootPath(
   expandedPath: string,
@@ -36,6 +37,12 @@ export async function evaluateRootPath(
      * project outside $HOME is not misreported as external (plan §14.2).
      */
     boundaryDir?: string;
+    /**
+     * Further approved directories the real path may resolve into, e.g. an
+     * approved root that a whole platform root is symlinked to. Entries that
+     * do not currently exist authorize nothing.
+     */
+    additionalBoundaryDirs?: readonly string[];
   },
 ): Promise<RootEvaluation> {
   if (opts.disabled === true) {
@@ -79,7 +86,15 @@ export async function evaluateRootPath(
   } catch {
     // Unresolvable boundary: fall back to the lexical comparison.
   }
-  if (!isPathInside(realBoundaryDir, realPath, opts.os)) {
+  const realBoundaryDirs = [realBoundaryDir];
+  for (const dir of opts.additionalBoundaryDirs ?? []) {
+    try {
+      realBoundaryDirs.push(await fs.realpath(dir));
+    } catch {
+      // Fail closed: a missing approved directory widens nothing.
+    }
+  }
+  if (!realBoundaryDirs.some((boundary) => isPathInside(boundary, realPath, opts.os))) {
     return { status: "external-symlink", linkType, realPath, skillDirCount: null };
   }
 

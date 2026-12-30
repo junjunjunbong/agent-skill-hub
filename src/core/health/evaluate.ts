@@ -11,6 +11,7 @@ import type {
 } from "../../shared/contracts/skills.js";
 import { HEALTH_RULES, healthRuleByCode, type HealthRuleId } from "../../shared/health-rules.js";
 import type { SupportedOs } from "../../shared/os.js";
+import { recordedTreeDigest } from "../identity/tree-digest.js";
 import { isPathInside, normalizePathForId } from "../paths.js";
 
 export interface HealthEvaluationInput {
@@ -103,6 +104,14 @@ function isActiveRoot(status: PlatformDto["globalRoots"][number]["status"]): boo
   return status === "exists-empty" || status === "exists-with-skills";
 }
 
+/**
+ * `rootId` hashes the real path, so a global and a project (or approved) root
+ * leading to the same directory share it. Only the scope tells them apart.
+ */
+function rootKey(scope: string, rootId: string): string {
+  return `${scope}\0${rootId}`;
+}
+
 function emptyHealth(): HealthSummary {
   return { errorCount: 0, warningCount: 0, infoCount: 0 };
 }
@@ -119,18 +128,37 @@ export function evaluateHealth(input: HealthEvaluationInput): HealthEvaluationRe
     nestedSkillDirs: [...instance.nestedSkillDirs],
     issues: normalizedIssues(instance.issues),
   }));
-  const rootById = new Map(roots.map((root) => [root.rootId, root]));
+  const rootByKey = new Map(roots.map((root) => [rootKey(root.scope, root.rootId), root]));
   const instanceById = new Map(instances.map((instance) => [instance.id, instance]));
   const variantById = new Map(input.variants.map((variant) => [variant.id, variant]));
 
-  // H005: one content-identical variant installed at multiple real paths.
+  // H005: identical content installed at multiple real paths. A verified digest
+  // decides on its own, within the skill's group: a stray .DS_Store changes the
+  // fast fingerprint, and with it the variant, but not the content. Unverified
+  // members never count as copies. Members without any digest record (v0.3.0
+  // snapshots, fast scans) keep the fingerprint semantics of their variant.
+  const copies = new Map<string, SkillInstanceDto[]>();
   for (const variant of input.variants) {
     if (variant.skillMdHash.length === 0) {
       continue;
     }
-    const members = variant.instanceIds
-      .map((id) => instanceById.get(id))
-      .filter((instance): instance is SkillInstanceDto => instance !== undefined);
+    for (const instanceId of variant.instanceIds) {
+      const instance = instanceById.get(instanceId);
+      const digest = recordedTreeDigest(variant, instance);
+      if (instance === undefined || digest === null) {
+        continue;
+      }
+      const key =
+        digest === undefined ? `variant\0${variant.id}` : `digest\0${variant.groupId}\0${digest}`;
+      const members = copies.get(key);
+      if (members === undefined) {
+        copies.set(key, [instance]);
+      } else {
+        members.push(instance);
+      }
+    }
+  }
+  for (const members of copies.values()) {
     const realPaths = new Set(
       members.map((instance) =>
         normalizePathForId(instance.resolvedPath ?? instance.lexicalPath, input.os),
@@ -147,22 +175,32 @@ export function evaluateHealth(input: HealthEvaluationInput): HealthEvaluationRe
     }
   }
 
-  // H006: one normalized name points at multiple SKILL.md content hashes.
+  // H006: one normalized name points at multiple contents, seen either in the
+  // SKILL.md hashes or in the verified package digests behind them.
   for (const group of input.groups) {
     const variants = group.variantIds
       .map((id) => variantById.get(id))
       .filter((variant): variant is SkillVariantDto => variant !== undefined);
     const hashes = new Set(variants.map((variant) => variant.skillMdHash).filter(Boolean));
-    if (hashes.size > 1) {
+    const digests = new Set(
+      variants
+        .filter((variant) => variant.skillMdHash.length > 0)
+        .flatMap((variant) =>
+          variant.instanceIds.map((id) => recordedTreeDigest(variant, instanceById.get(id))),
+        )
+        .filter((digest) => typeof digest === "string"),
+    );
+    if (hashes.size > 1 || digests.size > 1) {
+      const name = JSON.stringify(group.displayName);
+      const message =
+        hashes.size > 1
+          ? `skill name ${name} has ${Math.max(hashes.size, digests.size)} content variants`
+          : `skill name ${name} has ${digests.size} differing package content digests although SKILL.md matches`;
       for (const variant of variants) {
         for (const instanceId of variant.instanceIds) {
           const instance = instanceById.get(instanceId);
           if (instance !== undefined) {
-            addRuleIssue(
-              instance,
-              "H006",
-              `skill name ${JSON.stringify(group.displayName)} has ${hashes.size} content variants`,
-            );
+            addRuleIssue(instance, "H006", message);
           }
         }
       }
@@ -190,7 +228,9 @@ export function evaluateHealth(input: HealthEvaluationInput): HealthEvaluationRe
     }
 
     // H012: a readable skill path must remain in its source and approval boundaries.
-    const sourceRoot = rootById.get(instance.sourceRootId);
+    const sourceRoot =
+      rootByKey.get(rootKey(instance.scope, instance.sourceRootId)) ??
+      roots.find((root) => root.rootId === instance.sourceRootId);
     const outsideSource =
       sourceRoot !== undefined && !isPathInside(sourceRoot.path, instance.lexicalPath, input.os);
     const outsideApproval =
@@ -242,7 +282,7 @@ export function evaluateHealth(input: HealthEvaluationInput): HealthEvaluationRe
     );
     if (targets.size > 1) {
       for (const rootId of new Set(activeRoots.map((root) => root.rootId))) {
-        const root = rootById.get(rootId);
+        const root = rootByKey.get(rootKey("global", rootId));
         if (root !== undefined) {
           addRuleIssue(
             root,
@@ -254,9 +294,16 @@ export function evaluateHealth(input: HealthEvaluationInput): HealthEvaluationRe
     }
   }
 
-  // H014: mutating one merged root can affect every observing platform.
+  // H014: mutating one directory affects every platform observing it, through
+  // whichever of the roots leading to it.
+  const platformsByRootId = new Map<string, Set<string>>();
   for (const root of roots) {
-    const platformIds = [...new Set(root.platformIds)].sort();
+    const ids = platformsByRootId.get(root.rootId) ?? new Set<string>();
+    root.platformIds.forEach((id) => ids.add(id));
+    platformsByRootId.set(root.rootId, ids);
+  }
+  for (const root of roots) {
+    const platformIds = [...(platformsByRootId.get(root.rootId) ?? [])].sort();
     if (root.scanned && platformIds.length > 1) {
       addRuleIssue(
         root,

@@ -14,6 +14,30 @@ export type RootLinkType = "directory" | "symlink" | "missing" | "other";
 
 export type PlatformDetectionStatus = "detected" | "not-detected";
 
+/** Granular platform detection evidence level (Phase 7A / Astra §1.3). */
+export type PlatformEvidenceLevel =
+  | "unsupported"
+  | "candidate"
+  | "directory-present"
+  | "installation-detected"
+  | "configured"
+  | "expected-visible"
+  | "runtime-confirmed";
+
+export interface PlatformDetectionEvidence {
+  kind: "candidate-root" | "config-dir" | "config-file" | "binary" | "shared-root-only";
+  path: string;
+  exists: boolean;
+}
+
+/** Recorded when a custom platform id collides with a newly introduced built-in id. */
+export interface PlatformRegistryCollisionDto {
+  id: string;
+  customDisplayName: string;
+  builtinDisplayName: string;
+  reason: "builtin-shadowed-custom";
+}
+
 /** One global root candidate of one platform, expanded for the current OS. */
 export interface GlobalRootDto {
   /** SHA-256 of the normalized lexical path; identical across platforms sharing the path. */
@@ -40,6 +64,14 @@ export interface PlatformDto {
   enabledByDefault: boolean;
   sharedRootGroup: string | null;
   detection: PlatformDetectionStatus;
+  /** Granular evidence level separating shared-root compatibility from installation evidence. */
+  evidenceLevel?: PlatformEvidenceLevel;
+  evidence?: PlatformDetectionEvidence[];
+  aliases?: string[];
+  supportsSymlinks?: boolean | "unknown";
+  nativeDisableSupport?: boolean | "unknown";
+  docsVerified?: boolean;
+  needsRuntimeVerification?: boolean;
   globalRoots: GlobalRootDto[];
   projectRootPatterns: string[];
 }
@@ -66,6 +98,7 @@ export interface PlatformsResponse {
   generatedAt: string;
   platforms: PlatformDto[];
   scanRoots: ScanRootDto[];
+  collisions?: PlatformRegistryCollisionDto[];
 }
 
 export interface PlatformDetailResponse {

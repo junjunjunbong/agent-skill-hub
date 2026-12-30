@@ -295,6 +295,64 @@ src/
 - **Release milestone version**: `0.3.0` — the first publish-ready surface;
   the actual publish follows `docs/RELEASE_CHECKLIST.md` stop conditions.
 
+### Phase 7A & 7B foundation (`feat/phase7-foundation`)
+
+- **Canonical package digest (`src/core/identity/tree-digest.ts`)**: hashes
+  raw file bytes and POSIX executable bits across the full package without the
+  500-entry listing cap, tracking completeness (`internal-symlink`,
+  `special-file`, `changed-during-read`, `max-entries`/`max-bytes`,
+  `outside-boundary`). `runScan()` memoizes digests per real path with
+  scan-time regenerated-cache exclusions (`__pycache__`, `.pytest_cache`,
+  `.mypy_cache`, `.tox`, `.git`, `node_modules`, `.venv`, `venv`, `.DS_Store`)
+  and safety caps (64 MiB / 10,000 files). `diff/snapshots.ts` and
+  `health/evaluate.ts` prefer verified per-instance digests over the legacy
+  fast `manifestHash`, preventing equal-size script edits from hiding or
+  masquerading as H005 duplicates.
+- **Reverse symlink dependencies (`src/core/identity/dependencies.ts`)**:
+  cycle-safe BFS over lexical paths, resolved real paths, raw link targets,
+  and nested paths. `prompt-engine/generate.ts` and `planner.ts` include
+  indirect dependents and affected platforms, escalate risk on mutating
+  actions, follow links on `edit`, and sanitize control characters in
+  interpolated metadata. `PromptCenterPage` no longer defaults to selecting
+  every instance of a variant.
+- **Ownership & permission authority (`src/core/policy/{ownership,permissions}.ts`)**:
+  live writability probes in `walk.ts` (including sticky-bit parent checks)
+  feed conservative classification (`hub-managed`, `local-unmanaged`,
+  `vendor-managed`, `plugin-managed`, `system-builtin`, `unknown`). Shared
+  `findDeepestApprovedRoot()` scopes plugin segment checks below approved
+  project/extra roots consistently across scan, planner, and preflight.
+  `permissions.json` (`0600`) separates read approval over `$HOME` from
+  explicit write/export grants (`archive-owned`, `unlink-owned`,
+  `restore-owned`, etc.).
+- **Platform registry refactoring (`src/core/platform-registry/`)**: 60
+  built-in platforms (added `grok`, marked `needsRuntimeVerification: true`),
+  granular evidence levels (`directory-present` vs `installation-detected`),
+  shared-root-only detection signals, `peerDefs` parity on single-platform
+  detail routes, shadowed custom-id preservation (`listCollisions`,
+  `listPersistedCustom`), and the declarative/trusted `PlatformAdapter` seam.
+- **Hardened storage, boundaries & security (`src/core/storage/{atomic,boundary}.ts`)**:
+  `writeFileAtomic` (exclusive tmp + `fsync` + rename + dir sync),
+  cross-process `withFileLock` with PID/nonce stale-lock protection,
+  persist-before-memory commit queues + cross-process reload/refresh on
+  `ApprovedRootStore` and `ProjectsManager`, repointing-safe boundary
+  resolution (`resolveLiveApprovedRoot`/`resolveLiveProject`), descriptor
+  `(dev, ino)` verification in `safeOpenReadVerified` (used by both HTTP
+  reads and `SkillMdCache.read`), cyclic YAML rejection, CSP headers with
+  `form-action 'none'`, and inert Markdown preview (images blocked).
+- **Phase 7B operations engine (`src/core/operations/`)**: strict
+  crash-recoverable journal (`PLANNED → PREFLIGHTED → CONFIRMED →
+  JOURNAL_PREPARED → BACKUP_READY → APPLYING → VERIFIED → COMMITTED`, plus
+  `FAILED`, `RECOVERY_REQUIRED`, `ROLLED_BACK`, retryable `ROLLBACK_BLOCKED`),
+  corruption-suspends-mutations semantics with explicit quarantine, immutable
+  `planDigest`-bound `OperationPlan`, live `preflightPlan`, injectable
+  `OperationFs` executor (`archive`, `unlink-symlink`,
+  `remove-broken-symlink`, `restore`, `rollback`, `recover`), shared
+  `OperationService`, `/api/v1/operations/*` routes (including `confirm: true`
+  on rollback), `/api/v1/permissions/*` grant routes + Settings **Operation
+  grants** UI (cross-process locked `PermissionPolicyStore` with sticky
+  corruption notice), and CLI `permissions list|grant|revoke`, `plan`,
+  `apply`, `rollback --confirm`, `journal` commands.
+
 ## Testing
 
 - `tests/unit/` — registry data, path expansion, root status, scan-plan

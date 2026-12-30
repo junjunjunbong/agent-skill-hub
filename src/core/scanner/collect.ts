@@ -1,6 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { FileTreeEntry, SkillIssue } from "../../shared/contracts/skills.js";
+import type { SupportedOs } from "../../shared/os.js";
+import { computeTreeDigest } from "../identity/tree-digest.js";
 import { sha256Hex } from "../ids.js";
 import { DEFAULT_EXCLUDED_DIR_NAMES, DEFAULT_MAX_DEPTH } from "./walk.js";
 
@@ -20,15 +22,28 @@ export interface CollectedTree {
    * SHA-256 over the sorted (relative path, size) file list. Deliberately
    * excludes mtime so byte-identical copies produce the same manifest and
    * collapse into one variant; mtime only drives cache invalidation.
+   * A fast browsing fingerprint, not proof of equal content: see `treeDigest`.
    */
   manifestHash: string;
+  /** Full package-content digest; set only with `computeDigest`, null when incomplete. */
+  treeDigest?: string | null;
+  /** Whether the digest covers every file; set only with `computeDigest`. */
+  contentComplete?: boolean;
+  /** Why the digest is incomplete; set only with `computeDigest`. */
+  incompleteReasons?: string[];
   issues: SkillIssue[];
 }
 
 export interface CollectTreeOptions {
+  /** `maxEntries`, `maxDepth` and `excludedDirNames` shape the fast listing only. */
   maxEntries?: number;
   maxDepth?: number;
   excludedDirNames?: ReadonlySet<string>;
+  /** Also hash every byte of the package into `treeDigest` (default false). */
+  computeDigest?: boolean;
+  /** Digest semantics and read boundary, see `ComputeTreeDigestOptions`. */
+  os?: SupportedOs;
+  boundaryRealDirs?: readonly string[];
 }
 
 /**
@@ -136,6 +151,15 @@ export async function collectSkillDirTree(
 
   await visit(skillDirLexical, 0);
 
+  // The listing caps are not forwarded: they would turn a browsing limit into
+  // a silently narrower (or missing) content digest.
+  const digest = opts.computeDigest
+    ? await computeTreeDigest(skillDirLexical, {
+        os: opts.os,
+        boundaryRealDirs: opts.boundaryRealDirs,
+      })
+    : null;
+
   manifest.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   return {
     entries,
@@ -145,6 +169,13 @@ export async function collectSkillDirTree(
     latestModifiedAt: latestMtimeMs === null ? null : new Date(latestMtimeMs).toISOString(),
     nestedSkillDirs,
     manifestHash: sha256Hex(JSON.stringify(manifest)),
+    ...(digest === null
+      ? {}
+      : {
+          treeDigest: digest.digest,
+          contentComplete: digest.complete,
+          incompleteReasons: digest.incompleteReasons,
+        }),
     issues,
   };
 }

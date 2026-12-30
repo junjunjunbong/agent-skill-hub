@@ -21,6 +21,7 @@ import {
   CATALOG_PORTABLE_TABLES,
   type CatalogMigration,
 } from "../../src/core/catalog/schema.js";
+import { CatalogStore } from "../../src/core/catalog/store.js";
 import { createAppContext, type AppContext } from "../../src/core/storage/app-context.js";
 import { FileLockTimeoutError } from "../../src/core/storage/atomic.js";
 import { CATALOG_SCHEMA_VERSION } from "../../src/shared/contracts/catalog.js";
@@ -31,12 +32,16 @@ const NOW = "2026-12-30T00:00:00.000Z";
 const TREE = "a".repeat(64);
 const execFileAsync = promisify(execFile);
 
-const V2: CatalogMigration = {
-  version: 2,
+/** The release after this one. */
+const NEXT_VERSION = CATALOG_SCHEMA_VERSION + 1;
+const NEXT: CatalogMigration = {
+  version: NEXT_VERSION,
   description: "add a test table",
-  up: (db) => db.exec("CREATE TABLE added_in_v2 (id TEXT PRIMARY KEY) STRICT"),
+  up: (db) => db.exec("CREATE TABLE added_next (id TEXT PRIMARY KEY) STRICT"),
 };
-const WITH_V2 = [...CATALOG_MIGRATIONS, V2];
+const WITH_NEXT = [...CATALOG_MIGRATIONS, NEXT];
+/** What a catalog created by this release has recorded: one step per version. */
+const CREATED = ["catalog_initialized", "catalog_migrated"];
 
 let home: TmpHome;
 let context: AppContext;
@@ -167,12 +172,12 @@ describe("catalog schema", () => {
     expect(db.getMeta("suspended")).toBe("false");
     expect(db.getMeta("suspend_reason")).toBe("");
     expect(db.getMeta("no-such-key")).toBeNull();
-    expect(eventTypes(db)).toEqual(["catalog_initialized"]);
+    expect(eventTypes(db)).toEqual(CREATED);
     expect(db.getHealth()).toEqual({
       initialized: true,
       suspended: false,
       suspendReason: null,
-      schemaVersion: 1,
+      schemaVersion: CATALOG_SCHEMA_VERSION,
       deviceId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       skillCount: 0,
       revisionCount: 0,
@@ -357,8 +362,12 @@ describe("opening a catalog file", () => {
     db.close();
 
     const reopened = await open();
-    expect(reopened.getHealth()).toMatchObject({ deviceId, skillCount: 1, schemaVersion: 1 });
-    expect(eventTypes(reopened)).toEqual(["catalog_initialized"]);
+    expect(reopened.getHealth()).toMatchObject({
+      deviceId,
+      skillCount: 1,
+      schemaVersion: CATALOG_SCHEMA_VERSION,
+    });
+    expect(eventTypes(reopened)).toEqual(CREATED);
   });
 
   it.skipIf(!IS_POSIX)("keeps the database and its sidecars private", async () => {
@@ -412,8 +421,12 @@ describe("opening a catalog file", () => {
     expect(await fs.readdir(home.homeDir)).toEqual([]);
 
     await createCatalog();
-    const db = await open({ readonly: true, migrations: WITH_V2 });
-    expect(db.getHealth()).toMatchObject({ initialized: true, suspended: false, schemaVersion: 1 });
+    const db = await open({ readonly: true, migrations: WITH_NEXT });
+    expect(db.getHealth()).toMatchObject({
+      initialized: true,
+      suspended: false,
+      schemaVersion: CATALOG_SCHEMA_VERSION,
+    });
     expect(() => db.setMeta("a", "b")).toThrow(expect.objectContaining({ code: "read-only" }));
     // A write disguised as a query is stopped by the connection itself.
     expect(() => db.all("DELETE FROM catalog_meta RETURNING key")).toThrow(
@@ -542,31 +555,142 @@ describe("migrations", () => {
     before.close();
     expect(await backups()).toEqual([]);
 
-    const db = await open({ migrations: WITH_V2 });
-    expect(db.getHealth()).toMatchObject({ schemaVersion: 2, suspended: false, skillCount: 1 });
-    expect(db.all("SELECT * FROM added_in_v2")).toEqual([]);
-    expect(eventTypes(db)).toEqual(["catalog_initialized", "catalog_migrated"]);
+    const db = await open({ migrations: WITH_NEXT });
+    expect(db.getHealth()).toMatchObject({
+      schemaVersion: NEXT_VERSION,
+      suspended: false,
+      skillCount: 1,
+    });
+    expect(db.all("SELECT * FROM added_next")).toEqual([]);
+    expect(eventTypes(db)).toEqual([...CREATED, "catalog_migrated"]);
 
     const [name, ...others] = await backups();
     expect(others).toEqual([]);
-    expect(name).toMatch(/^catalog-v1-\d{8}T\d{9}Z-[0-9a-f]{8}\.db$/);
+    expect(name).toMatch(
+      new RegExp(`^catalog-v${CATALOG_SCHEMA_VERSION}-\\d{8}T\\d{9}Z-[0-9a-f]{8}\\.db$`),
+    );
     const backupFile = path.join(context.catalogBackupsDir, name ?? "");
     if (IS_POSIX) {
       expect((await fs.stat(backupFile)).mode & 0o777).toBe(0o600);
     }
     const restored = await open({ dbFile: backupFile, readonly: true });
     expect(restored.integrityCheck()).toEqual({ ok: true, problems: [] });
-    expect(restored.getHealth()).toMatchObject({ schemaVersion: 1, skillCount: 1 });
+    expect(restored.getHealth()).toMatchObject({
+      schemaVersion: CATALOG_SCHEMA_VERSION,
+      skillCount: 1,
+    });
 
     db.close();
-    await createCatalog({ migrations: WITH_V2 });
+    await createCatalog({ migrations: WITH_NEXT });
     expect(await backups()).toHaveLength(1);
+  });
+
+  describe("from schema version 1", () => {
+    const V1_ONLY = CATALOG_MIGRATIONS.slice(0, 1);
+
+    /** A catalog of the first release, with a row in every table. */
+    async function createV1(): Promise<void> {
+      const db = await open({ migrations: V1_ONLY });
+      addSkill(db);
+      db.run(
+        "INSERT INTO sources VALUES ('src-1', 'local-unmanaged', NULL, '/origin', 'reviewed', ?)",
+        NOW,
+      );
+      addRevision(db, { source_id: "src-1" });
+      addInstallation(db, { marker_nonce: "n".repeat(48), drift_state: "drifted" });
+      db.run("INSERT INTO object_refs VALUES (?, ?, ?)", "d".repeat(64), 7, NOW);
+      db.close();
+    }
+
+    const TABLES = ["skills", "sources", "skill_revisions", "managed_installations", "object_refs"];
+    const rowsOf = (db: CatalogDatabase) =>
+      Object.fromEntries(TABLES.map((table) => [table, db.all(`SELECT * FROM ${table}`)]));
+
+    it("backs the catalog up, keeps every row and adds the marker status", async () => {
+      await createV1();
+      const before = await open({ migrations: V1_ONLY, readonly: true });
+      expect(before.getHealth()).toMatchObject({ schemaVersion: 1, suspended: false });
+      const rows = rowsOf(before);
+      const deviceId = before.getMeta("device_id");
+      before.close();
+
+      const db = await open();
+      expect(db.getHealth()).toMatchObject({
+        schemaVersion: 2,
+        suspended: false,
+        deviceId,
+        skillCount: 1,
+        revisionCount: 1,
+        installationCount: 1,
+        objectCount: 1,
+      });
+      expect(rowsOf(db)).toEqual({
+        ...rows,
+        managed_installations: rows["managed_installations"]!.map((row) => ({
+          ...row,
+          last_marker_status: null,
+        })),
+      });
+      expect(eventTypes(db)).toEqual(["catalog_initialized", "catalog_migrated"]);
+      expect(db.integrityCheck()).toEqual({ ok: true, problems: [] });
+      const setStatus = (status: string) =>
+        db.run("UPDATE managed_installations SET last_marker_status = ?", status);
+      setStatus("mismatch");
+      expect(() => setStatus("forged")).toThrow(constraint(/CHECK constraint failed/));
+
+      const [name, ...others] = await backups();
+      expect(others).toEqual([]);
+      expect(name).toMatch(/^catalog-v1-/);
+      const backup = await open({
+        dbFile: path.join(context.catalogBackupsDir, name ?? ""),
+        migrations: V1_ONLY,
+        readonly: true,
+      });
+      expect(backup.integrityCheck()).toEqual({ ok: true, problems: [] });
+      expect(backup.getHealth()).toMatchObject({ schemaVersion: 1, suspended: false });
+      expect(rowsOf(backup)).toEqual(rows);
+
+      db.close();
+      await createCatalog();
+      expect(await backups()).toEqual([name]);
+    });
+
+    it("can be read before anything has upgraded it, and while it is suspended", async () => {
+      await createV1();
+      const read = async () => {
+        const db = await open({ readonly: true });
+        const store = new CatalogStore(db);
+        const found = [
+          store.getInstallation("inst-1"),
+          store.findInstallationByRealPath("/skills/demo"),
+          ...store.listInstallations({ skillId: "skill-1" }),
+        ];
+        const { schemaVersion, suspended } = db.getHealth();
+        db.close();
+        return { found, schemaVersion, suspended };
+      };
+      const installation = expect.objectContaining({
+        installationId: "inst-1",
+        driftState: "drifted",
+        lastMarkerStatus: null,
+      });
+      const found = [installation, installation, installation];
+      expect(await read()).toEqual({ found, schemaVersion: 1, suspended: false });
+      expect(await backups()).toEqual([]);
+
+      const db = await open({ migrations: V1_ONLY });
+      db.suspend("for the test");
+      db.close();
+      // Even a writable open does not upgrade a suspended catalog.
+      (await open()).close();
+      expect(await read()).toEqual({ found, schemaVersion: 1, suspended: true });
+    });
   });
 
   it("rolls a failed upgrade back and keeps the old version readable", async () => {
     await createCatalog();
     const broken: CatalogMigration = {
-      version: 2,
+      version: NEXT_VERSION,
       description: "fails halfway",
       up: (db) => {
         db.exec("CREATE TABLE half_done (id TEXT)");
@@ -575,7 +699,7 @@ describe("migrations", () => {
     };
     const failed = await open({ migrations: [...CATALOG_MIGRATIONS, broken] });
     expect(failed.getHealth()).toMatchObject({
-      schemaVersion: 1,
+      schemaVersion: CATALOG_SCHEMA_VERSION,
       suspended: true,
       suspendReason: expect.stringContaining("syntax error"),
     });
@@ -584,47 +708,52 @@ describe("migrations", () => {
     failed.close();
 
     // Not recorded in the file: a fixed release can upgrade it.
-    const fixed = await open({ migrations: WITH_V2 });
-    expect(fixed.getHealth()).toMatchObject({ schemaVersion: 2, suspended: false });
+    const fixed = await open({ migrations: WITH_NEXT });
+    expect(fixed.getHealth()).toMatchObject({ schemaVersion: NEXT_VERSION, suspended: false });
     expect(fixed.all("SELECT name FROM sqlite_schema WHERE name = 'half_done'")).toEqual([]);
   });
 
   it("does not upgrade when the backup cannot be written", async () => {
     await createCatalog();
     await fs.writeFile(context.catalogBackupsDir, "in the way");
-    const db = await open({ migrations: WITH_V2 });
-    expect(db.getHealth()).toMatchObject({ schemaVersion: 1, suspended: true });
+    const db = await open({ migrations: WITH_NEXT });
+    expect(db.getHealth()).toMatchObject({
+      schemaVersion: CATALOG_SCHEMA_VERSION,
+      suspended: true,
+    });
   });
 
   it("fails closed on a schema from a newer release", async () => {
-    await createCatalog({ migrations: WITH_V2 });
+    await createCatalog({ migrations: WITH_NEXT });
     const db = await open();
     expect(db.getHealth()).toMatchObject({
       initialized: true,
-      schemaVersion: 2,
+      schemaVersion: NEXT_VERSION,
       suspended: true,
-      suspendReason: expect.stringContaining("version 2 is newer"),
+      suspendReason: expect.stringContaining(`version ${NEXT_VERSION} is newer`),
     });
     expect(() => db.assertWritable()).toThrow(CatalogSuspendedError);
     await expect(db.runMigrations()).rejects.toBeInstanceOf(CatalogSuspendedError);
     db.close();
 
     // Neither wiped nor downgraded, and not marked in the file either.
-    expect((await open({ migrations: WITH_V2 })).getHealth()).toMatchObject({
-      schemaVersion: 2,
+    expect((await open({ migrations: WITH_NEXT })).getHealth()).toMatchObject({
+      schemaVersion: NEXT_VERSION,
       suspended: false,
     });
   });
 
   it("fails closed on a migration history with a gap", async () => {
-    await createCatalog({ migrations: WITH_V2 });
+    await createCatalog({ migrations: WITH_NEXT });
     tamper("DELETE FROM schema_migrations WHERE version = 1");
-    const db = await open({ migrations: WITH_V2 });
+    const db = await open({ migrations: WITH_NEXT });
     expect(db.suspendReason).toContain("unexpected migration history");
   });
 
   it("rejects migrations that are not numbered 1, 2, 3, ...", async () => {
-    await expect(open({ migrations: [V2] })).rejects.toMatchObject({ code: "invalid-migrations" });
+    await expect(open({ migrations: [NEXT] })).rejects.toMatchObject({
+      code: "invalid-migrations",
+    });
   });
 
   it("falls back to VACUUM INTO where node:sqlite has no backup()", async () => {
@@ -641,9 +770,9 @@ describe("migrations", () => {
       const upgraded = await older.openCatalogDatabase({
         dbFile: context.catalogDbFile,
         backupsDir: context.catalogBackupsDir,
-        migrations: WITH_V2,
+        migrations: WITH_NEXT,
       });
-      expect(upgraded.getHealth()).toMatchObject({ schemaVersion: 2, suspended: false });
+      expect(upgraded.getHealth()).toMatchObject({ schemaVersion: NEXT_VERSION, suspended: false });
       upgraded.close();
     } finally {
       vi.doUnmock("node:sqlite");
@@ -655,7 +784,10 @@ describe("migrations", () => {
       expect((await fs.stat(backupFile)).mode & 0o777).toBe(0o600);
     }
     const restored = await open({ dbFile: backupFile, readonly: true });
-    expect(restored.getHealth()).toMatchObject({ schemaVersion: 1, skillCount: 1 });
+    expect(restored.getHealth()).toMatchObject({
+      schemaVersion: CATALOG_SCHEMA_VERSION,
+      skillCount: 1,
+    });
   });
 });
 
@@ -748,7 +880,7 @@ describe("suspend", () => {
     const other = await open();
     expect(db.suspend("fsck found missing objects")).toBe(true);
     expect(db.suspend("a later reason")).toBe(false);
-    expect(eventTypes(db)).toEqual(["catalog_initialized", "catalog_suspended"]);
+    expect(eventTypes(db)).toEqual([...CREATED, "catalog_suspended"]);
     expect(() => addSkill(db)).toThrow(CatalogSuspendedError);
     expect(() => db.all("DELETE FROM catalog_meta RETURNING key")).toThrow(CatalogDbError);
 
@@ -756,12 +888,12 @@ describe("suspend", () => {
     db.close();
     other.close();
 
-    const reopened = await open({ migrations: WITH_V2 });
+    const reopened = await open({ migrations: WITH_NEXT });
     expect(reopened.getHealth()).toMatchObject({
       suspended: true,
       suspendReason: "fsck found missing objects",
       // A suspended catalog is not upgraded either.
-      schemaVersion: 1,
+      schemaVersion: CATALOG_SCHEMA_VERSION,
     });
   });
 
@@ -831,6 +963,6 @@ describe("withCatalogLock", () => {
     );
     const db = await open();
     expect(db.getMeta("counter")).toBe("15");
-    expect(eventTypes(db)).toEqual(["catalog_initialized"]);
+    expect(eventTypes(db)).toEqual(CREATED);
   }, 40_000);
 });

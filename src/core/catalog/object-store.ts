@@ -645,13 +645,22 @@ export function detectRiskFlags(
   };
 }
 
+/** Directories a package must not contain; see `findDirectoriesNamed`. */
+export function findRejectedDirectories(rootDir: string): Promise<string[]> {
+  return findDirectoriesNamed(rootDir, isRejectedDirName);
+}
+
 /**
- * Posix relative paths of directories a package must not contain, sorted.
- * Links are never followed, and unreadable directories are skipped because
+ * Posix relative paths of the directories whose name matches, sorted. Neither
+ * they nor the caches that the catalog excludes everywhere are entered. Links
+ * are never followed, and unreadable directories are skipped because
  * `computeTreeDigest` already reports them.
  */
-export async function findRejectedDirectories(rootDir: string): Promise<string[]> {
-  const rejected: string[] = [];
+export async function findDirectoriesNamed(
+  rootDir: string,
+  matches: (name: string) => boolean,
+): Promise<string[]> {
+  const found: string[] = [];
   const visit = async (dirAbsolute: string, dirRel: string): Promise<void> => {
     const names = await fs.readdir(dirAbsolute).catch(() => []);
     for (const name of names) {
@@ -661,13 +670,13 @@ export async function findRejectedDirectories(rootDir: string): Promise<string[]
         continue;
       }
       const rel = dirRel === "" ? name : `${dirRel}/${name}`;
-      if (isRejectedDirName(name)) {
-        rejected.push(rel);
+      if (matches(name)) {
+        found.push(rel);
       } else {
         await visit(childAbsolute, rel);
       }
     }
   };
   await visit(rootDir, "");
-  return rejected.sort();
+  return found.sort();
 }

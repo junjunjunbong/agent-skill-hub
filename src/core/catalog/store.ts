@@ -9,6 +9,7 @@ import type {
   CatalogSourceKind,
   CatalogTrustState,
   InstallationDriftState,
+  InstallationMarkerStatus,
   ManagedInstallationDto,
 } from "../../shared/contracts/catalog.js";
 import { toSupportedOs, type SupportedOs } from "../../shared/os.js";
@@ -196,6 +197,16 @@ export interface InstallationRevisionUpdate {
   installedTreeDigest: string;
   markerNonce: string | null;
   driftState: InstallationDriftState;
+  /** Null when a marker has yet to be checked; left as it is when omitted. */
+  lastMarkerStatus?: InstallationMarkerStatus | null;
+  lastVerifiedAt: string | null;
+  updatedAt: string;
+}
+
+/** What one check of an installation found. */
+export interface InstallationCheckUpdate {
+  driftState: InstallationDriftState;
+  lastMarkerStatus: InstallationMarkerStatus | null;
   lastVerifiedAt: string | null;
   updatedAt: string;
 }
@@ -204,7 +215,7 @@ export interface RecordEventInput {
   eventType: CatalogEventType;
   skillId?: string | null;
   revisionId?: string | null;
-  /** Ids, counts, states and digests only: NEVER file contents, tokens or prompts. */
+  /** Ids, paths, counts, states and digests only: NEVER file contents, tokens or prompts. */
   detail?: Record<string, unknown>;
   now: string;
 }
@@ -499,7 +510,8 @@ export class CatalogStore {
   // --- managed_installations ---
 
   /** Records a managed copy; one real path can only be managed once. */
-  createInstallation(inst: ManagedInstallationDto): ManagedInstallationDto {
+  createInstallation(input: ManagedInstallationDto): ManagedInstallationDto {
+    const inst = { ...input, lastMarkerStatus: input.lastMarkerStatus ?? null };
     return this.transaction(() => {
       this.requireRevisionOf(inst.skillId, inst.installedRevisionId);
       const exists = (cause?: unknown) =>
@@ -512,10 +524,7 @@ export class CatalogStore {
         throw exists();
       }
       try {
-        this.insert("managed_installations", INSTALLATION_COLUMNS, {
-          ...inst,
-          lastMarkerStatus: inst.lastMarkerStatus ?? null,
-        });
+        this.insert("managed_installations", INSTALLATION_COLUMNS, inst);
       } catch (error) {
         throw violatesUnique(error, "managed_installations.real_path") ? exists(error) : error;
       }
@@ -562,6 +571,19 @@ export class CatalogStore {
     }
   }
 
+  /** Like `updateInstallationDrift`, for a check that also looked at the marker. */
+  updateInstallationCheck(installationId: string, update: InstallationCheckUpdate): void {
+    this.transaction(() => {
+      this.updateInstallationDrift(
+        installationId,
+        update.driftState,
+        update.lastVerifiedAt,
+        update.updatedAt,
+      );
+      this.setLastMarkerStatus(installationId, update.lastMarkerStatus);
+    });
+  }
+
   /** Points an installation at another revision of the same skill. */
   updateInstallationRevision(installationId: string, update: InstallationRevisionUpdate): void {
     this.transaction(() => {
@@ -583,6 +605,9 @@ export class CatalogStore {
         update.updatedAt,
         installationId,
       );
+      if (update.lastMarkerStatus !== undefined) {
+        this.setLastMarkerStatus(installationId, update.lastMarkerStatus);
+      }
     });
   }
 
@@ -679,10 +704,37 @@ export class CatalogStore {
     }
   }
 
+  private setLastMarkerStatus(
+    installationId: string,
+    status: InstallationMarkerStatus | null,
+  ): void {
+    this.db.run(
+      "UPDATE managed_installations SET last_marker_status = ? WHERE installation_id = ?",
+      status,
+      installationId,
+    );
+  }
+
+  /**
+   * False on a catalog of schema version 1. Only a writable open upgrades it, so
+   * until then, and for as long as it is suspended, reads have to do without.
+   */
+  private hasMarkerStatus(): boolean {
+    return (
+      this.db.get(
+        "SELECT 1 FROM pragma_table_info('managed_installations') WHERE name = ?",
+        INSTALLATION_COLUMNS.lastMarkerStatus,
+      ) !== undefined
+    );
+  }
+
   private selectInstallations(where: string, ...params: string[]): ManagedInstallationDto[] {
+    const { lastMarkerStatus, ...sinceV1 } = INSTALLATION_COLUMNS;
+    const markerStatus = this.hasMarkerStatus() ? `i.${lastMarkerStatus}` : "NULL";
     return this.db
       .all<ManagedInstallationDto>(
-        `SELECT ${select(INSTALLATION_COLUMNS, "i")} FROM managed_installations i ${where}
+        `SELECT ${select(sinceV1, "i")}, ${markerStatus} AS "lastMarkerStatus"
+       FROM managed_installations i ${where}
        ORDER BY i.created_at DESC, i.rowid DESC`,
         ...params,
       )

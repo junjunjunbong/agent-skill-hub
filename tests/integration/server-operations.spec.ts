@@ -230,7 +230,10 @@ describe("operations API", () => {
       ["op-1/rollback", {}],
       ["op-1/rollback", { confirm: false }],
       ["op-1/rollback", { confirm: true, force: true }],
-      ["recover", { path: skillDir }],
+      ["recover", {}],
+      ["recover", { confirm: false }],
+      ["recover", { confirm: "true" }],
+      ["recover", { confirm: true, path: skillDir }],
     ];
     for (const [url, body] of bodies) {
       const response = await post(inject, url, body);
@@ -294,7 +297,7 @@ describe("operations API", () => {
     expect(refused.statusCode).toBe(409);
     expect(refused.json()).toMatchObject({ error: "journal-suspended" });
     expect((await post(inject, "op-1/rollback", { confirm: true })).statusCode).toBe(409);
-    const recovery = await post(inject, "recover");
+    const recovery = await post(inject, "recover", { confirm: true });
     expect(recovery.statusCode).toBe(200);
     expect(recovery.json()).toMatchObject({
       suspended: true,

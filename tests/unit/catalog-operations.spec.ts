@@ -947,6 +947,24 @@ describe("update-managed", PARALLEL, () => {
     );
   });
 
+  it("reports a fake marker again once the directory was exchanged", async () => {
+    const world = await World.create();
+    const { dir, installation } = await world.deploy();
+    const { installationId } = installation;
+    const marker = path.join(dir, ".hub-managed.json");
+    const fakes = async () => {
+      await world.drift(installationId);
+      return (await world.events()).filter(({ eventType }) => eventType === "fake_marker_detected")
+        .length;
+    };
+    await fs.writeFile(marker, FAKE_MARKER);
+    expect([await fakes(), await fakes()]).toEqual([1, 1]);
+    await world.commit(await world.planUpdate(installationId));
+    expect((await world.record(dir))?.lastMarkerStatus).toBeNull();
+    await fs.writeFile(marker, FAKE_MARKER);
+    expect([await fakes(), await fakes()]).toEqual([2, 2]);
+  });
+
   it("keeps the marker off unless there was one, and private directories private", async () => {
     const world = await World.create();
     const { dir, installation } = await world.deploy();
@@ -1332,6 +1350,135 @@ describe("rollback", PARALLEL, () => {
     });
     expect(errorCodes(await world.apply(forged))).toEqual(["backup-not-journaled"]);
     expect(await exists(dir)).toBe(false);
+  });
+});
+
+describe("environments that a skill creates when it is used", PARALLEL, () => {
+  /** As `python -m venv` and `npm install` leave them, links included. */
+  async function use(dir: string, owner: string): Promise<void> {
+    const files = {
+      ".venv/pyvenv.cfg": owner,
+      "scripts/node_modules/dep/index.js": owner,
+      "tools/VENV/pyvenv.cfg": owner,
+    };
+    for (const [rel, content] of Object.entries(files)) {
+      const file = path.join(dir, ...rel.split("/"));
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, content);
+    }
+    if (IS_POSIX) {
+      await fs.symlink("/usr/bin/python3", path.join(dir, ".venv", "python"));
+      await fs.symlink("../dep/index.js", path.join(dir, "scripts", "node_modules", "dep", "bin"));
+    }
+  }
+
+  const ownerOf = (dir: string): Promise<string | null> =>
+    fs.readFile(path.join(dir, ".venv", "pyvenv.cfg"), "utf8").catch(() => null);
+
+  it("leaves an installation current and says what was not compared", async () => {
+    const world = await World.create();
+    const { dir, installation } = await world.deploy();
+    const { installationId } = installation;
+    expect(await world.drift(installationId)).not.toHaveProperty("runtimeDirsPresent");
+    await use(dir, "first");
+    expect(await world.drift(installationId)).toMatchObject({
+      driftState: "current",
+      reasons: [],
+      runtimeDirsPresent: [".venv", "scripts/node_modules", "tools/VENV"],
+    });
+
+    // They hide nothing beside them.
+    await fs.appendFile(path.join(dir, "SKILL.md"), "edited\n");
+    expect(await world.drift(installationId)).toMatchObject({
+      driftState: "drifted",
+      runtimeDirsPresent: [".venv", "scripts/node_modules", "tools/VENV"],
+    });
+    await expectRefused(world, await world.planUpdate(installationId), /content changed/);
+  });
+
+  it("still counts a repository as a change", async () => {
+    const world = await World.create();
+    const { dir, installation } = await world.deploy();
+    await fs.mkdir(path.join(dir, ".git"));
+    await fs.writeFile(path.join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const { installationId } = installation;
+    expect((await world.drift(installationId)).driftState).toBe("drifted");
+    await expectRefused(world, await world.planUpdate(installationId), /content changed/);
+  });
+
+  it.runIf(IS_POSIX)("does not take a link for one of them", async () => {
+    const world = await World.create();
+    const { dir, installation } = await world.deploy();
+    await fs.symlink("/usr", path.join(dir, "node_modules"));
+    const check = await world.drift(installation.installationId);
+    expect(check).toMatchObject({
+      driftState: "unverified",
+      reasons: ["internal-symlink:node_modules"],
+    });
+    expect(check).not.toHaveProperty("runtimeDirsPresent");
+  });
+
+  it("does not keep an update or its rollback from working", async () => {
+    const world = await World.create();
+    const { result, dir, installation } = await world.deploy();
+    await use(dir, "first");
+    const plan = await world.planUpdate(installation.installationId);
+    const updated = await world.commit(plan);
+    await world.expectVersion(dir, 2);
+    // It belongs to the old version, and goes with it.
+    expect(await ownerOf(dir)).toBeNull();
+    expect(await ownerOf(plan.items[0]!.backupPath!)).toBe("first");
+
+    await use(dir, "second");
+    expect((await world.service().rollback(updated.operationId)).state).toBe("ROLLED_BACK");
+    await world.expectVersion(dir, 1);
+    expect(await ownerOf(dir)).toBe("first");
+    expect((await world.drift(installation.installationId)).driftState).toBe("current");
+
+    expect((await world.service().rollback(result.operationId)).state).toBe("ROLLED_BACK");
+    expect(await exists(dir)).toBe(false);
+    expect(await world.record(dir)).toBeNull();
+  });
+
+  it("does not keep an interrupted update from being settled", async () => {
+    const world = await World.create();
+    const { dir, installation } = await world.deploy();
+    await use(dir, "first");
+    const plan = await world.planUpdate(installation.installationId);
+    await expect(world.apply(plan, { hooks: crashAt("APPLYING", true) })).rejects.toBeInstanceOf(
+      Crash,
+    );
+    await use(dir, "second");
+    expect((await world.service().recover()).actions).toMatchObject([{ toState: "COMMITTED" }]);
+    await world.expectVersion(dir, 2);
+    expect(await world.record(dir)).toMatchObject({ installedRevisionId: world.revisions[1] });
+  });
+
+  it("does not accept one in a copy that nobody can have used yet", async () => {
+    const world = await World.create();
+    const plan = await world.planDeploy();
+    const result = await world.apply(plan, {
+      hooks: {
+        afterState: async (state) => {
+          if (state === "BACKUP_READY") {
+            const [staged = ""] = await fs.readdir(world.targetRoot);
+            expect(staged).toContain(STAGING_PREFIX);
+            await use(path.join(world.targetRoot, staged), "planted");
+          }
+        },
+      },
+    });
+    expect(result.state).toBe("ROLLED_BACK");
+    expect(errorCodes(result)).toEqual(["staging-changed"]);
+    expect(await fs.readdir(world.targetRoot)).toEqual([]);
+  });
+
+  it("is still refused on import", async () => {
+    const world = await World.create();
+    await use(world.sourceDir, "source");
+    await expect(world.import(world.skillId)).rejects.toMatchObject({
+      code: "rejected-directory",
+    });
   });
 });
 

@@ -231,7 +231,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
             state,
           })),
         },
-        "the operation journal needs attention; run: agent-skill-hub journal --recover",
+        "the operation journal needs attention; run: agent-skill-hub journal --recover --confirm",
       );
     }
   } catch (error) {

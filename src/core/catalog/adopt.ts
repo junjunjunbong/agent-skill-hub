@@ -11,17 +11,19 @@ import {
   DEFAULT_MAX_CATALOG_ENTRIES,
   type CatalogImportResult,
   type CatalogRevisionDto,
+  type CatalogRevisionManifestDto,
   type CatalogSkillDto,
   type CatalogSourceDto,
   type CatalogSourceKind,
   type CatalogTrustState,
 } from "../../shared/contracts/catalog.js";
-import type { TreeDigestManifestEntry } from "../../shared/contracts/skills.js";
+import type { TreeDigestManifestEntry, TreeDigestResult } from "../../shared/contracts/skills.js";
 import { toSupportedOs, type SupportedOs } from "../../shared/os.js";
 import {
   computeTreeDigest,
   DEFAULT_MAX_DIGEST_DEPTH,
   serializeTreeDigestManifest,
+  type ComputeTreeDigestOptions,
 } from "../identity/tree-digest.js";
 import { isPathInside } from "../paths.js";
 import { parseSkillMd, readSkillMd } from "../scanner/skill-md.js";
@@ -29,7 +31,8 @@ import type { AppContext } from "../storage/app-context.js";
 import { syncDirectory } from "../storage/atomic.js";
 import { checkSafeRelativePath } from "../storage/boundary.js";
 import type { CatalogDatabase } from "./db.js";
-import { CATALOG_DIGEST_EXCLUSIONS } from "./drift.js";
+// The two modules use each other, so neither may do so while it is loaded.
+import { CATALOG_DIGEST_EXCLUSIONS, isRuntimeDirName } from "./drift.js";
 import {
   checkPackagePortability,
   type ObjectStore,
@@ -133,12 +136,20 @@ export interface StageDirectoryOptions {
   maxEntries?: number;
   /** Directory levels below the source; defaults to the limit of the digest. */
   maxDepth?: number;
+  /**
+   * Leaves out the environments that an installed skill created when it was used
+   * and names them in `skippedDirs`. By default they are refused like `.git`,
+   * which always is.
+   */
+  skipRuntimeDirs?: boolean;
 }
 
 export interface StagedDirectory {
   sourceReal: string;
   fileCount: number;
   totalBytes: number;
+  /** Posix paths, sorted; always empty without `skipRuntimeDirs`. */
+  skippedDirs: string[];
 }
 
 function errnoOf(error: unknown): string {
@@ -155,9 +166,10 @@ function isSameEntry(left: BigIntStats, right: BigIntStats): boolean {
  * ALWAYS removes it afterwards, because a failure leaves a partial copy.
  *
  * Refuses rather than omits: apart from the regenerable files that the catalog
- * excludes everywhere, whatever cannot be copied faithfully fails the whole
- * copy. Every file is read through one descriptor that is checked before and
- * after, so a package that is being edited is noticed and not mixed up.
+ * excludes everywhere, and from what `skipRuntimeDirs` asks for, whatever cannot
+ * be copied faithfully fails the whole copy. Every file is read through one
+ * descriptor that is checked before and after, so a package that is being edited
+ * is noticed and not mixed up.
  */
 export async function stageDirectoryCopy(
   sourceLexicalPath: string,
@@ -191,6 +203,7 @@ export async function stageDirectoryCopy(
 
   let fileCount = 0;
   let totalBytes = 0;
+  const skippedDirs: string[] = [];
 
   const changed = (rel: string, detail: string) =>
     new CatalogAdoptError(
@@ -318,6 +331,10 @@ export async function stageDirectoryCopy(
         if (CATALOG_EXCLUDED_DIR_NAMES.has(name)) {
           continue;
         }
+        if (opts.skipRuntimeDirs === true && isRuntimeDirName(name)) {
+          skippedDirs.push(childRel);
+          continue;
+        }
         if (CATALOG_REJECTED_DIR_NAMES.has(name.toLowerCase())) {
           throw new CatalogAdoptError(
             "rejected-directory",
@@ -369,7 +386,7 @@ export async function stageDirectoryCopy(
     throw new CatalogAdoptError("source-not-directory", `${sourceLexicalPath} is not a directory`);
   }
   await copyDirectory(sourceReal, "", 0, root);
-  return { sourceReal, fileCount, totalBytes };
+  return { sourceReal, fileCount, totalBytes, skippedDirs: skippedDirs.sort() };
 }
 
 /** What an import is about to commit, or found already committed. */
@@ -406,6 +423,15 @@ export interface ImportDirectoryOptions {
    * head already is refused as `duplicate-revision`.
    */
   reuseExistingRevision?: boolean;
+  /**
+   * With `skillId`: the revision of that skill which the content was edited from,
+   * and so its only parent. The head moves along only if it is that revision. If
+   * the same edit was captured before, that revision is used again; content that
+   * was not edited at all is refused as `duplicate-revision`.
+   */
+  editedFromRevisionId?: string;
+  /** See `StageDirectoryOptions`; what was left out is named in the warnings. */
+  skipRuntimeDirs?: boolean;
   /** Runs when the content is stored but nothing is committed; may refuse by throwing. */
   beforeCommit?: (stored: { sourceReal: string; treeDigest: string }) => Promise<void>;
   /** Runs last inside the transaction of the import, which fails if it throws. */
@@ -413,7 +439,7 @@ export interface ImportDirectoryOptions {
 }
 
 export interface ImportDirectoryResult extends CatalogImportResult {
-  /** True when `reuseExistingRevision` found the content and added no revision. */
+  /** True when the content was found in a revision of the skill and none was added. */
   reusedRevision: boolean;
 }
 
@@ -446,11 +472,16 @@ export async function importDirectoryToCatalog(
   await fs.mkdir(stagingPath, { mode: 0o700 });
   try {
     await assertOutsideCatalog(opts.sourceLexicalPath, context.configDir, os);
-    const { sourceReal } = await stageDirectoryCopy(opts.sourceLexicalPath, stagingPath, {
-      boundaryRealDirs: opts.boundaryRealDirs,
-      os,
-      ...limits,
-    });
+    const { sourceReal, skippedDirs } = await stageDirectoryCopy(
+      opts.sourceLexicalPath,
+      stagingPath,
+      {
+        boundaryRealDirs: opts.boundaryRealDirs,
+        os,
+        ...limits,
+        skipRuntimeDirs: opts.skipRuntimeDirs === true,
+      },
+    );
     const stored = await objectStore.storeDirectoryPackage(stagingPath, { ...limits, os });
     const fallbackName = opts.slug ?? path.basename(sourceReal);
     const entryName = await readEntryName(stagingPath, fallbackName);
@@ -469,7 +500,10 @@ export async function importDirectoryToCatalog(
       storedObjectCount: stored.storedObjectCount,
       reusedObjectCount: stored.reusedObjectCount,
       reusedRevision: committed.reusedRevision,
-      warnings: importWarnings(opts, stored, committed),
+      warnings: [
+        ...(skippedDirs.length === 0 ? [] : [`skipped-runtime-dirs:${skippedDirs.join(",")}`]),
+        ...importWarnings(opts, stored, committed),
+      ],
     };
   } finally {
     await fs.rm(stagingPath, { recursive: true, force: true });
@@ -496,7 +530,7 @@ async function assertOutsideCatalog(
   }
 }
 
-function requireActiveSkill(store: CatalogStore, skillId: string): CatalogSkillDto {
+export function requireActiveSkill(store: CatalogStore, skillId: string): CatalogSkillDto {
   const skill = store.getSkill(skillId);
   if (skill === null) {
     throw new CatalogStoreError("skill-not-found", `no such skill: ${skillId}`);
@@ -527,14 +561,23 @@ function commitImport(
   stored: StoredPackage,
   { sourceReal, entryName, now }: { sourceReal: string; entryName: string; now: string },
 ): CommittedImport & { reusedRevision: boolean } {
-  const { store } = opts;
+  const { store, editedFromRevisionId } = opts;
   const { treeDigest, riskFlags } = stored;
 
   const existing = opts.skillId === undefined ? null : requireActiveSkill(store, opts.skillId);
-  if (existing !== null && opts.reuseExistingRevision === true) {
+  if (
+    existing !== null &&
+    (opts.reuseExistingRevision === true || editedFromRevisionId !== undefined)
+  ) {
     const revision = store
       .listRevisionsForSkill(existing.skillId)
-      .find((candidate) => candidate.treeDigest === treeDigest);
+      .find(
+        (candidate) =>
+          candidate.treeDigest === treeDigest &&
+          (editedFromRevisionId === undefined ||
+            (candidate.parentRevisionIds.length === 1 &&
+              candidate.parentRevisionIds[0] === editedFromRevisionId)),
+      );
     const source = revision?.sourceId ? store.getSource(revision.sourceId) : null;
     if (revision !== undefined && source !== null) {
       return { skill: existing, revision, source, reusedRevision: true };
@@ -542,12 +585,14 @@ function commitImport(
   }
 
   const headRevisionId = existing?.headRevisionId ?? null;
-  const head = headRevisionId === null ? null : store.getRevision(headRevisionId);
-  if (existing !== null && head?.treeDigest === treeDigest) {
+  const parentRevisionId = editedFromRevisionId ?? headRevisionId;
+  const parent = parentRevisionId === null ? null : store.getRevision(parentRevisionId);
+  if (existing !== null && parent?.treeDigest === treeDigest) {
     // The unique constraint misses this, because the parents would differ.
     throw new CatalogStoreError(
       "duplicate-revision",
-      `the content is identical to the current revision of skill ${existing.skillId}`,
+      `the content is identical to the ${editedFromRevisionId === undefined ? "current" : "installed"} ` +
+        `revision of skill ${existing.skillId}`,
     );
   }
 
@@ -572,7 +617,7 @@ function commitImport(
   const revision = store.insertRevision({
     revisionId: randomUUID(),
     skillId,
-    parentRevisionIds: headRevisionId === null ? [] : [headRevisionId],
+    parentRevisionIds: parentRevisionId === null ? [] : [parentRevisionId],
     treeDigest,
     manifestFormat: 1,
     skillMdHash: stored.skillMdHash,
@@ -584,7 +629,10 @@ function commitImport(
     note: stripControlChars(opts.note ?? "", MAX_NOTE_CHARS) || null,
     createdAt: now,
   });
-  store.setHeadRevision(skillId, revision.revisionId, now);
+  if (parentRevisionId === headRevisionId) {
+    // Otherwise the head has moved on, and an edit of an older revision stays beside it.
+    store.setHeadRevision(skillId, revision.revisionId, now);
+  }
 
   if (existing === null) {
     store.recordEvent({ eventType: "skill_created", skillId, detail: { slug: skill.slug }, now });
@@ -649,6 +697,78 @@ function importWarnings(
   return warnings;
 }
 
+/** What a directory has to contain; without `entries` only the digest can tell. */
+export type ExpectedContent = Pick<CatalogRevisionManifestDto, "treeDigest"> &
+  Partial<Pick<CatalogRevisionManifestDto, "entries">>;
+
+export interface VerifyDirectoryOptions {
+  /** Whose rules the directory was written under; defaults to the running platform. */
+  os?: SupportedOs;
+  /** What the directory may contain besides, e.g. `CATALOG_VERIFICATION_DIGEST_EXCLUSIONS`. */
+  exclusions: Pick<
+    ComputeTreeDigestOptions,
+    "excludedDirNames" | "excludedDirNamesAnyCase" | "excludedFileNames" | "excludedRootFileNames"
+  >;
+  boundaryRealDirs?: readonly string[];
+}
+
+export interface DirectoryVerification {
+  /** Never true when the directory could not be read completely. */
+  matches: boolean;
+  /** What is there, for saying why it does not match. */
+  live: TreeDigestResult;
+}
+
+/** The canonical text of a manifest as Windows sees it, which has no executable bit. */
+function manifestWithoutModes(entries: readonly TreeDigestManifestEntry[]): string {
+  return serializeTreeDigestManifest(entries.map((entry) => ({ ...entry, executable: false })));
+}
+
+/**
+ * Whether a directory has exactly the content of a revision. The one comparison
+ * behind extraction, drift checks, preflight, execution and rollback, so that
+ * they cannot come to different verdicts about the same directory.
+ *
+ * Windows cannot store the executable bit of a revision from another system, so
+ * there everything but that bit has to match: the same files with the same sizes
+ * and digests. Everywhere else the bit is content like any other.
+ */
+export async function verifyDirectoryMatchesManifest(
+  dirPath: string,
+  manifest: ExpectedContent,
+  opts: VerifyDirectoryOptions,
+): Promise<DirectoryVerification> {
+  const os = opts.os ?? toSupportedOs(process.platform);
+  const live = await computeTreeDigest(dirPath, {
+    ...opts.exclusions,
+    os,
+    ...(opts.boundaryRealDirs === undefined ? {} : { boundaryRealDirs: opts.boundaryRealDirs }),
+  });
+  const matches =
+    live.complete &&
+    live.digest !== null &&
+    (live.digest === manifest.treeDigest ||
+      (os === "win32" &&
+        manifest.entries !== undefined &&
+        manifestWithoutModes(live.entries) === manifestWithoutModes(manifest.entries)));
+  return { matches, live };
+}
+
+/**
+ * What `verifyDirectoryMatchesManifest` needs to know about a revision. Only
+ * Windows has a use for the manifest. When it cannot be read, nothing says which
+ * bits are missing, and only an identical digest is accepted.
+ */
+export async function loadExpectedContent(
+  treeDigest: string,
+  os: SupportedOs,
+  manifests: Pick<ObjectStore, "readManifest"> | undefined,
+): Promise<ExpectedContent> {
+  const manifest =
+    os === "win32" ? await manifests?.readManifest(treeDigest).catch(() => null) : null;
+  return manifest?.treeDigest === treeDigest ? manifest : { treeDigest };
+}
+
 export interface ExtractSkillOptions {
   /** Decides executable bits and path semantics; defaults to the running platform. */
   os?: SupportedOs;
@@ -662,11 +782,6 @@ export interface ExtractedSkill {
   totalBytes: number;
 }
 
-/** The canonical text of a manifest as Windows sees it, which has no executable bit. */
-function manifestWithoutModes(entries: readonly TreeDigestManifestEntry[]): string {
-  return serializeTreeDigestManifest(entries.map((entry) => ({ ...entry, executable: false })));
-}
-
 /**
  * Writes one revision out as an ordinary directory of independent copies.
  * Nothing in it links back into the object store, so editing the result can
@@ -675,9 +790,6 @@ function manifestWithoutModes(entries: readonly TreeDigestManifestEntry[]): stri
  * `destDir` must not exist, not even as a dangling link, while its parent
  * must. The result is digested again before this resolves; if anything fails,
  * what was created is removed, so `destDir` is either complete or absent.
- *
- * Windows cannot store the executable bit of a revision from another system, so
- * there everything but that bit has to match.
  */
 export async function extractSkillToDirectory(
   objectStore: ObjectStore,
@@ -686,7 +798,8 @@ export async function extractSkillToDirectory(
   opts: ExtractSkillOptions = {},
 ): Promise<ExtractedSkill> {
   const os = opts.os ?? toSupportedOs(process.platform);
-  const { entries } = await objectStore.readManifest(treeDigest);
+  const manifest = await objectStore.readManifest(treeDigest);
+  const { entries } = manifest;
   const portability = checkPackagePortability(entries, opts);
   if (!portability.portable) {
     throw new CatalogAdoptError(
@@ -735,12 +848,10 @@ export async function extractSkillToDirectory(
         await handle.close();
       }
     }
-    const written = await computeTreeDigest(destDir, { ...CATALOG_DIGEST_EXCLUSIONS, os });
-    const matches =
-      os === "win32"
-        ? written.complete &&
-          manifestWithoutModes(written.entries) === manifestWithoutModes(entries)
-        : written.digest === treeDigest;
+    const { matches, live: written } = await verifyDirectoryMatchesManifest(destDir, manifest, {
+      os,
+      exclusions: CATALOG_DIGEST_EXCLUSIONS,
+    });
     if (!matches) {
       throw new CatalogAdoptError(
         "digest-mismatch",

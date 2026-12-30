@@ -86,6 +86,8 @@ Usage:
   agent-skill-hub catalog verify [options]
   agent-skill-hub catalog fsck [options]
   agent-skill-hub catalog retire <skillId> --confirm [options]
+  agent-skill-hub catalog accept-current <installationId> --confirm [options]
+  agent-skill-hub catalog forget <installationId> --confirm [options]
 
 start options:
   --port <number>   Preferred port (default ${DEFAULT_PORT}; next free port on conflict)
@@ -127,7 +129,7 @@ rollback options:
 journal options:
   --recover         Resolve operations that were interrupted
   --quarantine <f>  Move a corrupted journal record aside, by its reported file name
-  --confirm         Required with --quarantine; without it nothing is moved
+  --confirm         Required with --recover and --quarantine; without it nothing is changed
   --home <dir>      Override the home directory (testing/demos)
 
 permissions options (what plan, apply and rollback may do, and where):
@@ -143,12 +145,17 @@ catalog options (the catalog keeps immutable copies of skills in the Hub's own d
   --skill <id>      import: add a revision to this skill instead of a new skill
   --slug <s>        import: short name of the new skill
   --name <display>  import: display name of the new skill
-  --note <text>     import: reminder stored with the revision
+  --note <text>     import, accept-current: reminder stored with the revision
   --installation <id>  verify: check only this installation; repeat for several
-  --confirm         Required to import or retire; without it nothing is changed.
-                    Importing from outside the home directory needs read-content
+  --confirm         Required to import, retire, accept-current or forget; without it
+                    nothing is changed. Importing from outside the home directory
+                    needs read-content, and accept-current needs update-managed
   --json            Print the result as JSON and nothing else
   --home <dir>      Override the home directory (testing/demos)
+
+  accept-current keeps local edits: the present content of a managed installation
+  becomes a new revision and the one that is installed there. forget stops managing
+  an installation. Neither changes the content of the directory.
 
   status and list exit with 1 when the catalog is suspended, fsck when it finds an
   error, and verify when an installation is not what the catalog recorded.
@@ -221,7 +228,7 @@ async function warnAboutJournal(context: AppContext): Promise<void> {
     if (pendingOperations.length > 0) {
       console.warn(
         `warning: ${pendingOperations.length} operation(s) are unfinished; ` +
-          "resolve them with: agent-skill-hub journal --recover",
+          "resolve them with: agent-skill-hub journal --recover --confirm",
       );
     }
   } catch (error) {
@@ -577,6 +584,12 @@ async function runJournalCommand(argv: string[]): Promise<void> {
         "undone here; add --confirm to do it",
     );
   }
+  if (values.recover && !values.confirm) {
+    throw new UsageError(
+      "--recover settles interrupted operations, which can move files back to where they were; " +
+        "add --confirm to do it",
+    );
+  }
   const { operations } = await openServices(values.home);
   if (values.quarantine !== undefined) {
     const quarantinedPath = await operations.quarantineCorrupt(values.quarantine);
@@ -894,10 +907,15 @@ async function runCatalogVerifyCommand(argv: string[]): Promise<void> {
   printResult(values.json, verified, () =>
     verified.results.length === 0
       ? ["no installations are managed by the catalog"]
-      : verified.results.flatMap(({ installationId, driftState, lexicalPath, reasons }) => [
-          `${installationId}  ${driftState}  ${lexicalPath}`,
-          ...reasons.map((reason) => `  ${reason}`),
-        ]),
+      : verified.results.flatMap(
+          ({ installationId, driftState, lexicalPath, reasons, runtimeDirsPresent = [] }) => [
+            `${installationId}  ${driftState}  ${lexicalPath}`,
+            ...reasons.map((reason) => `  ${reason}`),
+            ...(runtimeDirsPresent.length === 0
+              ? []
+              : [`  not compared: ${runtimeDirsPresent.join(", ")}`]),
+          ],
+        ),
   );
   if (verified.results.some(({ driftState }) => driftState !== "current")) {
     process.exitCode = 1;
@@ -939,6 +957,58 @@ async function runCatalogRetireCommand(argv: string[]): Promise<void> {
   ]);
 }
 
+async function runCatalogAcceptCurrentCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      ...CATALOG_OPTIONS,
+      note: { type: "string" },
+      confirm: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+    strict: true,
+  });
+  const [installationId, ...extra] = positionals;
+  if (installationId === undefined || extra.length > 0 || !values.confirm) {
+    throw new UsageError(
+      "catalog accept-current needs exactly one installation id and --confirm; see catalog show",
+    );
+  }
+  const { catalog } = await openServices(values.home);
+  const accepted = await catalog.acceptCurrentContent({
+    installationId,
+    ...(values.note === undefined ? {} : { note: values.note }),
+    confirm: values.confirm,
+  });
+  printResult(values.json, accepted, () => [
+    `accepted the content of ${accepted.installation.lexicalPath}`,
+    `  revision: ${describeRevision(accepted.revision)}`,
+    `  objects: ${accepted.storedObjectCount} stored, ${accepted.reusedObjectCount} reused`,
+    ...accepted.warnings.map((warning) => `warning: ${warning}`),
+  ]);
+}
+
+async function runCatalogForgetCommand(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: { ...CATALOG_OPTIONS, confirm: { type: "boolean", default: false } },
+    allowPositionals: true,
+    strict: true,
+  });
+  const [installationId, ...extra] = positionals;
+  if (installationId === undefined || extra.length > 0 || !values.confirm) {
+    throw new UsageError(
+      "catalog forget needs exactly one installation id and --confirm; see catalog show",
+    );
+  }
+  const { catalog } = await openServices(values.home);
+  const forgotten = await catalog.forgetInstallation({ installationId, confirm: values.confirm });
+  printResult(values.json, forgotten, () => [
+    `forgot ${forgotten.installationId}  ${forgotten.lexicalPath}`,
+    "it is no longer managed; its files stay as they are",
+  ]);
+}
+
 const CATALOG_COMMANDS: ReadonlyMap<string | undefined, (argv: string[]) => Promise<void>> =
   new Map([
     ["status", runCatalogStatusCommand],
@@ -948,6 +1018,8 @@ const CATALOG_COMMANDS: ReadonlyMap<string | undefined, (argv: string[]) => Prom
     ["verify", runCatalogVerifyCommand],
     ["fsck", runCatalogFsckCommand],
     ["retire", runCatalogRetireCommand],
+    ["accept-current", runCatalogAcceptCurrentCommand],
+    ["forget", runCatalogForgetCommand],
   ]);
 
 async function runCatalogCommand([action, ...argv]: string[]): Promise<void> {

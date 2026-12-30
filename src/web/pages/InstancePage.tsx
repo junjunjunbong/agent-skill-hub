@@ -1,5 +1,7 @@
-import type { ReactNode } from "react";
-import type { FileTreeEntry } from "../../shared/contracts/skills.js";
+import { useState, type ReactNode } from "react";
+import type { CatalogImportResult } from "../../shared/contracts/catalog.js";
+import type { FileTreeEntry, SkillInstanceDto } from "../../shared/contracts/skills.js";
+import { ApiError } from "../api/client.js";
 import {
   HealthBadge,
   IssueList,
@@ -7,6 +9,7 @@ import {
   ScopeBadge,
 } from "../components/InventoryBadges.js";
 import { MarkdownView } from "../components/MarkdownView.js";
+import { useImportToCatalog } from "../features/catalog/useCatalog.js";
 import {
   useInstanceDetailQuery,
   useInstanceTreeQuery,
@@ -86,6 +89,171 @@ function FileTree({ entries, truncated }: { entries: FileTreeEntry[]; truncated:
         </p>
       )}
     </>
+  );
+}
+
+const IMPORT_BUTTON =
+  "rounded bg-zinc-900 px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-zinc-700 disabled:opacity-50";
+
+function ImportSuccess({ result }: { result: CatalogImportResult }) {
+  const { skill, revision, warnings } = result;
+  return (
+    <div
+      role="status"
+      className="mt-3 rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-[13px] text-emerald-800"
+    >
+      <p>
+        {"Imported to the Library as "}
+        <a href={hrefTo(["library", skill.skillId])} className="font-semibold underline">
+          {skill.displayName}
+        </a>
+        {` · tree ${shortHash(revision.treeDigest)} · ${revision.fileCount} files`}
+      </p>
+      {warnings.length > 0 && (
+        <ul
+          aria-label="Import warnings"
+          className="mt-2 list-disc space-y-0.5 rounded border border-amber-200 bg-amber-50 py-1.5 pr-3 pl-6 text-[12px] text-amber-800"
+        >
+          {warnings.map((warning) => (
+            <li key={warning} className="break-words">
+              {warning}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function ImportForm({ instanceId }: { instanceId: string }) {
+  const importToCatalog = useImportToCatalog();
+  const [displayName, setDisplayName] = useState("");
+  const [note, setNote] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const { error } = importToCatalog;
+  const canSubmit = confirmed && !importToCatalog.isPending;
+
+  return (
+    <form
+      aria-label="Import to Library"
+      className="mt-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!canSubmit) {
+          return;
+        }
+        const trimmedName = displayName.trim();
+        const trimmedNote = note.trim();
+        importToCatalog.mutate(
+          {
+            instanceId,
+            ...(trimmedName === "" ? {} : { displayName: trimmedName }),
+            ...(trimmedNote === "" ? {} : { note: trimmedNote }),
+            confirm: true,
+          },
+          {
+            onSuccess: () => {
+              setDisplayName("");
+              setNote("");
+              setConfirmed(false);
+            },
+          },
+        );
+      }}
+    >
+      <div className="grid gap-3 md:grid-cols-2">
+        <label className="block text-[12px] font-medium text-zinc-600">
+          Display name (optional)
+          <input
+            value={displayName}
+            onChange={(event) => setDisplayName(event.target.value)}
+            maxLength={200}
+            placeholder="Defaults to the name in SKILL.md"
+            className="mt-1 w-full rounded border border-zinc-300 bg-white px-2 py-1.5 text-[12px]"
+          />
+        </label>
+        <label className="block text-[12px] font-medium text-zinc-600">
+          Note (optional)
+          <input
+            value={note}
+            onChange={(event) => setNote(event.target.value)}
+            maxLength={1000}
+            placeholder="Why this revision was imported"
+            className="mt-1 w-full rounded border border-zinc-300 bg-white px-2 py-1.5 text-[12px]"
+          />
+        </label>
+      </div>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+        <label className="flex items-start gap-2 text-[12px] text-zinc-700">
+          <input
+            type="checkbox"
+            checked={confirmed}
+            onChange={(event) => setConfirmed(event.target.checked)}
+            className="mt-0.5"
+          />
+          <span>
+            Confirm importing this directory (requires{" "}
+            <code className="font-mono text-[11px]">read-content</code> permission)
+          </span>
+        </label>
+        <button type="submit" disabled={!canSubmit} className={IMPORT_BUTTON}>
+          {importToCatalog.isPending ? "Importing…" : "Import to Library"}
+        </button>
+      </div>
+      {error !== null && (
+        <p role="alert" className="mt-3 text-[12px] break-words text-red-700">
+          Could not import: {error.message}
+          {error instanceof ApiError && error.code === "permission-denied" && (
+            <>
+              {" — "}
+              <a href={hrefTo(["settings"])} className="underline">
+                grant permissions in Settings
+              </a>
+            </>
+          )}
+        </p>
+      )}
+      {importToCatalog.data !== undefined && <ImportSuccess result={importToCatalog.data} />}
+    </form>
+  );
+}
+
+function ImportSection({ instance }: { instance: SkillInstanceDto }) {
+  return (
+    <Section title="Import to Library">
+      <p className="text-[13px] font-semibold text-zinc-700">
+        Copies files into the local Managed Catalog; your original directory is never modified.
+      </p>
+      {instance.linkType === "directory" ? (
+        <>
+          <p className="mt-1 text-[12px] text-zinc-500">
+            Each import creates a new managed skill with its first immutable revision.
+          </p>
+          {/* Keyed, so that a confirmation given for one directory never carries over. */}
+          <ImportForm key={instance.id} instanceId={instance.id} />
+        </>
+      ) : (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
+          <p id="import-unavailable" className="text-[12px] text-amber-700">
+            {`Only a real directory can be imported directly, and this instance is ${
+              instance.linkType === "unknown" ? "of unknown type" : `a ${instance.linkType}`
+            }.`}
+            {(instance.linkType === "symlink" || instance.linkType === "junction") &&
+              (instance.resolvedPath === null
+                ? " Its target cannot be resolved."
+                : " Import the directory it points to instead.")}
+          </p>
+          <button
+            type="button"
+            disabled
+            aria-describedby="import-unavailable"
+            className={IMPORT_BUTTON}
+          >
+            Import to Library
+          </button>
+        </div>
+      )}
+    </Section>
   );
 }
 
@@ -260,6 +428,8 @@ export function InstancePage({ instanceId }: { instanceId: string }) {
           </table>
         )}
       </Section>
+
+      <ImportSection instance={instance} />
 
       <Section title="File tree">
         {tree.isPending ? (

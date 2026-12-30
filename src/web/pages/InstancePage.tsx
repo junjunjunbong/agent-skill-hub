@@ -4,6 +4,7 @@ import type {
   CatalogSkillSummaryDto,
 } from "../../shared/contracts/catalog.js";
 import type { FileTreeEntry, SkillInstanceDto } from "../../shared/contracts/skills.js";
+import { escapeUnsafeText } from "../../shared/safe-text.js";
 import {
   HealthBadge,
   IssueList,
@@ -39,7 +40,7 @@ function PathRow({ label, value }: { label: string; value: string | null }) {
       ) : (
         <>
           <code className="min-w-0 flex-1 truncate rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[12px]">
-            {value}
+            {escapeUnsafeText(value)}
           </code>
           <button
             type="button"
@@ -74,7 +75,7 @@ function FileTree({ entries, truncated }: { entries: FileTreeEntry[]; truncated:
           return (
             <li key={entry.path} className="flex items-center gap-2 whitespace-nowrap">
               <span style={{ paddingLeft: `${depth * 16}px` }} className="min-w-0 truncate">
-                {entry.path.split("/").at(-1)}
+                {escapeUnsafeText(entry.path.split("/").at(-1) ?? "")}
               </span>
               <span className="rounded border border-zinc-200 bg-zinc-50 px-1 text-[10px] text-zinc-500">
                 {TREE_KIND_MARKERS[entry.kind]}
@@ -195,7 +196,11 @@ function ImportForm({ instanceId }: { instanceId: string }) {
           aria-label="Target library skill"
           aria-describedby={targetHintId}
           value={target}
-          onChange={(event) => setSelectedSkillId(event.target.value)}
+          onChange={(event) => {
+            setSelectedSkillId(event.target.value);
+            // Or it would count again if the target falls back to the one it was given for.
+            setConfirmedTarget(null);
+          }}
           className="mt-1 w-full rounded border border-zinc-300 bg-white px-2 py-1.5 text-[12px]"
         >
           <option value={NEW_SKILL}>Create a new skill</option>
@@ -214,8 +219,8 @@ function ImportForm({ instanceId }: { instanceId: string }) {
         </p>
         {skillsQuery.isError && skillsQuery.data === undefined && (
           <p className="text-amber-700">
-            Existing skills could not be loaded ({skillsQuery.error.message}). You can still create
-            a new skill.
+            Existing skills could not be loaded ({escapeUnsafeText(skillsQuery.error.message)}). You
+            can still create a new skill.
           </p>
         )}
       </div>
@@ -262,7 +267,7 @@ function ImportForm({ instanceId }: { instanceId: string }) {
       </div>
       {error !== null && (
         <p role="alert" className="mt-3 text-[12px] break-words text-red-700">
-          Could not import: {error.message}
+          Could not import: {escapeUnsafeText(error.message)}
           <PermissionHint error={error} />
         </p>
       )}
@@ -318,7 +323,7 @@ export function InstancePage({ instanceId }: { instanceId: string }) {
     return (
       <div className="p-6">
         <p className="text-sm text-red-700" role="alert">
-          {detail.error.message}
+          {escapeUnsafeText(detail.error.message)}
         </p>
         <a
           href={hrefTo(["instances"])}
@@ -339,7 +344,9 @@ export function InstancePage({ instanceId }: { instanceId: string }) {
           All Instances
         </a>
         <span className="text-zinc-400"> / </span>
-        <span className="text-zinc-600">{instance.lexicalPath.split("/").at(-1)}</span>
+        <span className="text-zinc-600">
+          {escapeUnsafeText(instance.lexicalPath.split("/").at(-1) ?? "")}
+        </span>
       </nav>
 
       <header className="mt-2 flex flex-wrap items-start justify-between gap-3">
@@ -426,7 +433,7 @@ export function InstancePage({ instanceId }: { instanceId: string }) {
             Contains nested SKILL.md directories (input for the Phase 4 shadowing check):{" "}
             {instance.nestedSkillDirs.map((dir) => (
               <code key={dir} className="mr-1 rounded bg-zinc-100 px-1 text-[11px]">
-                {dir}
+                {escapeUnsafeText(dir)}
               </code>
             ))}
           </p>
@@ -484,7 +491,7 @@ export function InstancePage({ instanceId }: { instanceId: string }) {
           <p className="text-[13px] text-zinc-500">Loading tree…</p>
         ) : tree.isError ? (
           <p className="text-[13px] text-red-700" role="alert">
-            {tree.error.message}
+            {escapeUnsafeText(tree.error.message)}
           </p>
         ) : (
           <FileTree entries={tree.data.entries} truncated={tree.data.truncated} />
@@ -497,12 +504,12 @@ export function InstancePage({ instanceId }: { instanceId: string }) {
             <p className="text-[13px] text-zinc-500">Loading SKILL.md…</p>
           ) : skillMd.isError ? (
             <p className="text-[13px] text-red-700" role="alert">
-              {skillMd.error.message}
+              {escapeUnsafeText(skillMd.error.message)}
             </p>
           ) : (
             <>
               <p className="mb-2 font-mono text-[11px] text-zinc-500">
-                {skillMd.data.path} · {formatBytes(skillMd.data.sizeBytes)}
+                {escapeUnsafeText(skillMd.data.path)} · {formatBytes(skillMd.data.sizeBytes)}
                 {skillMd.data.truncated && " · cut at the 1 MiB read limit"}
               </p>
               <MarkdownView markdown={skillMd.data.content} />

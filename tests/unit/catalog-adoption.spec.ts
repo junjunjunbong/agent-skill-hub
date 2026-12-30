@@ -1249,16 +1249,16 @@ describe("inspectManagedInstallation", () => {
       markerStatus: "verified",
       reasons: [],
     });
-    for (const over of [
-      { markerNonce: "x".repeat(48) },
-      { skillId: "someone-else" },
-      { installedTreeDigest: "c".repeat(64) },
-    ]) {
+    for (const [over, reason] of [
+      [{ markerNonce: "x".repeat(48) }, "marker-mismatch"],
+      [{ skillId: "someone-else" }, "marker-mismatch"],
+      [{ installedTreeDigest: "c".repeat(64) }, "marker-digest-stale"],
+    ] as const) {
       await mark(over);
       expect(await inspect({ markerNonce }), JSON.stringify(over)).toMatchObject({
         driftState: "current",
         markerStatus: "mismatch",
-        reasons: ["marker-mismatch"],
+        reasons: [reason],
       });
     }
     await write(dir, { [HUB_MANAGED_MARKER]: MARKER_BODY, "a.md": "edited" });

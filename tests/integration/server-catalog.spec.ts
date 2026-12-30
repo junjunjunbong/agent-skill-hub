@@ -602,6 +602,68 @@ describe("managed operations over HTTP", () => {
     expect((await hub.observe(dir)).ownership).toBe("local-unmanaged");
   });
 
+  it("answers 409 operation-pending while an update of the directory is unfinished", async () => {
+    const { hub, skillId, targetRoot, revisionIds } = await hubWithRevisions();
+    const dir = path.join(targetRoot, "demo");
+    await hub.commit({
+      kind: "deploy-managed",
+      skillId,
+      revisionId: revisionIds[0],
+      targetRootId: HOME_TARGET_ROOT_ID,
+      relativePath: ".claude/skills/demo",
+    });
+    const [installation] = (await hub.detail(skillId)).installations;
+    const { installationId } = installation!;
+
+    // Another process, which ends once the new copy is in place.
+    const { context } = hub;
+    const shared = {
+      context,
+      permissions: new PermissionPolicyStore(context.permissionsFile, { homeDir: hub.homeDir }),
+      projects: { list: () => [] },
+      approvedRoots: { list: () => [] },
+      getSnapshot: () => null,
+    };
+    const interrupted = new OperationService({
+      ...shared,
+      journal: new OperationJournal(context),
+      catalog: new CatalogService(shared),
+      hooks: {
+        afterState: (state, itemId) => {
+          if (state === "APPLYING" && itemId !== undefined) {
+            throw new Error("crashed");
+          }
+        },
+      },
+    });
+    const plan = await interrupted.plan({
+      kind: "update-managed",
+      installationId,
+      revisionId: revisionIds[1],
+    });
+    expect(plan.blockers).toEqual([]);
+    await expect(
+      interrupted.apply({ plan, expectedPlanDigest: plan.planDigest, confirm: true }),
+    ).rejects.toThrow("crashed");
+
+    const content = await fs.readFile(path.join(dir, "SKILL.md"), "utf8");
+    for (const action of ["forget", "accept-current"]) {
+      await hub.refused(
+        `catalog/installations/${installationId}/${action}`,
+        { confirm: true },
+        409,
+        "operation-pending",
+      );
+    }
+    expect((await hub.detail(skillId)).installations).toEqual([installation]);
+    expect(await fs.readFile(path.join(dir, "SKILL.md"), "utf8")).toBe(content);
+    await hub.send("operations/recover", { confirm: true });
+    expect((await hub.detail(skillId)).installations).toMatchObject([
+      { installationId, installedRevisionId: revisionIds[1] },
+    ]);
+    await hub.send(`catalog/installations/${installationId}/forget`, { confirm: true });
+  });
+
   it("takes a target only as a root id and a path that cannot leave it", async () => {
     const { hub, skillId, targetRoot, revisionIds } = await hubWithRevisions();
     const deploy = {

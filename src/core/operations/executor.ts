@@ -1859,7 +1859,7 @@ function setRevision(
 /** Null when there is no record to remove. Throws when it no longer is this operation's. */
 function planRecordRemoval(
   managed: ManagedItem,
-  { operationId }: JournalRecord,
+  { operationId, history }: JournalRecord,
   store: CatalogStore,
   /** Set when the directory there is about to be moved. */
   realPlace: string | null,
@@ -1868,8 +1868,14 @@ function planRecordRemoval(
   const installationId = deployedInstallationId(operationId, item.itemId);
   const row = store.getInstallation(installationId);
   if (row === null) {
-    if (realPlace !== null && store.findInstallationByRealPath(realPlace) !== null) {
-      // Someone else manages the directory by now, so it is not ours to remove.
+    // The files go before the record, so once committed only the user can have
+    // removed it, by forgetting the installation. An interrupted deployment may
+    // have none yet. Either way the directory is not ours if someone else manages it.
+    const wasForgotten = history.some(({ state }) => state === "COMMITTED");
+    if (
+      realPlace !== null &&
+      (wasForgotten || store.findInstallationByRealPath(realPlace) !== null)
+    ) {
       throw recordChanged(managed);
     }
     return null;

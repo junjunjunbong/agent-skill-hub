@@ -5,6 +5,7 @@ import type { ApprovedRootDto } from "../../shared/contracts/approved-roots.js";
 import type { SupportedOs } from "../../shared/os.js";
 import { sha256Hex } from "../ids.js";
 import { isPathInside, normalizePathForId } from "../paths.js";
+import { backupCorruptFile, createSerialQueue, writeFileAtomic } from "./atomic.js";
 
 const approvedRootRecordSchema = z.strictObject({
   id: z.string().min(1),
@@ -52,9 +53,13 @@ export interface ApprovedRootsLoadResult {
  * one deliberate act where a raw path is accepted from the user — exactly
  * like adding a project — so the path is validated hard here, and content
  * reads keep re-checking the live boundary on every request.
+ *
+ * Memory changes only after the new list is on disk, so a failed save can
+ * never leave the running process authorizing something the file does not.
  */
 export class ApprovedRootStore {
   private roots: ApprovedRootRecord[] = [];
+  private readonly serialize = createSerialQueue();
 
   constructor(
     private readonly filePath: string,
@@ -74,11 +79,7 @@ export class ApprovedRootStore {
       this.roots = approvedRootsFileSchema.parse(JSON.parse(raw)).roots;
       return { recoveredFromCorruption: false };
     } catch {
-      try {
-        await fs.rename(this.filePath, `${this.filePath}.corrupt-${Date.now()}.bak`);
-      } catch {
-        // The next save overwrites the broken file anyway.
-      }
+      await backupCorruptFile(this.filePath);
       this.roots = [];
       return { recoveredFromCorruption: true };
     }
@@ -132,38 +133,40 @@ export class ApprovedRootStore {
     }
 
     const id = sha256Hex(normalizePathForId(realPath, this.os));
-    if (this.roots.some((root) => root.id === id)) {
-      throw new ApprovedRootsError("duplicate", "this directory is already an approved root");
-    }
-    for (const existing of this.roots) {
-      if (
-        isPathInside(existing.realPath, realPath, this.os) ||
-        isPathInside(realPath, existing.realPath, this.os)
-      ) {
-        throw new ApprovedRootsError(
-          "overlapping-root",
-          `overlaps the existing approved root: ${existing.path}`,
-        );
+    return this.serialize(async () => {
+      if (this.roots.some((root) => root.id === id)) {
+        throw new ApprovedRootsError("duplicate", "this directory is already an approved root");
       }
-    }
+      for (const existing of this.roots) {
+        if (
+          isPathInside(existing.realPath, realPath, this.os) ||
+          isPathInside(realPath, existing.realPath, this.os)
+        ) {
+          throw new ApprovedRootsError(
+            "overlapping-root",
+            `overlaps the existing approved root: ${existing.path}`,
+          );
+        }
+      }
 
-    const record: ApprovedRootRecord = {
-      id,
-      path: path.normalize(trimmed),
-      realPath,
-      addedAt: new Date().toISOString(),
-    };
-    this.roots = [...this.roots, record];
-    await this.save();
-    return record;
+      const record: ApprovedRootRecord = {
+        id,
+        path: path.normalize(trimmed),
+        realPath,
+        addedAt: new Date().toISOString(),
+      };
+      await this.commit([...this.roots, record]);
+      return record;
+    });
   }
 
   async remove(rootId: string): Promise<void> {
-    if (!this.roots.some((root) => root.id === rootId)) {
-      throw new ApprovedRootsError("not-found", `unknown approved root: ${rootId}`);
-    }
-    this.roots = this.roots.filter((root) => root.id !== rootId);
-    await this.save();
+    await this.serialize(async () => {
+      if (!this.roots.some((root) => root.id === rootId)) {
+        throw new ApprovedRootsError("not-found", `unknown approved root: ${rootId}`);
+      }
+      await this.commit(this.roots.filter((root) => root.id !== rootId));
+    });
   }
 
   /** Evaluates a stored record against the live filesystem for display. */
@@ -186,12 +189,9 @@ export class ApprovedRootStore {
     };
   }
 
-  private async save(): Promise<void> {
-    const payload = approvedRootsFileSchema.parse({ schemaVersion: 1, roots: this.roots });
-    const body = `${JSON.stringify(payload, null, 2)}\n`;
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    const tmpPath = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
-    await fs.writeFile(tmpPath, body, "utf8");
-    await fs.rename(tmpPath, this.filePath);
+  private async commit(nextRoots: ApprovedRootRecord[]): Promise<void> {
+    const payload = approvedRootsFileSchema.parse({ schemaVersion: 1, roots: nextRoots });
+    await writeFileAtomic(this.filePath, `${JSON.stringify(payload, null, 2)}\n`);
+    this.roots = nextRoots;
   }
 }

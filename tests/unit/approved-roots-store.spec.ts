@@ -115,6 +115,40 @@ describe("ApprovedRootStore", () => {
     expect(backups).toHaveLength(1);
   });
 
+  it("leaves the approved list unchanged when saving fails", async () => {
+    const { store, home, file } = await newStore();
+    const kept = await store.add(await externalDir(home, "kept"));
+    const rejected = await externalDir(home, "rejected");
+
+    // A regular file where the state directory belongs makes every save fail.
+    const stateDir = path.dirname(file);
+    await fs.rm(stateDir, { recursive: true });
+    await fs.writeFile(stateDir, "in the way", "utf8");
+    await expect(store.add(rejected)).rejects.toThrow();
+    expect(store.list()).toEqual([kept]);
+    await expect(store.remove(kept.id)).rejects.toThrow();
+    expect(store.list()).toEqual([kept]);
+
+    // Nothing was half-applied: the refused root is not a "duplicate" later.
+    await fs.rm(stateDir);
+    await store.add(rejected);
+    expect(store.list()).toHaveLength(2);
+  });
+
+  it("keeps the overlap rule and every approval under concurrent adds", async () => {
+    const { store, home, file } = await newStore();
+    const parent = await externalDir(home, "parent");
+    const child = await makeDir(parent, "child");
+    const separate = await externalDir(home, "separate");
+    const results = await Promise.allSettled([parent, child, separate].map((p) => store.add(p)));
+    expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+    expect(store.list()).toHaveLength(2);
+
+    const reloaded = new ApprovedRootStore(file, home.homeDir, HOST_OS);
+    await reloaded.load();
+    expect(reloaded.list()).toEqual(store.list());
+  });
+
   it("reports live existence in the DTO", async () => {
     const { store, home } = await newStore();
     const target = await externalDir(home, "gone-later");

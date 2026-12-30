@@ -51,6 +51,20 @@ export interface BuildServerOptions {
   };
 }
 
+/**
+ * Defense in depth for the UI: skill content is untrusted, so even if some
+ * reached the page as markup it could not load remote resources, run inline
+ * script, or be framed. Inline styles stay allowed for virtualized lists.
+ */
+const SECURITY_HEADERS = {
+  "content-security-policy":
+    "default-src 'self'; img-src 'self' data:; connect-src 'self'; script-src 'self'; " +
+    "style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "x-frame-options": "DENY",
+} as const;
+
 declare module "fastify" {
   interface FastifyInstance {
     /** Bootstrap/session state for the CLI and dev entrypoints. */
@@ -86,6 +100,12 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
       error: error.code ?? "bad-request",
       message: error.message,
     });
+  });
+
+  // Registered before the guards and the static plugin so refusals, errors and
+  // UI assets carry the headers too.
+  app.addHook("onSend", async (_request, reply) => {
+    reply.headers(SECURITY_HEADERS);
   });
 
   registerLocalOnlyGuard(app, { allowedOrigins: opts.security?.allowedOrigins ?? [] });

@@ -169,6 +169,59 @@ describe("Phase 3 inventory UI helpers", () => {
     expect(screen.getByRole("heading", { name: "Safe" })).toBeDefined();
   });
 
+  it("never loads external images and shows their alt text instead", () => {
+    const { container } = render(
+      <MarkdownView markdown="Before ![tracker](https://evil.example/pixel.png) after" />,
+    );
+
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.innerHTML).not.toContain("evil.example");
+    expect(screen.getByText("[External image blocked: tracker]")).toBeDefined();
+  });
+
+  it.each([
+    ["![x](http://evil.example/a.png)", "[External image blocked: x]"],
+    ["![x](//evil.example/a.png)", "[External image blocked: x]"],
+    ["![x][ref]\n\n[ref]: https://evil.example/a.png", "[External image blocked: x]"],
+    ["[![x](https://evil.example/a.png)](https://example.com)", "[External image blocked: x]"],
+    ["![](https://evil.example/a.png)", "[External image blocked]"],
+    ["![x](data:image/svg+xml;base64,PHN2Zz4=)", "[Image not displayed: x]"],
+    ["![x](javascript:alert(1))", "[Image not displayed: x]"],
+    ["![x](file:///etc/passwd)", "[Image not displayed: x]"],
+    ["![x](./diagram.png)", "[Image not displayed: x]"],
+  ])("renders no image element for %s", (markdown, placeholder) => {
+    const { container } = render(<MarkdownView markdown={markdown} />);
+    expect(container.querySelector("img, image, picture, source")).toBeNull();
+    expect(screen.getByText(placeholder)).toBeDefined();
+  });
+
+  it("keeps web, mail and in-page links and disarms every other protocol", () => {
+    const linkFor = (url: string): HTMLAnchorElement | null => {
+      const { container } = render(<MarkdownView markdown={`[link](${url})`} />);
+      return container.querySelector("a");
+    };
+
+    for (const url of ["https://example.com/", "http://example.com/", "//example.com/"]) {
+      expect(linkFor(url)?.getAttribute("href"), url).toBe(url);
+      expect(linkFor(url)?.getAttribute("rel"), url).toBe("noopener noreferrer");
+    }
+    for (const url of ["mailto:a@example.com", "#usage", "references/guide.md"]) {
+      expect(linkFor(url)?.getAttribute("href"), url).toBe(url);
+      expect(linkFor(url)?.hasAttribute("rel"), url).toBe(false);
+    }
+    for (const url of [
+      "javascript:alert(1)",
+      "vbscript:x",
+      "file:///etc/passwd",
+      "data:text/html,x",
+      "irc://example.com",
+      "xmpp:a@example.com",
+    ]) {
+      expect(linkFor(url)?.textContent, url).toBe("link");
+      expect(linkFor(url)?.hasAttribute("href"), url).toBe(false);
+    }
+  });
+
   it("renders the Markdown body without repeating YAML frontmatter", () => {
     const source = "---\nname: demo\ndescription: Demo skill\n---\n\n# Demo\n\nBody";
     expect(markdownBody(source)).toBe("\n# Demo\n\nBody");

@@ -28,7 +28,12 @@ export function registerCustomPlatformRoutes(app: FastifyInstance, state: Server
     }
     try {
       const created = state.registry.addCustom(parsed.data);
-      await state.customStore.save(state.registry.listCustom());
+      try {
+        await state.customStore.save(state.registry.listPersistedCustom());
+      } catch (saveError) {
+        state.registry.removeCustom(created.id);
+        throw saveError;
+      }
       await reply.code(201).send({ platform: created });
     } catch (error) {
       if (error instanceof RegistryError) {
@@ -52,8 +57,21 @@ export function registerCustomPlatformRoutes(app: FastifyInstance, state: Server
         return;
       }
       try {
+        const previous = state.registry.get(request.params.platformId);
         const updated = state.registry.updateCustom(request.params.platformId, parsed.data);
-        await state.customStore.save(state.registry.listCustom());
+        try {
+          await state.customStore.save(state.registry.listPersistedCustom());
+        } catch (saveError) {
+          if (previous !== undefined) {
+            state.registry.updateCustom(request.params.platformId, {
+              displayName: previous.displayName,
+              globalRootCandidates: previous.globalRootCandidates,
+              projectRootPatterns: previous.projectRootPatterns,
+              enabledByDefault: previous.enabledByDefault,
+            });
+          }
+          throw saveError;
+        }
         await reply.send({ platform: updated });
       } catch (error) {
         if (error instanceof RegistryError) {
@@ -69,8 +87,22 @@ export function registerCustomPlatformRoutes(app: FastifyInstance, state: Server
     "/api/v1/custom-platforms/:platformId",
     async (request, reply) => {
       try {
+        const previous = state.registry.get(request.params.platformId);
         state.registry.removeCustom(request.params.platformId);
-        await state.customStore.save(state.registry.listCustom());
+        try {
+          await state.customStore.save(state.registry.listPersistedCustom());
+        } catch (saveError) {
+          if (previous !== undefined && previous.category === "custom") {
+            state.registry.addCustom({
+              id: previous.id,
+              displayName: previous.displayName,
+              globalRootCandidates: previous.globalRootCandidates,
+              projectRootPatterns: previous.projectRootPatterns,
+              enabledByDefault: previous.enabledByDefault,
+            });
+          }
+          throw saveError;
+        }
         await reply.code(204).send();
       } catch (error) {
         if (error instanceof RegistryError) {

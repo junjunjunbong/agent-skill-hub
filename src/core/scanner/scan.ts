@@ -107,10 +107,26 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
     // Unresolvable home: boundary checks fall back to the lexical path.
   }
 
+  // --- 0. Pre-resolve approved extra roots so platform-root symlinks pointing
+  // into an approved external directory are recognized as scannable instead of
+  // being skipped as `external-symlink`. ---
+  const approvedRealPaths: string[] = [];
+  for (const record of opts.approvedRoots ?? []) {
+    try {
+      const realPath = await fs.realpath(record.path);
+      if ((await fs.stat(realPath)).isDirectory()) {
+        approvedRealPaths.push(realPath);
+      }
+    } catch {
+      // A currently-missing approved root authorizes nothing this scan.
+    }
+  }
+
   // --- 1. Global roots from the registry's merged scan plan (plan §8.3). ---
   const { scanRoots, platforms } = await resolvePlatforms(opts.platformDefs, {
     homeDir: context.homeDir,
     os: context.os,
+    additionalBoundaryDirs: approvedRealPaths,
   });
   const pendingRoots: PendingRoot[] = scanRoots.map((root) => ({
     rootId: root.rootId,
@@ -172,6 +188,7 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
         homeDir: context.homeDir,
         os: context.os,
         boundaryDir: record.path,
+        additionalBoundaryDirs: approvedRealPaths,
       });
       pendingRoots.push({
         rootId: rootIdFor(evaluation.realPath ?? candidate.path, context.os),
@@ -239,14 +256,6 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
   // --- 5. Walk every scannable unique root. Approved roots join the symlink
   // boundary so links from platform roots into them are followed (plan §14.2:
   // approve the external target, then it becomes readable). ---
-  const approvedRealPaths: string[] = [];
-  for (const record of approvedRootRecords) {
-    try {
-      approvedRealPaths.push(await fs.realpath(record.path));
-    } catch {
-      // A currently-missing approved root guards nothing this scan.
-    }
-  }
   const boundaries = [realHome, ...projectRealPaths, ...approvedRealPaths];
   const defById = new Map(opts.platformDefs.map((def) => [def.id, def]));
 
@@ -293,7 +302,11 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
         let tree = null;
         if (collectable) {
           try {
-            tree = await collectSkillDirTree(effective.lexicalPath);
+            tree = await collectSkillDirTree(effective.lexicalPath, {
+              computeDigest: true,
+              os: context.os,
+              boundaryRealDirs: boundaries,
+            });
           } catch {
             tree = null;
           }
@@ -319,6 +332,7 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
     });
     return {
       rootId: root.rootId,
+      lexicalPath: root.path,
       scope: root.scope,
       projectId: root.projectId,
       observers,

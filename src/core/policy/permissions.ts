@@ -1,11 +1,10 @@
-import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
-import path from "node:path";
 import { z } from "zod";
 import type { OperationPermission } from "../../shared/contracts/operations.js";
 import type { InstanceLinkType } from "../../shared/contracts/skills.js";
 import type { SupportedOs } from "../../shared/os.js";
 import { isPathInside, pathModuleFor } from "../paths.js";
+import { backupCorruptFile, writeFileAtomic } from "../storage/atomic.js";
 import {
   isProtectedOwnership,
   OWNERSHIP_REASON,
@@ -267,18 +266,11 @@ export class PermissionPolicyStore {
   async save(policy: PermissionPolicy): Promise<void> {
     const payload = permissionPolicySchema.parse(policy);
     const body = `${JSON.stringify(payload, null, 2)}\n`;
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    const tmpPath = `${this.filePath}.tmp-${randomUUID()}`;
     // Owner-only and exclusive: this file decides what may be changed on disk.
-    await fs.writeFile(tmpPath, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    await fs.rename(tmpPath, this.filePath);
+    await writeFileAtomic(this.filePath, body, { mode: 0o600 });
   }
 
   private async backupCorruptFile(): Promise<void> {
-    try {
-      await fs.rename(this.filePath, `${this.filePath}.corrupt-${Date.now()}.bak`);
-    } catch {
-      // Nothing else to do: the next save overwrites the broken file anyway.
-    }
+    await backupCorruptFile(this.filePath);
   }
 }

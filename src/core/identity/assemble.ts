@@ -235,6 +235,8 @@ export function assembleInventory(
       ownership: classification.ownership,
       writeAuthority: classification.writeAuthority,
       readOnlyReasons: classification.reasons,
+      ...(tree?.treeDigest === undefined ? {} : { treeDigest: tree.treeDigest }),
+      ...(tree?.contentComplete === undefined ? {} : { contentComplete: tree.contentComplete }),
       projectId: working.projectId,
       sourceRootId: working.sourceRootId,
       modifiedAt: tree?.latestModifiedAt ?? null,
@@ -323,6 +325,33 @@ export function assembleInventory(
         detectedAt: opts.detectedAt,
       });
       platformSet?.add(platformId);
+    }
+  }
+
+  const instanceById = new Map(instances.map((instance) => [instance.id, instance]));
+  for (const variant of variantsById.values()) {
+    const members = variant.instanceIds
+      .map((id) => instanceById.get(id))
+      .filter((instance): instance is SkillInstanceDto => instance !== undefined);
+    const anyRecorded = members.some(
+      (member) => member.treeDigest !== undefined || member.contentComplete !== undefined,
+    );
+    if (!anyRecorded) {
+      continue;
+    }
+    const allComplete =
+      members.length > 0 &&
+      members.every(
+        (member) => member.contentComplete === true && typeof member.treeDigest === "string",
+      );
+    const uniqueDigests = new Set(members.map((member) => member.treeDigest));
+    if (allComplete && uniqueDigests.size === 1) {
+      variant.treeDigest = members[0]?.treeDigest ?? null;
+      variant.contentComplete = true;
+    } else {
+      // Incomplete copy or same-variantId content mismatch: never claim one verified digest.
+      variant.treeDigest = null;
+      variant.contentComplete = false;
     }
   }
 

@@ -18,6 +18,8 @@ export interface ResolveContext {
   os: SupportedOs;
   /** Built-in platform ids the user turned off; their roots report user-disabled. */
   disabledPlatformIds?: ReadonlySet<string>;
+  /** Extra realpath-resolved approved roots that symlinked platform roots may point into. */
+  additionalBoundaryDirs?: readonly string[];
   /**
    * Full platform list to compute shared-root peers against when `defs` is only
    * a subset (e.g. one platform's detail view). Only `defs` are returned, but
@@ -95,7 +97,14 @@ export async function resolvePlatforms(
     const key = `${disabled ? "off:" : "on:"}${normalizePathForId(expandedPath, ctx.os)}`;
     let pending = evaluations.get(key);
     if (pending === undefined) {
-      pending = evaluateRootPath(expandedPath, { homeDir: ctx.homeDir, os: ctx.os, disabled });
+      pending = evaluateRootPath(expandedPath, {
+        homeDir: ctx.homeDir,
+        os: ctx.os,
+        disabled,
+        ...(ctx.additionalBoundaryDirs === undefined
+          ? {}
+          : { additionalBoundaryDirs: ctx.additionalBoundaryDirs }),
+      });
       evaluations.set(key, pending);
     }
     return pending;

@@ -130,7 +130,7 @@ function enumOf<T extends string>(members: Record<T, unknown>) {
   return z.enum(Object.keys(members) as T[]);
 }
 
-const kindSchema = enumOf<OperationKind>({
+export const operationKindSchema = enumOf<OperationKind>({
   "unlink-symlink": true,
   "remove-broken-symlink": true,
   archive: true,
@@ -161,9 +161,9 @@ const writeAuthoritySchema = enumOf<WriteAuthority>({
 const timestampSchema = z.iso.datetime();
 const pathSchema = z.string().min(1);
 
-const itemSchema = z.strictObject({
+export const operationItemSchema = z.strictObject({
   itemId: z.string().min(1),
-  kind: kindSchema,
+  kind: operationKindSchema,
   target: z.strictObject({
     instanceId: z.string().min(1).nullable(),
     lexicalPath: pathSchema,
@@ -200,11 +200,11 @@ export const journalRecordSchema: z.ZodType<JournalRecord> = z
     operationId: z.string().regex(OPERATION_ID_PATTERN),
     planId: z.string().min(1),
     planDigest: z.string().regex(/^[a-f0-9]{64}$/),
-    kind: kindSchema,
+    kind: operationKindSchema,
     state: stateSchema,
     createdAt: timestampSchema,
     updatedAt: timestampSchema,
-    items: z.array(itemSchema),
+    items: z.array(operationItemSchema),
     completedSteps: z.array(z.string().min(1)),
     backupMappings: z.array(backupMappingSchema),
     error: z.strictObject({ code: z.string().min(1), message: z.string() }).nullable(),
@@ -337,9 +337,9 @@ export class OperationJournal {
         ...record,
         state: nextState,
         completedSteps:
-          completedStep === undefined || record.completedSteps.includes(completedStep)
+          completedStep === undefined
             ? record.completedSteps
-            : [...record.completedSteps, completedStep],
+            : withStep(record.completedSteps, completedStep),
         backupMappings:
           backupMapping === undefined
             ? record.backupMappings
@@ -354,6 +354,34 @@ export class OperationJournal {
         ],
       };
     });
+  }
+
+  /**
+   * Records progress within the current state, e.g. one of several items done.
+   * Repeating a step is harmless.
+   */
+  async recordCompletedStep(operationId: string, completedStep: string): Promise<JournalRecord> {
+    return this.update(operationId, (record) => ({
+      ...record,
+      completedSteps: withStep(record.completedSteps, completedStep),
+    }));
+  }
+
+  /**
+   * The operation that created a backup. A restore keeps the item id and backup
+   * path of what it undoes but not the operation id, so it is found by those.
+   */
+  async findBackupOrigin(itemId: string, backupPath: string): Promise<JournalRecord | null> {
+    const records = await this.list();
+    return (
+      records.find(
+        (record) =>
+          record.kind !== "restore" &&
+          record.backupMappings.some(
+            (mapping) => mapping.itemId === itemId && mapping.backupPath === backupPath,
+          ),
+      ) ?? null
+    );
   }
 
   /** Changes one recorded mapping, e.g. to set `restoredAt`, without a state change. */
@@ -502,6 +530,10 @@ export class OperationJournal {
     }
     return result.data;
   }
+}
+
+function withStep(steps: readonly string[], step: string): string[] {
+  return steps.includes(step) ? [...steps] : [...steps, step];
 }
 
 function isNotFound(error: unknown): boolean {

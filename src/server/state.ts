@@ -1,3 +1,4 @@
+import type { OperationService } from "../core/operations/service.js";
 import type { PlatformRegistry } from "../core/platform-registry/registry.js";
 import type { AppContext } from "../core/storage/app-context.js";
 import type { ApprovedRootStore } from "../core/storage/approved-roots.js";
@@ -14,4 +15,6 @@ export interface ServerState {
   approvedRoots: ApprovedRootStore;
   promptHistory: PromptHistoryStore;
   scans: ScanService;
+  /** Optional, so a read-only state stays valid; the operation routes then answer 503. */
+  operations?: OperationService;
 }

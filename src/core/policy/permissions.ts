@@ -201,12 +201,17 @@ function mutationBlockers(params: OperationAuthorityParams): OperationBlocker[] 
   ) {
     return ["protected-source"];
   }
-  if (classification.readOnly) {
+  const isLink = linkType === "symlink" || linkType === "junction";
+  // Unlinking never touches the target, so a target that merely cannot be
+  // written to is no obstacle. Every other read-only reason still is.
+  const onlyTargetReadOnly =
+    classification.reasons.length > 0 &&
+    classification.reasons.every((reason) => reason === OWNERSHIP_REASON.filesystemReadOnly);
+  if (classification.readOnly && !(isLink && permission === "unlink-owned" && onlyTargetReadOnly)) {
     return ["read-only-source"];
   }
 
   const blockers: OperationBlocker[] = [];
-  const isLink = linkType === "symlink" || linkType === "junction";
   if (permission === "unlink-owned" && !isLink) {
     blockers.push("not-a-link");
   }

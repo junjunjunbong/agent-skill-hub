@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
-import type { SupportedOs } from "../../shared/os.js";
-import { isPathInside, pathModuleFor } from "../paths.js";
+import { toSupportedOs, type SupportedOs } from "../../shared/os.js";
+import { sha256Hex } from "../ids.js";
+import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
 
 /** Default cap on bytes loaded by one verified read. */
 export const DEFAULT_MAX_READ_BYTES = 1024 * 1024;
@@ -28,41 +30,103 @@ export type VerifiedRead =
       content: string;
       /** The raw bytes behind `content`. */
       buffer: Buffer;
+      /** SHA-256 of the whole file, even beyond `maxBytes`; set only with `hashContent`. */
+      sha256?: string;
     }
   | {
       allowed: false;
       reason: "not-found" | "outside-boundary" | "invalid-path" | "not-regular-file";
     };
 
+async function realDirectory(candidate: string): Promise<string | null> {
+  try {
+    const realPath = await fs.realpath(candidate);
+    return (await fs.stat(realPath)).isDirectory() ? realPath : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Current real path of an approved root, or null when it authorizes nothing:
+ * it is gone, or it now leads somewhere other than the directory the user
+ * approved. Without that comparison a link repointed after the approval (say
+ * to `/`) would bypass every check made when the root was added.
+ */
+export async function resolveLiveApprovedRoot(
+  record: { path: string; realPath: string },
+  os: SupportedOs,
+): Promise<string | null> {
+  const realPath = await realDirectory(record.path);
+  return realPath !== null &&
+    normalizePathForId(realPath, os) === normalizePathForId(record.realPath, os)
+    ? realPath
+    : null;
+}
+
+/** Like {@link resolveLiveApprovedRoot}; a project's id hashes its approved real path. */
+export async function resolveLiveProject(
+  record: { id: string; path: string },
+  os: SupportedOs,
+): Promise<string | null> {
+  const realPath = await realDirectory(record.path);
+  return realPath !== null && sha256Hex(normalizePathForId(realPath, os)) === record.id
+    ? realPath
+    : null;
+}
+
 /**
  * Builds the approved boundary from live stores, never from a snapshot. Each
  * directory is re-`stat`ed and re-`realpath`ed per call, so a revoked or
- * missing boundary authorizes nothing and one moved behind a symlink cannot
- * widen access.
+ * missing boundary authorizes nothing.
+ *
+ * Pass the stored records (`projects`, `approvedRoots`): only they allow
+ * noticing that a path now leads somewhere else, which also authorizes
+ * nothing. Bare paths are accepted wherever they currently lead, unless a
+ * record for the same path is supplied as well.
  */
 export async function resolveLiveBoundaries(opts: {
   homeDir: string;
-  projectPaths: readonly string[];
-  approvedRootPaths: readonly string[];
+  projectPaths?: readonly string[];
+  approvedRootPaths?: readonly string[];
+  projects?: readonly { id: string; path: string }[];
+  approvedRoots?: readonly { path: string; realPath: string }[];
   /** Whether the home directory itself authorizes access (default true). */
   includeHome?: boolean;
+  /** Path comparison rules for the records; defaults to the running platform. */
+  os?: SupportedOs;
 }): Promise<BoundarySet> {
+  const os = opts.os ?? toSupportedOs(process.platform);
+  const { projects = [], approvedRoots = [] } = opts;
   const boundaries: BoundarySet = { lexical: [], real: [] };
-  const candidates = [
-    ...(opts.includeHome === false ? [] : [opts.homeDir]),
-    ...opts.projectPaths,
-    ...opts.approvedRootPaths,
-  ];
-  for (const candidate of candidates) {
-    try {
-      const realPath = await fs.realpath(candidate);
-      if ((await fs.stat(realPath)).isDirectory()) {
-        boundaries.lexical.push(candidate);
-        boundaries.real.push(realPath);
-      }
-    } catch {
-      // A missing boundary authorizes nothing right now.
+  const add = (lexical: string, real: string | null): void => {
+    if (real !== null) {
+      boundaries.lexical.push(lexical);
+      boundaries.real.push(real);
     }
+  };
+  const addUnrecorded = async (
+    paths: readonly string[] = [],
+    records: readonly { path: string }[],
+  ): Promise<void> => {
+    const recorded = new Set(records.map((record) => normalizePathForId(record.path, os)));
+    for (const candidate of paths) {
+      if (!recorded.has(normalizePathForId(candidate, os))) {
+        add(candidate, await realDirectory(candidate));
+      }
+    }
+  };
+
+  if (opts.includeHome !== false) {
+    add(opts.homeDir, await realDirectory(opts.homeDir));
+  }
+  await addUnrecorded(opts.projectPaths, projects);
+  for (const record of projects) {
+    add(record.path, await resolveLiveProject(record, os));
+  }
+  await addUnrecorded(opts.approvedRootPaths, approvedRoots);
+  for (const record of approvedRoots) {
+    add(record.path, await resolveLiveApprovedRoot(record, os));
   }
   return boundaries;
 }
@@ -114,7 +178,11 @@ export async function safeOpenReadVerified(
   lexicalPath: string,
   boundaries: BoundarySet,
   os: SupportedOs,
-  opts: { maxBytes?: number } = {},
+  opts: {
+    maxBytes?: number;
+    /** Also hash the complete file through the verified descriptor (default false). */
+    hashContent?: boolean;
+  } = {},
 ): Promise<VerifiedRead> {
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_READ_BYTES;
   const before = await verifyPathWithinBoundaries(lexicalPath, boundaries, os);
@@ -146,13 +214,17 @@ export async function safeOpenReadVerified(
       return { allowed: false, reason: "outside-boundary" };
     }
     const buffer = await readUpTo(handle, Math.min(stats.size, maxBytes));
+    const truncated = stats.size > maxBytes;
     return {
       allowed: true,
       realPath: after.realPath,
       sizeBytes: stats.size,
-      truncated: stats.size > maxBytes,
+      truncated,
       content: buffer.toString("utf8"),
       buffer,
+      ...(opts.hashContent === true
+        ? { sha256: truncated ? await hashWholeFile(handle) : sha256Of(buffer) }
+        : {}),
     };
   } finally {
     await handle.close();
@@ -199,6 +271,19 @@ async function isSameFile(handle: fs.FileHandle, realPath: string): Promise<bool
   } finally {
     await probe.close();
   }
+}
+
+function sha256Of(buffer: Buffer): string {
+  return createHash("sha256").update(buffer).digest("hex");
+}
+
+/** Streams from offset 0 whatever was read before; the handle stays open. */
+async function hashWholeFile(handle: fs.FileHandle): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of handle.createReadStream({ start: 0, autoClose: false })) {
+    hash.update(chunk as Buffer);
+  }
+  return hash.digest("hex");
 }
 
 async function readUpTo(handle: fs.FileHandle, length: number): Promise<Buffer> {

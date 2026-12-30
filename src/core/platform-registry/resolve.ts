@@ -127,6 +127,7 @@ export async function resolvePlatforms(
     expandedPath: string;
     os: SupportedOs[];
     priority: number;
+    disabled: boolean;
     evaluation: RootEvaluation;
     /** Merge key: real path when resolvable, lexical path otherwise. */
     mergeKey: string;
@@ -147,9 +148,23 @@ export async function resolvePlatforms(
         expandedPath,
         os: candidate.os,
         priority: candidate.priority,
+        disabled,
         evaluation,
         mergeKey: normalizePathForId(evaluation.realPath ?? expandedPath, ctx.os),
       });
+    }
+  }
+
+  // Disabled rows are never resolved, so they carry only a lexical key. Adopt
+  // the key an enabled row found for the same path, or one directory behind a
+  // symlinked ancestor would turn into two roots.
+  const lexicalKey = (row: CandidateRow): string => normalizePathForId(row.expandedPath, ctx.os);
+  const enabledKeys = new Map(
+    rows.filter((row) => !row.disabled).map((row) => [lexicalKey(row), row.mergeKey]),
+  );
+  for (const row of rows) {
+    if (row.disabled) {
+      row.mergeKey = enabledKeys.get(lexicalKey(row)) ?? row.mergeKey;
     }
   }
 
@@ -173,12 +188,15 @@ export async function resolvePlatforms(
   const requestedIds = new Set(defs.map((def) => def.id));
   const scanRoots: ScanRootDto[] = [];
   for (const [mergeKey, group] of byMergeKey) {
-    const first = group[0];
+    // A platform the user turned off neither observes a root nor hides it from
+    // the enabled ones; the root counts as disabled only when all of them are.
+    const enabled = group.filter((row) => !row.disabled);
+    const first = enabled[0] ?? group[0];
     // Roots reached only by peers are context, not part of the requested plan.
     if (first === undefined || !group.some((row) => requestedIds.has(row.def.id))) {
       continue;
     }
-    const platformIds = [...new Set(group.map((row) => row.def.id))];
+    const platformIds = [...new Set(enabled.map((row) => row.def.id))];
     const status = first.evaluation.status;
     scanRoots.push({
       rootId: rootIdFor(first.evaluation.realPath ?? first.expandedPath, ctx.os),

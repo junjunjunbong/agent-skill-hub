@@ -63,15 +63,23 @@ function projectInstances(snapshot: ScanSnapshot): Map<string, DiffInstanceRefDt
   );
 }
 
-function hasVerifiedContent(
-  variant: SkillVariantDto | undefined,
-  instance: SkillInstanceDto | undefined,
-): boolean {
-  return typeof recordedTreeDigest(variant, instance) === "string";
+type RecordedDigest = ReturnType<typeof recordedTreeDigest>;
+
+/**
+ * What two digest records say about the content, or null when they cannot
+ * tell. A package that gains or loses its verified status did change, e.g. by
+ * an internal symlink the file listing ignores. A side without any record
+ * (v0.3.0 snapshots, fast scans) proves nothing either way.
+ */
+function digestsDiffer(before: RecordedDigest, after: RecordedDigest): boolean | null {
+  if (before === undefined || after === undefined || (before === null && after === null)) {
+    return null;
+  }
+  return before !== after;
 }
 
 /**
- * Verified digests settle the question on both sides; otherwise the scan
+ * The digest records settle the question where they can; otherwise the scan
  * metadata decides, so an unverifiable package still surfaces its changes.
  */
 function filesChanged(
@@ -80,14 +88,12 @@ function filesChanged(
   beforeVariant: SkillVariantDto | undefined,
   afterVariant: SkillVariantDto | undefined,
 ): boolean {
-  if (
-    hasVerifiedContent(beforeVariant, beforeInstance) &&
-    hasVerifiedContent(afterVariant, afterInstance)
-  ) {
-    return (
-      recordedTreeDigest(beforeVariant, beforeInstance) !==
-      recordedTreeDigest(afterVariant, afterInstance)
-    );
+  const differ = digestsDiffer(
+    recordedTreeDigest(beforeVariant, beforeInstance),
+    recordedTreeDigest(afterVariant, afterInstance),
+  );
+  if (differ !== null) {
+    return differ;
   }
   return (
     beforeVariant?.manifestHash !== afterVariant?.manifestHash ||
@@ -183,6 +189,7 @@ function takeExactMoves(
 function takeUniqueGroupMoves(
   removed: Map<string, DiffInstanceRefDto>,
   added: Map<string, DiffInstanceRefDto>,
+  isContentModified: (before: DiffInstanceRefDto, after: DiffInstanceRefDto) => boolean,
 ): MovedInstanceDto[] {
   const oldByGroup = new Map<string, DiffInstanceRefDto[]>();
   const newByGroup = new Map<string, DiffInstanceRefDto[]>();
@@ -213,7 +220,12 @@ function takeUniqueGroupMoves(
     }
     removed.delete(before.id);
     added.delete(after.id);
-    moved.push({ before, after, confidence: "medium", contentModified: true });
+    moved.push({
+      before,
+      after,
+      confidence: "medium",
+      contentModified: isContentModified(before, after),
+    });
   }
   return moved;
 }
@@ -360,27 +372,34 @@ export function diffSnapshots(
     }
   }
 
+  const digestBefore = (ref: DiffInstanceRefDto): RecordedDigest =>
+    recordedTreeDigest(beforeVariants.get(ref.variantId), beforeInstances.get(ref.id));
+  const digestAfter = (ref: DiffInstanceRefDto): RecordedDigest =>
+    recordedTreeDigest(afterVariants.get(ref.variantId), afterInstances.get(ref.id));
+
   const isExactContent = (beforeRef: DiffInstanceRefDto, afterRef: DiffInstanceRefDto): boolean => {
-    const beforeDigest = recordedTreeDigest(
-      beforeVariants.get(beforeRef.variantId),
-      beforeInstances.get(beforeRef.id),
-    );
-    const afterDigest = recordedTreeDigest(
-      afterVariants.get(afterRef.variantId),
-      afterInstances.get(afterRef.id),
-    );
+    const beforeDigest = digestBefore(beforeRef);
+    const afterDigest = digestAfter(afterRef);
     // Neither side ever recorded a digest: keep the v0.3.0 variant-id semantics.
     if (beforeDigest === undefined && afterDigest === undefined) {
       return true;
     }
     return typeof beforeDigest === "string" && beforeDigest === afterDigest;
   };
+  // Unverified content keeps a move at medium confidence, but only an actual
+  // difference may be reported as a modification.
+  const isContentModified = (
+    beforeRef: DiffInstanceRefDto,
+    afterRef: DiffInstanceRefDto,
+  ): boolean =>
+    digestsDiffer(digestBefore(beforeRef), digestAfter(afterRef)) ??
+    beforeRef.variantId !== afterRef.variantId;
 
   const removedCandidates = new Map([...beforeRefs].filter(([id]) => !afterRefs.has(id)));
   const addedCandidates = new Map([...afterRefs].filter(([id]) => !beforeRefs.has(id)));
   const moved = [
     ...takeExactMoves(removedCandidates, addedCandidates, isExactContent),
-    ...takeUniqueGroupMoves(removedCandidates, addedCandidates),
+    ...takeUniqueGroupMoves(removedCandidates, addedCandidates, isContentModified),
   ].sort((left, right) => comparePath(left.before, right.before));
   const added = [...addedCandidates.values()].sort(comparePath);
   const removed = [...removedCandidates.values()].sort(comparePath);

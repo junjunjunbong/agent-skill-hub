@@ -5,7 +5,7 @@ import type { ApprovedRootDto } from "../../shared/contracts/approved-roots.js";
 import type { SupportedOs } from "../../shared/os.js";
 import { sha256Hex } from "../ids.js";
 import { isPathInside, normalizePathForId } from "../paths.js";
-import { backupCorruptFile, createSerialQueue, writeFileAtomic } from "./atomic.js";
+import { backupCorruptFile, createSerialQueue, withFileLock, writeFileAtomic } from "./atomic.js";
 
 const approvedRootRecordSchema = z.strictObject({
   id: z.string().min(1),
@@ -48,14 +48,32 @@ export interface ApprovedRootsLoadResult {
 }
 
 /**
+ * File content, or null when there is no file. Any other failure is thrown:
+ * treating an unreadable list as empty would erase it with the next write.
+ */
+async function readIfPresent(filePath: string): Promise<string | null> {
+  try {
+    return await fs.readFile(filePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/**
  * Persists the extra user-approved scan/read roots (plan §13.6, Phase 6
  * §3.3) to $HOME/.agent-skill-hub/approved-roots.json. Adding a root is the
  * one deliberate act where a raw path is accepted from the user — exactly
  * like adding a project — so the path is validated hard here, and content
  * reads keep re-checking the live boundary on every request.
  *
- * Memory changes only after the new list is on disk, so a failed save can
- * never leave the running process authorizing something the file does not.
+ * Memory only ever takes over what is on disk, so a failed save can never
+ * leave the running process authorizing something the file does not. Several
+ * processes may share one home: every change is made under a file lock and
+ * starts from the file, not from memory, so an approval revoked by another
+ * process cannot be written back.
  */
 export class ApprovedRootStore {
   private roots: ApprovedRootRecord[] = [];
@@ -75,6 +93,10 @@ export class ApprovedRootStore {
       this.roots = [];
       return { recoveredFromCorruption: false };
     }
+    return this.adopt(raw);
+  }
+
+  private async adopt(raw: string): Promise<ApprovedRootsLoadResult> {
     try {
       this.roots = approvedRootsFileSchema.parse(JSON.parse(raw)).roots;
       return { recoveredFromCorruption: false };
@@ -83,6 +105,21 @@ export class ApprovedRootStore {
       this.roots = [];
       return { recoveredFromCorruption: true };
     }
+  }
+
+  /** Runs one change on the latest persisted list, across processes. */
+  private mutate<T>(change: () => Promise<T>): Promise<T> {
+    return this.serialize(() =>
+      withFileLock(`${this.filePath}.lock`, async () => {
+        // Revoking writes a shorter list, it never deletes the file, so a
+        // missing file says nothing and leaves memory as it is.
+        const raw = await readIfPresent(this.filePath);
+        if (raw !== null) {
+          await this.adopt(raw);
+        }
+        return change();
+      }),
+    );
   }
 
   list(): ApprovedRootRecord[] {
@@ -133,7 +170,7 @@ export class ApprovedRootStore {
     }
 
     const id = sha256Hex(normalizePathForId(realPath, this.os));
-    return this.serialize(async () => {
+    return this.mutate(async () => {
       if (this.roots.some((root) => root.id === id)) {
         throw new ApprovedRootsError("duplicate", "this directory is already an approved root");
       }
@@ -161,7 +198,7 @@ export class ApprovedRootStore {
   }
 
   async remove(rootId: string): Promise<void> {
-    await this.serialize(async () => {
+    await this.mutate(async () => {
       if (!this.roots.some((root) => root.id === rootId)) {
         throw new ApprovedRootsError("not-found", `unknown approved root: ${rootId}`);
       }

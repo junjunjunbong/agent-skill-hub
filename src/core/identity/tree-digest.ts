@@ -15,6 +15,30 @@ import { isPathInside } from "../paths.js";
 /** Safety cap only: real packages are shallow, and hitting it yields no digest. */
 export const DEFAULT_MAX_DIGEST_DEPTH = 64;
 
+/**
+ * Directories a *scan* leaves out of its digests: caches, dependencies,
+ * environments and VCS data that tools regenerate next to a skill, so running
+ * a script in one of two identical copies does not turn them into a conflict.
+ *
+ * `computeTreeDigest` itself excludes nothing by default. A strict digest and
+ * a scan digest of the same package agree only while none of these exist, so
+ * code verifying a digest recorded by a scan has to pass the same two sets.
+ * `dist`, `build` and `target` stay covered: skills do ship built content.
+ */
+export const SCAN_DIGEST_EXCLUDED_DIR_NAMES: ReadonlySet<string> = new Set([
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".tox",
+  ".venv",
+  "venv",
+  ".git",
+  "node_modules",
+]);
+
+/** Files a scan leaves out of its digests: Finder metadata, never skill content. */
+export const SCAN_DIGEST_EXCLUDED_FILE_NAMES: ReadonlySet<string> = new Set([".DS_Store"]);
+
 export interface ComputeTreeDigestOptions {
   /**
    * Directory names the caller declares to be outside the package. Nothing is
@@ -24,6 +48,13 @@ export interface ComputeTreeDigestOptions {
    * is only comparable with digests computed under the same exclusions.
    */
   excludedDirNames?: ReadonlySet<string>;
+  /** Regular-file names outside the package, under the same terms as `excludedDirNames`. */
+  excludedFileNames?: ReadonlySet<string>;
+  /**
+   * Cap on the bytes hashed across the whole package (default unlimited);
+   * exceeding it stops the walk and makes the result incomplete.
+   */
+  maxBytes?: number;
   /** Regular-file cap (default unlimited); exceeding it makes the result incomplete. */
   maxEntries?: number;
   /** Directory depth cap below the skill root; exceeding it makes the result incomplete. */
@@ -72,7 +103,9 @@ async function hashRegularFile(
   absolutePath: string,
   relPath: string,
   os: SupportedOs,
-): Promise<{ entry: TreeDigestManifestEntry } | { reason: string }> {
+  /** Bytes this file may still use; nothing is read when it is larger. */
+  byteBudget: number,
+): Promise<{ entry: TreeDigestManifestEntry } | { reason: string } | { overBudget: true }> {
   let handle: fs.FileHandle | undefined;
   try {
     handle = await fs.open(absolutePath, READ_FLAGS);
@@ -80,12 +113,19 @@ async function hashRegularFile(
     if (!before.isFile()) {
       return { reason: `special-file:${relPath}` };
     }
+    if (before.size > byteBudget) {
+      return { overBudget: true };
+    }
     const hash = createHash("sha256");
     let sizeBytes = 0;
     for await (const chunk of handle.createReadStream({ autoClose: false })) {
       const bytes = chunk as Buffer;
       hash.update(bytes);
       sizeBytes += bytes.length;
+      if (sizeBytes > byteBudget) {
+        // The file grew while being read.
+        return { overBudget: true };
+      }
     }
     const after = await handle.stat();
     if (
@@ -113,6 +153,26 @@ async function hashRegularFile(
 }
 
 /**
+ * Whether a listed directory is still a real directory inside the package.
+ * O_NOFOLLOW guards only the last path component, so a subdirectory swapped
+ * for a link after it was listed has to be caught before it is entered.
+ */
+async function isDirectoryInside(
+  rootReal: string,
+  dirAbsolute: string,
+  os: SupportedOs,
+): Promise<boolean> {
+  try {
+    return (
+      (await fs.lstat(dirAbsolute)).isDirectory() &&
+      isPathInside(rootReal, await fs.realpath(dirAbsolute), os)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Computes the canonical content digest of one skill package by hashing the
  * raw bytes of every regular file. Unlike the scanner's fast `manifestHash`,
  * the result is fit for verification: anything that could not be covered
@@ -129,8 +189,10 @@ export async function computeTreeDigest(
 ): Promise<TreeDigestResult> {
   const os = opts.os ?? toSupportedOs(process.platform);
   const maxEntries = opts.maxEntries ?? Number.POSITIVE_INFINITY;
+  const maxBytes = opts.maxBytes ?? Number.POSITIVE_INFINITY;
   const maxDepth = opts.maxDepth ?? DEFAULT_MAX_DIGEST_DEPTH;
 
+  let hashedBytes = 0;
   const entries: TreeDigestManifestEntry[] = [];
   const incompleteReasons: string[] = [];
   let capped = false;
@@ -192,16 +254,26 @@ export async function computeTreeDigest(
           incompleteReasons.push(`max-depth-exceeded:${rel}`);
           continue;
         }
+        if (!(await isDirectoryInside(rootReal, childAbsolute, os))) {
+          incompleteReasons.push(`changed-during-read:${rel}`);
+          continue;
+        }
         await visit(childAbsolute, rel, depth + 1);
       } else if (!dirent.isFile()) {
         incompleteReasons.push(`special-file:${rel}`);
+      } else if (opts.excludedFileNames?.has(dirent.name)) {
+        continue;
       } else if (entries.length >= maxEntries) {
         incompleteReasons.push(`max-entries-exceeded:${maxEntries}`);
         capped = true;
       } else {
-        const hashed = await hashRegularFile(childAbsolute, rel, os);
+        const hashed = await hashRegularFile(childAbsolute, rel, os, maxBytes - hashedBytes);
         if ("entry" in hashed) {
           entries.push(hashed.entry);
+          hashedBytes += hashed.entry.sizeBytes;
+        } else if ("overBudget" in hashed) {
+          incompleteReasons.push(`max-bytes-exceeded:${maxBytes}`);
+          capped = true;
         } else {
           incompleteReasons.push(hashed.reason);
         }

@@ -1,4 +1,12 @@
-import type { GlobalRootDto, PlatformDto, ScanRootDto } from "../../shared/contracts/platforms.js";
+import type {
+  GlobalRootDto,
+  PlatformDetectionEvidence,
+  PlatformDetectionStatus,
+  PlatformDto,
+  PlatformEvidenceLevel,
+  RootPathStatus,
+  ScanRootDto,
+} from "../../shared/contracts/platforms.js";
 import type { SupportedOs } from "../../shared/os.js";
 import type { PlatformDefinition } from "../../shared/schemas/platform.js";
 import { expandPathTemplate, normalizePathForId, rootIdFor } from "../paths.js";
@@ -10,6 +18,12 @@ export interface ResolveContext {
   os: SupportedOs;
   /** Built-in platform ids the user turned off; their roots report user-disabled. */
   disabledPlatformIds?: ReadonlySet<string>;
+  /**
+   * Full platform list to compute shared-root peers against when `defs` is only
+   * a subset (e.g. one platform's detail view). Only `defs` are returned, but
+   * their `sharedWithPlatformIds` match a full resolution. Defaults to `defs`.
+   */
+  peerDefs?: readonly PlatformDefinition[];
 }
 
 export interface ResolvedPlatforms {
@@ -25,6 +39,45 @@ async function pathExists(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function isActiveStatus(status: RootPathStatus): boolean {
+  return status === "exists-empty" || status === "exists-with-skills";
+}
+
+/** Peers in their own order, with requested definitions taking precedence by id. */
+function mergeWithPeers(
+  defs: readonly PlatformDefinition[],
+  peerDefs: readonly PlatformDefinition[] | undefined,
+): readonly PlatformDefinition[] {
+  if (peerDefs === undefined) {
+    return defs;
+  }
+  const requested = new Map(defs.map((def) => [def.id, def]));
+  const peerIds = new Set(peerDefs.map((peer) => peer.id));
+  return [
+    ...peerDefs.map((peer) => requested.get(peer.id) ?? peer),
+    ...defs.filter((def) => !peerIds.has(def.id)),
+  ];
+}
+
+/**
+ * A shared cross-tool directory proves compatibility, not installation: it
+ * yields "directory-present" but stays "not-detected". Only a path belonging
+ * to the product itself counts as installation evidence.
+ */
+function classifyEvidence(evidence: readonly PlatformDetectionEvidence[]): {
+  detection: PlatformDetectionStatus;
+  evidenceLevel: PlatformEvidenceLevel;
+} {
+  const present = evidence.filter((item) => item.exists);
+  if (present.some((item) => item.kind !== "shared-root-only")) {
+    return { detection: "detected", evidenceLevel: "installation-detected" };
+  }
+  return {
+    detection: "not-detected",
+    evidenceLevel: present.length > 0 ? "directory-present" : "candidate",
+  };
 }
 
 /**
@@ -48,6 +101,17 @@ export async function resolvePlatforms(
     return pending;
   };
 
+  const existence = new Map<string, Promise<boolean>>();
+  const existsOnce = (expandedPath: string): Promise<boolean> => {
+    const key = normalizePathForId(expandedPath, ctx.os);
+    let pending = existence.get(key);
+    if (pending === undefined) {
+      pending = pathExists(expandedPath);
+      existence.set(key, pending);
+    }
+    return pending;
+  };
+
   interface CandidateRow {
     def: PlatformDefinition;
     template: string;
@@ -60,7 +124,7 @@ export async function resolvePlatforms(
   }
 
   const rows: CandidateRow[] = [];
-  for (const def of defs) {
+  for (const def of mergeWithPeers(defs, ctx.peerDefs)) {
     const disabled = ctx.disabledPlatformIds?.has(def.id) === true || !def.enabledByDefault;
     const candidates = def.globalRootCandidates
       .filter((candidate) => candidate.os.includes(ctx.os))
@@ -97,10 +161,12 @@ export async function resolvePlatforms(
     sharedLabelByPath.set(normalizePathForId(expanded, ctx.os), group.displayName);
   }
 
+  const requestedIds = new Set(defs.map((def) => def.id));
   const scanRoots: ScanRootDto[] = [];
   for (const [mergeKey, group] of byMergeKey) {
     const first = group[0];
-    if (first === undefined) {
+    // Roots reached only by peers are context, not part of the requested plan.
+    if (first === undefined || !group.some((row) => requestedIds.has(row.def.id))) {
       continue;
     }
     const platformIds = [...new Set(group.map((row) => row.def.id))];
@@ -110,7 +176,7 @@ export async function resolvePlatforms(
       path: first.expandedPath,
       realPath: first.evaluation.realPath,
       status,
-      scannable: status === "exists-empty" || status === "exists-with-skills",
+      scannable: isActiveStatus(status),
       platformIds,
       sourceLabel: sharedLabelByPath.get(mergeKey) ?? null,
     });
@@ -141,20 +207,29 @@ export async function resolvePlatforms(
       };
     });
 
-    let detection: PlatformDto["detection"] = globalRoots.some(
-      (root) => root.status === "exists-empty" || root.status === "exists-with-skills",
-    )
-      ? "detected"
-      : "not-detected";
-    if (detection === "not-detected") {
-      for (const signal of def.detectionSignals) {
-        const expanded = expandPathTemplate(signal.path, ctx.homeDir, ctx.os);
-        if (await pathExists(expanded)) {
-          detection = "detected";
-          break;
-        }
-      }
+    // Classified by lexical path, not real path: a product directory symlinked
+    // to the shared root ($HOME/.codex/skills) is still the product's own.
+    const evidence: PlatformDetectionEvidence[] = ownRows.map((row) => ({
+      kind: sharedLabelByPath.has(normalizePathForId(row.expandedPath, ctx.os))
+        ? "shared-root-only"
+        : "candidate-root",
+      path: row.expandedPath,
+      exists: isActiveStatus(row.evaluation.status),
+    }));
+    for (const signal of def.detectionSignals) {
+      const expandedPath = expandPathTemplate(signal.path, ctx.homeDir, ctx.os);
+      evidence.push({
+        kind:
+          signal.sharedRootOnly === true
+            ? "shared-root-only"
+            : signal.kind === "file"
+              ? "config-file"
+              : "config-dir",
+        path: expandedPath,
+        exists: await existsOnce(expandedPath),
+      });
     }
+    const { detection, evidenceLevel } = classifyEvidence(evidence);
 
     platforms.push({
       id: def.id,
@@ -164,6 +239,17 @@ export async function resolvePlatforms(
       enabledByDefault: def.enabledByDefault,
       sharedRootGroup: def.sharedRootGroup ?? null,
       detection,
+      evidenceLevel,
+      evidence,
+      ...(def.aliases === undefined ? {} : { aliases: def.aliases }),
+      ...(def.supportsSymlinks === undefined ? {} : { supportsSymlinks: def.supportsSymlinks }),
+      ...(def.nativeDisableSupport === undefined
+        ? {}
+        : { nativeDisableSupport: def.nativeDisableSupport }),
+      ...(def.docsVerified === undefined ? {} : { docsVerified: def.docsVerified }),
+      ...(def.needsRuntimeVerification === undefined
+        ? {}
+        : { needsRuntimeVerification: def.needsRuntimeVerification }),
       globalRoots,
       projectRootPatterns: def.projectRootPatterns,
     });

@@ -1,11 +1,12 @@
 /**
  * Built-in platform registry data — the single schema-based data file for all
- * 59 built-in platforms (plan §23.2, Appendix A).
+ * 60 built-in platforms (plan §23.2, Appendix A).
  *
  * Provenance: derived from the built-in agent registry of
  * https://github.com/iamzhihuix/skills-manage
  * at baseline commit 467d0423beaf71a31c520d4e3795ec88acae5ab2 (v0.10.0),
  * licensed under Apache-2.0. See NOTICE and THIRD_PARTY_NOTICES.md.
+ * Grok Build is not part of that baseline; it was added from vendor docs.
  *
  * Paths are candidates, never fixed truths (plan §8.1): every entry is
  * expanded per-OS at runtime, merged by real path, and can be overridden by
@@ -24,16 +25,36 @@ export interface BuiltinPlatformEntry {
   /** Paths relative to a project root. */
   projectRootPatterns: string[];
   sharedRootGroup?: string;
+  /** Other ids the same product is known by. */
+  aliases?: string[];
+  /** Whether the product follows a symlinked skill directory. */
+  supportsSymlinks?: boolean | "unknown";
+  /** Whether the product can turn one skill off without touching its files. */
+  nativeDisableSupport?: boolean | "unknown";
+  /**
+   * True when the vendor's own documentation lists this entry's product paths
+   * (docs reviewed 2026-12-30). It does not claim the entry lists every
+   * documented path. Absent means the entry was never reviewed.
+   */
+  docsVerified?: boolean;
+  /** True when documentation leaves behavior open that only a real client can settle. */
+  needsRuntimeVerification?: boolean;
 }
 
 export const BUILTIN_PLATFORM_ENTRIES: readonly BuiltinPlatformEntry[] = [
-  // --- coding (1-53) ---
+  // --- coding (1-54) ---
   {
     id: "claude-code",
     displayName: "Claude Code",
     category: "coding",
     globalRootTemplates: ["$HOME/.claude/skills"],
     projectRootPatterns: [".claude/skills"],
+    // Symlinks are documented for personal and project skills; plugin skills
+    // follow different rules. Native disable is the `skillOverrides` setting.
+    supportsSymlinks: true,
+    nativeDisableSupport: true,
+    docsVerified: true,
+    needsRuntimeVerification: false,
   },
   {
     id: "codex",
@@ -44,6 +65,13 @@ export const BUILTIN_PLATFORM_ENTRIES: readonly BuiltinPlatformEntry[] = [
     globalRootTemplates: ["$HOME/.agents/skills", "$HOME/.codex/skills"],
     projectRootPatterns: [".agents/skills", ".codex/skills"],
     sharedRootGroup: AGENTS_SHARED_ROOT_GROUP,
+    // Vendor docs list only .agents/skills. .codex/skills is a compatibility
+    // candidate, hence the pending runtime check. Native disable is
+    // `[[skills.config]] enabled = false` in config.toml.
+    supportsSymlinks: true,
+    nativeDisableSupport: true,
+    docsVerified: true,
+    needsRuntimeVerification: true,
   },
   {
     id: "cursor",
@@ -51,6 +79,10 @@ export const BUILTIN_PLATFORM_ENTRIES: readonly BuiltinPlatformEntry[] = [
     category: "coding",
     globalRootTemplates: ["$HOME/.cursor/skills"],
     projectRootPatterns: [".cursor/skills"],
+    // Cursor's docs URL now redirects to Grok Build's Agents Window page, so
+    // standalone Cursor installations have no vendor page of their own.
+    docsVerified: false,
+    needsRuntimeVerification: true,
   },
   {
     id: "antigravity",
@@ -59,6 +91,10 @@ export const BUILTIN_PLATFORM_ENTRIES: readonly BuiltinPlatformEntry[] = [
     globalRootTemplates: ["$HOME/.agents/skills"],
     projectRootPatterns: [".agents/skills"],
     sharedRootGroup: AGENTS_SHARED_ROOT_GROUP,
+    // Docs also name $HOME/.gemini/config/skills, which takes precedence and
+    // is not modeled here yet.
+    docsVerified: true,
+    needsRuntimeVerification: true,
   },
   {
     id: "cline",
@@ -98,6 +134,11 @@ export const BUILTIN_PLATFORM_ENTRIES: readonly BuiltinPlatformEntry[] = [
     category: "coding",
     globalRootTemplates: ["$HOME/.gemini/skills"],
     projectRootPatterns: [".gemini/skills"],
+    // Docs also name the .agents/skills alias, which takes precedence and is
+    // not modeled here yet. Native disable is `/skills disable <name>`.
+    nativeDisableSupport: true,
+    docsVerified: true,
+    needsRuntimeVerification: true,
   },
   {
     id: "kimi-code-cli",
@@ -204,6 +245,10 @@ export const BUILTIN_PLATFORM_ENTRIES: readonly BuiltinPlatformEntry[] = [
     category: "coding",
     globalRootTemplates: ["$HOME/.kiro/skills"],
     projectRootPatterns: [".kiro/skills"],
+    // Docs add .agents/skills from Kiro CLI 3.7.1; visibility there depends on
+    // the installed version, so it is not modeled here yet.
+    docsVerified: true,
+    needsRuntimeVerification: true,
   },
   {
     id: "codebuddy",
@@ -409,13 +454,39 @@ export const BUILTIN_PLATFORM_ENTRIES: readonly BuiltinPlatformEntry[] = [
     globalRootTemplates: ["$HOME/.aider/skills"],
     projectRootPatterns: [".aider/skills"],
   },
-  // --- lobster (54-59) ---
+  {
+    id: "grok",
+    displayName: "Grok Build",
+    category: "coding",
+    // Two documented surfaces read different directories:
+    // - terminal UI: .grok/skills in the project, plus $HOME/.grok/skills and
+    //   $HOME/.agents/skills
+    //   https://docs.grok.com/build/features/skills-plugins-marketplaces
+    // - Agents Window: .agents/skills and .cursor/skills in the project
+    //   https://docs.grok.com/build/agents-window/skills
+    // The project .cursor/skills pattern exists only for the Agents Window. Its
+    // user-level $HOME/.cursor/skills stays with the `cursor` entry, because
+    // that directory cannot tell a Grok Build install from a Cursor one.
+    globalRootTemplates: ["$HOME/.grok/skills", "$HOME/.agents/skills"],
+    projectRootPatterns: [".grok/skills", ".agents/skills", ".cursor/skills"],
+    sharedRootGroup: AGENTS_SHARED_ROOT_GROUP,
+    aliases: ["grok-build"],
+    supportsSymlinks: "unknown",
+    nativeDisableSupport: "unknown",
+    docsVerified: true,
+    needsRuntimeVerification: true,
+  },
+  // --- lobster (55-60) ---
   {
     id: "hermes",
     displayName: "Hermes",
     category: "lobster",
     globalRootTemplates: ["$HOME/.hermes/skills"],
     projectRootPatterns: [".hermes/skills"],
+    // Docs also cover configured external directories and project trust, which
+    // decide actual visibility and are not modeled here yet.
+    docsVerified: true,
+    needsRuntimeVerification: true,
   },
   {
     id: "openclaw",

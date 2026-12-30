@@ -18,6 +18,7 @@ export function registerPlatformRoutes(app: FastifyInstance, state: ServerState)
       generatedAt: new Date().toISOString(),
       platforms,
       scanRoots,
+      collisions: state.registry.listCollisions(),
     };
   });
 
@@ -32,9 +33,11 @@ export function registerPlatformRoutes(app: FastifyInstance, state: ServerState)
         });
         return undefined;
       }
+      // Peers come from the whole registry so shared-root evidence matches the list route.
       const { platforms } = await resolvePlatforms([def], {
         homeDir: state.context.homeDir,
         os: state.context.os,
+        peerDefs: state.registry.listAll(),
       });
       const platform = platforms[0];
       if (platform === undefined) {

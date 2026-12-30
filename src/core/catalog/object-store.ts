@@ -179,6 +179,8 @@ export interface StoreDirectoryPackageOptions {
   os?: SupportedOs;
   /** Realpath'd directories the package must live inside, when supplied. */
   boundaryRealDirs?: readonly string[];
+  /** Files to record as executable although the disk, on Windows, cannot say so. */
+  executablePaths?: ReadonlySet<string>;
 }
 
 export interface StoredPackage {
@@ -401,7 +403,9 @@ export class ObjectStore {
     if (!result.complete || result.digest === null) {
       throw incompletePackage(result.incompleteReasons);
     }
-    const { entries } = result;
+    const entries = result.entries.map((entry) =>
+      opts.executablePaths?.has(entry.path) ? { ...entry, executable: true } : entry,
+    );
     const portability = checkPackagePortability(entries, { maxBytes, maxEntries });
     if (!portability.portable) {
       const reasons = portability.issues.map(({ message }) => message);
@@ -424,7 +428,9 @@ export class ObjectStore {
       blobSizes.set(entry.digest, entry.sizeBytes);
     }
     const { treeDigest } = await this.writeManifest(entries);
-    if (treeDigest !== result.digest) {
+    // With a bit that the disk does not have, the digests differ as they should.
+    const isAsOnDisk = entries.every((entry, index) => entry === result.entries[index]);
+    if (isAsOnDisk && treeDigest !== result.digest) {
       throw new ObjectStoreError(
         "manifest-corrupt",
         `stored manifest ${treeDigest} does not describe package ${result.digest}`,
@@ -645,13 +651,22 @@ export function detectRiskFlags(
   };
 }
 
+/** Directories a package must not contain; see `findDirectoriesNamed`. */
+export function findRejectedDirectories(rootDir: string): Promise<string[]> {
+  return findDirectoriesNamed(rootDir, isRejectedDirName);
+}
+
 /**
- * Posix relative paths of directories a package must not contain, sorted.
- * Links are never followed, and unreadable directories are skipped because
+ * Posix relative paths of the directories whose name matches, sorted. Neither
+ * they nor the caches that the catalog excludes everywhere are entered. Links
+ * are never followed, and unreadable directories are skipped because
  * `computeTreeDigest` already reports them.
  */
-export async function findRejectedDirectories(rootDir: string): Promise<string[]> {
-  const rejected: string[] = [];
+export async function findDirectoriesNamed(
+  rootDir: string,
+  matches: (name: string) => boolean,
+): Promise<string[]> {
+  const found: string[] = [];
   const visit = async (dirAbsolute: string, dirRel: string): Promise<void> => {
     const names = await fs.readdir(dirAbsolute).catch(() => []);
     for (const name of names) {
@@ -661,13 +676,13 @@ export async function findRejectedDirectories(rootDir: string): Promise<string[]
         continue;
       }
       const rel = dirRel === "" ? name : `${dirRel}/${name}`;
-      if (isRejectedDirName(name)) {
-        rejected.push(rel);
+      if (matches(name)) {
+        found.push(rel);
       } else {
         await visit(childAbsolute, rel);
       }
     }
   };
   await visit(rootDir, "");
-  return rejected.sort();
+  return found.sort();
 }

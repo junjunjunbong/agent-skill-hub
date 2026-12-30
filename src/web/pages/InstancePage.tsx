@@ -1,7 +1,10 @@
-import { useState, type ReactNode } from "react";
-import type { CatalogImportResult } from "../../shared/contracts/catalog.js";
+import { useId, useState, type ReactNode } from "react";
+import type {
+  CatalogImportResult,
+  CatalogSkillSummaryDto,
+} from "../../shared/contracts/catalog.js";
 import type { FileTreeEntry, SkillInstanceDto } from "../../shared/contracts/skills.js";
-import { ApiError } from "../api/client.js";
+import { escapeUnsafeText } from "../../shared/safe-text.js";
 import {
   HealthBadge,
   IssueList,
@@ -9,7 +12,7 @@ import {
   ScopeBadge,
 } from "../components/InventoryBadges.js";
 import { MarkdownView } from "../components/MarkdownView.js";
-import { useImportToCatalog } from "../features/catalog/useCatalog.js";
+import { useCatalogSkillsQuery, useImportToCatalog } from "../features/catalog/useCatalog.js";
 import {
   useInstanceDetailQuery,
   useInstanceTreeQuery,
@@ -17,6 +20,7 @@ import {
 } from "../features/inventory/useInventory.js";
 import { copyToClipboard, formatBytes, formatDate, shortHash } from "../lib/format.js";
 import { hrefTo } from "../lib/router.js";
+import { fileCountLabel, PermissionHint, WarningList } from "./LibraryPage.js";
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -36,7 +40,7 @@ function PathRow({ label, value }: { label: string; value: string | null }) {
       ) : (
         <>
           <code className="min-w-0 flex-1 truncate rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[12px]">
-            {value}
+            {escapeUnsafeText(value)}
           </code>
           <button
             type="button"
@@ -71,7 +75,7 @@ function FileTree({ entries, truncated }: { entries: FileTreeEntry[]; truncated:
           return (
             <li key={entry.path} className="flex items-center gap-2 whitespace-nowrap">
               <span style={{ paddingLeft: `${depth * 16}px` }} className="min-w-0 truncate">
-                {entry.path.split("/").at(-1)}
+                {escapeUnsafeText(entry.path.split("/").at(-1) ?? "")}
               </span>
               <span className="rounded border border-zinc-200 bg-zinc-50 px-1 text-[10px] text-zinc-500">
                 {TREE_KIND_MARKERS[entry.kind]}
@@ -107,29 +111,49 @@ function ImportSuccess({ result }: { result: CatalogImportResult }) {
         <a href={hrefTo(["library", skill.skillId])} className="font-semibold underline">
           {skill.displayName}
         </a>
-        {` · tree ${shortHash(revision.treeDigest)} · ${revision.fileCount} files`}
+        {` · tree ${shortHash(revision.treeDigest)} · ${fileCountLabel(revision.fileCount)}`}
       </p>
-      {warnings.length > 0 && (
-        <ul
-          aria-label="Import warnings"
-          className="mt-2 list-disc space-y-0.5 rounded border border-amber-200 bg-amber-50 py-1.5 pr-3 pl-6 text-[12px] text-amber-800"
-        >
-          {warnings.map((warning) => (
-            <li key={warning} className="break-words">
-              {warning}
-            </li>
-          ))}
-        </ul>
-      )}
+      <WarningList label="Import warnings" warnings={warnings} />
     </div>
   );
 }
 
+/** Names and slugs can repeat, and then only the ID tells which skill is meant. */
+function skillOptions(skills: CatalogSkillSummaryDto[]): { skillId: string; label: string }[] {
+  const options = skills.map(({ skillId, displayName, slug }) => ({
+    skillId,
+    label: `${displayName} (${slug})`,
+  }));
+  return options.map(({ skillId, label }) => ({
+    skillId,
+    label:
+      options.filter((other) => other.label === label).length > 1
+        ? `${label} · ${shortHash(skillId)}`
+        : label,
+  }));
+}
+
+/** The target that creates a skill instead of adding a revision to an existing one. */
+const NEW_SKILL = "";
+
 function ImportForm({ instanceId }: { instanceId: string }) {
   const importToCatalog = useImportToCatalog();
+  const skillsQuery = useCatalogSkillsQuery();
+  const [selectedSkillId, setSelectedSkillId] = useState(NEW_SKILL);
   const [displayName, setDisplayName] = useState("");
   const [note, setNote] = useState("");
-  const [confirmed, setConfirmed] = useState(false);
+  const [confirmedTarget, setConfirmedTarget] = useState<string | null>(null);
+  const activeSkills = (skillsQuery.data?.skills ?? []).filter(
+    (skill) => skill.lifecycleState === "active",
+  );
+  // The selected skill can be retired elsewhere and leave the list.
+  const target = activeSkills.some((skill) => skill.skillId === selectedSkillId)
+    ? selectedSkillId
+    : NEW_SKILL;
+  const isNewSkill = target === NEW_SKILL;
+  // A confirmation only counts for the target it was given for.
+  const confirmed = confirmedTarget === target;
+  const targetHintId = useId();
   const { error } = importToCatalog;
   const canSubmit = confirmed && !importToCatalog.isPending;
 
@@ -147,31 +171,72 @@ function ImportForm({ instanceId }: { instanceId: string }) {
         importToCatalog.mutate(
           {
             instanceId,
-            ...(trimmedName === "" ? {} : { displayName: trimmedName }),
+            ...(isNewSkill
+              ? trimmedName === ""
+                ? {}
+                : { displayName: trimmedName }
+              : { skillId: target }),
             ...(trimmedNote === "" ? {} : { note: trimmedNote }),
             confirm: true,
           },
           {
             onSuccess: () => {
+              setSelectedSkillId(NEW_SKILL);
               setDisplayName("");
               setNote("");
-              setConfirmed(false);
+              setConfirmedTarget(null);
             },
           },
         );
       }}
     >
-      <div className="grid gap-3 md:grid-cols-2">
-        <label className="block text-[12px] font-medium text-zinc-600">
-          Display name (optional)
-          <input
-            value={displayName}
-            onChange={(event) => setDisplayName(event.target.value)}
-            maxLength={200}
-            placeholder="Defaults to the name in SKILL.md"
-            className="mt-1 w-full rounded border border-zinc-300 bg-white px-2 py-1.5 text-[12px]"
-          />
-        </label>
+      <label className="block text-[12px] font-medium text-zinc-600">
+        Target library skill
+        <select
+          aria-label="Target library skill"
+          aria-describedby={targetHintId}
+          value={target}
+          onChange={(event) => {
+            setSelectedSkillId(event.target.value);
+            // Or it would count again if the target falls back to the one it was given for.
+            setConfirmedTarget(null);
+          }}
+          className="mt-1 w-full rounded border border-zinc-300 bg-white px-2 py-1.5 text-[12px]"
+        >
+          <option value={NEW_SKILL}>Create a new skill</option>
+          {skillOptions(activeSkills).map(({ skillId, label }) => (
+            <option key={skillId} value={skillId}>
+              {label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <div id={targetHintId} className="mt-1 text-[12px] text-zinc-500">
+        <p>
+          {isNewSkill
+            ? "Creates a new managed skill with its first immutable revision."
+            : "Adds a new immutable revision to the selected skill. Its name and slug stay as they are."}
+        </p>
+        {skillsQuery.isError && skillsQuery.data === undefined && (
+          <p className="text-amber-700">
+            Existing skills could not be loaded ({escapeUnsafeText(skillsQuery.error.message)}). You
+            can still create a new skill.
+          </p>
+        )}
+      </div>
+      <div className="mt-3 grid gap-3 md:grid-cols-2">
+        {isNewSkill && (
+          <label className="block text-[12px] font-medium text-zinc-600">
+            Display name (optional)
+            <input
+              value={displayName}
+              onChange={(event) => setDisplayName(event.target.value)}
+              maxLength={200}
+              placeholder="Defaults to the name in SKILL.md"
+              className="mt-1 w-full rounded border border-zinc-300 bg-white px-2 py-1.5 text-[12px]"
+            />
+          </label>
+        )}
         <label className="block text-[12px] font-medium text-zinc-600">
           Note (optional)
           <input
@@ -188,7 +253,7 @@ function ImportForm({ instanceId }: { instanceId: string }) {
           <input
             type="checkbox"
             checked={confirmed}
-            onChange={(event) => setConfirmed(event.target.checked)}
+            onChange={(event) => setConfirmedTarget(event.target.checked ? target : null)}
             className="mt-0.5"
           />
           <span>
@@ -202,15 +267,8 @@ function ImportForm({ instanceId }: { instanceId: string }) {
       </div>
       {error !== null && (
         <p role="alert" className="mt-3 text-[12px] break-words text-red-700">
-          Could not import: {error.message}
-          {error instanceof ApiError && error.code === "permission-denied" && (
-            <>
-              {" — "}
-              <a href={hrefTo(["settings"])} className="underline">
-                grant permissions in Settings
-              </a>
-            </>
-          )}
+          Could not import: {escapeUnsafeText(error.message)}
+          <PermissionHint error={error} />
         </p>
       )}
       {importToCatalog.data !== undefined && <ImportSuccess result={importToCatalog.data} />}
@@ -225,13 +283,8 @@ function ImportSection({ instance }: { instance: SkillInstanceDto }) {
         Copies files into the local Managed Catalog; your original directory is never modified.
       </p>
       {instance.linkType === "directory" ? (
-        <>
-          <p className="mt-1 text-[12px] text-zinc-500">
-            Each import creates a new managed skill with its first immutable revision.
-          </p>
-          {/* Keyed, so that a confirmation given for one directory never carries over. */}
-          <ImportForm key={instance.id} instanceId={instance.id} />
-        </>
+        // Keyed, so that a confirmation given for one directory never carries over.
+        <ImportForm key={instance.id} instanceId={instance.id} />
       ) : (
         <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
           <p id="import-unavailable" className="text-[12px] text-amber-700">
@@ -270,7 +323,7 @@ export function InstancePage({ instanceId }: { instanceId: string }) {
     return (
       <div className="p-6">
         <p className="text-sm text-red-700" role="alert">
-          {detail.error.message}
+          {escapeUnsafeText(detail.error.message)}
         </p>
         <a
           href={hrefTo(["instances"])}
@@ -291,7 +344,9 @@ export function InstancePage({ instanceId }: { instanceId: string }) {
           All Instances
         </a>
         <span className="text-zinc-400"> / </span>
-        <span className="text-zinc-600">{instance.lexicalPath.split("/").at(-1)}</span>
+        <span className="text-zinc-600">
+          {escapeUnsafeText(instance.lexicalPath.split("/").at(-1) ?? "")}
+        </span>
       </nav>
 
       <header className="mt-2 flex flex-wrap items-start justify-between gap-3">
@@ -378,7 +433,7 @@ export function InstancePage({ instanceId }: { instanceId: string }) {
             Contains nested SKILL.md directories (input for the Phase 4 shadowing check):{" "}
             {instance.nestedSkillDirs.map((dir) => (
               <code key={dir} className="mr-1 rounded bg-zinc-100 px-1 text-[11px]">
-                {dir}
+                {escapeUnsafeText(dir)}
               </code>
             ))}
           </p>
@@ -436,7 +491,7 @@ export function InstancePage({ instanceId }: { instanceId: string }) {
           <p className="text-[13px] text-zinc-500">Loading tree…</p>
         ) : tree.isError ? (
           <p className="text-[13px] text-red-700" role="alert">
-            {tree.error.message}
+            {escapeUnsafeText(tree.error.message)}
           </p>
         ) : (
           <FileTree entries={tree.data.entries} truncated={tree.data.truncated} />
@@ -449,12 +504,12 @@ export function InstancePage({ instanceId }: { instanceId: string }) {
             <p className="text-[13px] text-zinc-500">Loading SKILL.md…</p>
           ) : skillMd.isError ? (
             <p className="text-[13px] text-red-700" role="alert">
-              {skillMd.error.message}
+              {escapeUnsafeText(skillMd.error.message)}
             </p>
           ) : (
             <>
               <p className="mb-2 font-mono text-[11px] text-zinc-500">
-                {skillMd.data.path} · {formatBytes(skillMd.data.sizeBytes)}
+                {escapeUnsafeText(skillMd.data.path)} · {formatBytes(skillMd.data.sizeBytes)}
                 {skillMd.data.truncated && " · cut at the 1 MiB read limit"}
               </p>
               <MarkdownView markdown={skillMd.data.content} />

@@ -340,8 +340,15 @@ describe("verifyMarkerAgainstAuthority", () => {
     ["match", OK, AUTHORITY, "verified", null],
     ["matching digest", OK, WITH_DIGEST, "verified", null],
     [
-      "digest of another deployment",
+      "digest of an earlier content",
       okWith({ installedTreeDigest: "b".repeat(64) }),
+      WITH_DIGEST,
+      "mismatch",
+      "marker-digest-stale",
+    ],
+    [
+      "digest of an earlier content with another nonce",
+      okWith({ installedTreeDigest: "b".repeat(64), markerNonce: "0123456789abcdeX" }),
       WITH_DIGEST,
       "mismatch",
       "marker-mismatch",

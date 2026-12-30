@@ -1,22 +1,15 @@
 import { constants as fsConstants, type Stats } from "node:fs";
 import fs from "node:fs/promises";
-import {
-  CATALOG_EXCLUDED_DIR_NAMES,
-  CATALOG_EXCLUDED_FILE_NAMES,
-  CATALOG_EXCLUDED_ROOT_FILE_NAMES,
-  type ManagedInstallationDto,
-} from "../../shared/contracts/catalog.js";
+import type { ManagedInstallationDto } from "../../shared/contracts/catalog.js";
 import type {
   OperationCatalogRef,
   OperationItemPlan,
   OperationPlan,
 } from "../../shared/contracts/operations.js";
+import type { TreeDigestResult } from "../../shared/contracts/skills.js";
 import type { SupportedOs } from "../../shared/os.js";
-import {
-  computeTreeDigest,
-  SCAN_DIGEST_EXCLUSIONS,
-  type ComputeTreeDigestOptions,
-} from "../identity/tree-digest.js";
+import type { DirectoryVerification } from "../catalog/adopt.js";
+import { computeTreeDigest, SCAN_DIGEST_EXCLUSIONS } from "../identity/tree-digest.js";
 import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
 import {
   classifyOwnership,
@@ -55,15 +48,49 @@ import {
  */
 export const STAGING_PREFIX = ".hub-stage-";
 
+/** The content a managed copy is meant to have. */
+export interface ExpectedRevision {
+  /** Null when only the digest is known, e.g. from an older journal record. */
+  revisionId: string | null;
+  treeDigest: string;
+}
+
 /**
- * What the digest of a managed copy leaves out: exactly what the catalog leaves
- * out, or it could not be compared with the digest of a revision.
+ * Compares a managed copy with a revision by the rules of the catalog, shared by
+ * preflight, execution and rollback. An installed copy may have environments
+ * such as `.venv` that its skill created since; one that is `fresh` may not,
+ * since nobody can have used it yet.
  */
-export const MANAGED_DIGEST_EXCLUSIONS = {
-  excludedDirNames: CATALOG_EXCLUDED_DIR_NAMES,
-  excludedFileNames: CATALOG_EXCLUDED_FILE_NAMES,
-  excludedRootFileNames: CATALOG_EXCLUDED_ROOT_FILE_NAMES,
-} as const;
+export async function verifyManagedCopy(
+  dirPath: string,
+  { revisionId, treeDigest }: ExpectedRevision,
+  opts: {
+    os: SupportedOs;
+    boundaryRealDirs: readonly string[];
+    catalog: Pick<CatalogReader, "getRevisionDetail"> | null;
+    fresh?: boolean;
+  },
+): Promise<DirectoryVerification> {
+  const { os, boundaryRealDirs, catalog, fresh = false } = opts;
+  // Loaded on demand: they bring SQLite along, which no other operation needs.
+  const { loadExpectedContent, verifyDirectoryMatchesManifest } =
+    await import("../catalog/adopt.js");
+  const { CATALOG_DIGEST_EXCLUSIONS, CATALOG_VERIFICATION_DIGEST_EXCLUSIONS } =
+    await import("../catalog/drift.js");
+  const manifests =
+    catalog === null || revisionId === null
+      ? undefined
+      : { readManifest: async () => (await catalog.getRevisionDetail(revisionId)).manifest };
+  return verifyDirectoryMatchesManifest(
+    dirPath,
+    await loadExpectedContent(treeDigest, os, manifests),
+    {
+      os,
+      exclusions: fresh ? CATALOG_DIGEST_EXCLUSIONS : CATALOG_VERIFICATION_DIGEST_EXCLUSIONS,
+      boundaryRealDirs,
+    },
+  );
+}
 
 export type PreflightFailureCode =
   | "plan-tampered"
@@ -436,7 +463,7 @@ async function checkManagedItem(
   const installations = await checkCatalogRef(ref, catalog, target.lexicalPath);
   return item.kind === "deploy-managed"
     ? checkDeployItem(item, catalog, lookupInstallation, context)
-    : checkUpdateItem(item, ref, installations, lookupInstallation, context);
+    : checkUpdateItem(item, ref, installations, catalog, lookupInstallation, context);
 }
 
 /** Returns the installations of the skill once skill and revision are confirmed. */
@@ -618,6 +645,7 @@ async function checkUpdateItem(
   item: OperationItemPlan,
   ref: OperationCatalogRef,
   installations: readonly ManagedInstallationDto[],
+  catalog: CatalogReader,
   lookupInstallation: InstallationLookup,
   context: LiveContext,
 ): Promise<OwnershipClassification> {
@@ -685,10 +713,15 @@ async function checkUpdateItem(
     throw refuse("parent-not-writable", "the containing directory does not allow replacing it");
   }
 
-  await assertDigest(lexicalPath, installation.installedTreeDigest, context.boundaries.real, {
-    os,
-    ...MANAGED_DIGEST_EXCLUSIONS,
-  });
+  const content = await verifyManagedCopy(
+    lexicalPath,
+    {
+      revisionId: installation.installedRevisionId,
+      treeDigest: installation.installedTreeDigest,
+    },
+    { os, boundaryRealDirs: context.boundaries.real, catalog },
+  );
+  assertUnchanged(lexicalPath, content.live, content.matches);
   // After the content, whose finding says more than what an earlier check left.
   if (installation.driftState !== "current") {
     throw refuse(
@@ -868,20 +901,15 @@ async function assertContent(
     context.warnings.push(`${dirPath}: content could not be verified; no digest was recorded`);
     return;
   }
-  await assertDigest(dirPath, treeDigest, boundaryRealDirs, {
+  const live = await computeTreeDigest(dirPath, {
     os: context.os,
     ...SCAN_DIGEST_EXCLUSIONS,
+    boundaryRealDirs,
   });
+  assertUnchanged(dirPath, live, live.digest === treeDigest);
 }
 
-/** `opts` must name the exclusions under which the expected digest was computed. */
-async function assertDigest(
-  dirPath: string,
-  expected: string,
-  boundaryRealDirs: readonly string[],
-  opts: ComputeTreeDigestOptions,
-): Promise<void> {
-  const live = await computeTreeDigest(dirPath, { ...opts, boundaryRealDirs });
+function assertUnchanged(dirPath: string, live: TreeDigestResult, matches: boolean): void {
   if (!live.complete) {
     throw new Refusal(
       "content-changed",
@@ -889,7 +917,7 @@ async function assertDigest(
       dirPath,
     );
   }
-  if (live.digest !== expected) {
+  if (!matches) {
     throw new Refusal("content-changed", "the content changed since it was recorded", dirPath);
   }
 }

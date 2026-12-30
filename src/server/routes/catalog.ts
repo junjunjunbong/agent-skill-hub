@@ -8,6 +8,8 @@ import {
 } from "../../core/catalog/service.js";
 import { FileLockTimeoutError } from "../../core/storage/atomic.js";
 import type {
+  CatalogAcceptCurrentResult,
+  CatalogForgetInstallationResult,
   CatalogFsckReportDto,
   CatalogHealthDto,
   CatalogImportResult,
@@ -37,6 +39,13 @@ const verifyBodySchema = z
 
 const retireBodySchema = z.strictObject({ confirm: z.literal(true) });
 
+const forgetBodySchema = z.strictObject({ confirm: z.literal(true) });
+
+const acceptCurrentBodySchema = z.strictObject({
+  note: z.string().max(MAX_NOTE_CHARS).optional(),
+  confirm: z.literal(true),
+});
+
 const fsckBodySchema = z.strictObject({}).optional();
 
 export interface CatalogRevisionResponse {
@@ -63,6 +72,7 @@ const STATUS_BY_CODE: Record<CatalogServiceErrorCode, number> = {
   "catalog-unavailable": 503,
 
   "catalog-suspended": 409,
+  "operation-pending": 409,
   "catalog-busy": 409,
   "instance-changed": 409,
   "skill-retired": 409,
@@ -131,13 +141,16 @@ async function sendCatalogError(reply: FastifyReply, error: unknown): Promise<vo
   throw error;
 }
 
+const UNKNOWN_ID_MESSAGES = {
+  "skill-not-found": "no such skill",
+  "revision-not-found": "no such revision",
+  "installation-not-found": "no such managed installation",
+} as const;
+
 /** An id from the URL. One that was never issued is unknown, not malformed. */
-function requireId(id: string, code: "skill-not-found" | "revision-not-found"): string {
+function requireId(id: string, code: keyof typeof UNKNOWN_ID_MESSAGES): string {
   if (!issuedIdSchema.safeParse(id).success) {
-    throw new CatalogServiceError(
-      code,
-      code === "skill-not-found" ? "no such skill" : "no such revision",
-    );
+    throw new CatalogServiceError(code, UNKNOWN_ID_MESSAGES[code]);
   }
   return id;
 }
@@ -145,9 +158,9 @@ function requireId(id: string, code: "skill-not-found" | "revision-not-found"): 
 /**
  * The managed skill catalog (Phase 8), registered behind the session and CSRF
  * guards like every other route. Clients name everything by an issued id, never
- * by path: what is imported is an instance of the current scan. Importing and
- * retiring take an explicit confirmation. Installing a revision is not done
- * here but through the operation routes.
+ * by path: what is imported is an instance of the current scan. Importing,
+ * retiring, accepting and forgetting take an explicit confirmation. Installing a
+ * revision is not done here but through the operation routes.
  */
 export function registerCatalogRoutes(
   app: FastifyInstance,
@@ -221,6 +234,32 @@ export function registerCatalogRoutes(
         );
       }
     }),
+  );
+
+  app.post<{ Params: { installationId: string } }>(
+    "/api/v1/catalog/installations/:installationId/forget",
+    (request, reply) =>
+      withCatalog(reply, async (catalog) => {
+        const body = await parseBody(forgetBodySchema, request.body, reply);
+        if (body !== null) {
+          const installationId = requireId(request.params.installationId, "installation-not-found");
+          const forgotten = await catalog.forgetInstallation({ installationId, ...body.data });
+          await reply.send(forgotten satisfies CatalogForgetInstallationResult);
+        }
+      }),
+  );
+
+  app.post<{ Params: { installationId: string } }>(
+    "/api/v1/catalog/installations/:installationId/accept-current",
+    (request, reply) =>
+      withCatalog(reply, async (catalog) => {
+        const body = await parseBody(acceptCurrentBodySchema, request.body, reply);
+        if (body !== null) {
+          const installationId = requireId(request.params.installationId, "installation-not-found");
+          const accepted = await catalog.acceptCurrentContent({ installationId, ...body.data });
+          await reply.send(accepted satisfies CatalogAcceptCurrentResult);
+        }
+      }),
   );
 
   app.post<{ Params: { skillId: string } }>(

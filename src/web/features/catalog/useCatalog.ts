@@ -1,5 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
+  CatalogAcceptCurrentRequest,
+  CatalogAcceptCurrentResult,
+  CatalogForgetInstallationResult,
   CatalogFsckReportDto,
   CatalogHealthDto,
   CatalogImportRequest,
@@ -102,6 +105,28 @@ export function useVerifyInstallations() {
   return useCatalogMutation<{ installationIds?: string[] }, CatalogVerifyResult>((request) => ({
     path: "/installations/verify",
     body: request,
+  }));
+}
+
+/** Drops the record of one managed installation; its files stay on disk. */
+export function useForgetInstallation() {
+  return useCatalogMutation<
+    { installationId: string; confirm: true },
+    CatalogForgetInstallationResult
+  >(({ installationId, confirm }) => ({
+    path: `/installations/${encodeURIComponent(installationId)}/forget`,
+    body: { confirm },
+  }));
+}
+
+/** Imports what is on disk as a new revision and makes it the baseline of the installation. */
+export function useAcceptCurrentContent() {
+  return useCatalogMutation<
+    { installationId: string } & CatalogAcceptCurrentRequest,
+    CatalogAcceptCurrentResult
+  >(({ installationId, ...body }) => ({
+    path: `/installations/${encodeURIComponent(installationId)}/accept-current`,
+    body,
   }));
 }
 

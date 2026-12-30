@@ -9,7 +9,7 @@ import type { SkillOwnershipKind, TreeDigestManifestEntry } from "./skills.js";
  * or ownership records.
  */
 
-export const CATALOG_SCHEMA_VERSION = 1;
+export const CATALOG_SCHEMA_VERSION = 2;
 export const CATALOG_MANIFEST_FORMAT_VERSION = 1;
 
 /** Default safety caps for importing a skill package into the content-addressed store. */
@@ -48,6 +48,17 @@ export const CATALOG_REJECTED_DIR_NAMES: ReadonlySet<string> = new Set([
   "venv",
 ]);
 
+/**
+ * Runtime environment directories that skills may create locally after install.
+ * Still rejected on Import (never stored in objects/), but excluded from live
+ * drift and update/rollback content comparisons and reported as diagnostics.
+ */
+export const CATALOG_RUNTIME_DIR_NAMES: ReadonlySet<string> = new Set([
+  ".venv",
+  "venv",
+  "node_modules",
+]);
+
 export type CatalogLifecycleState = "active" | "retired";
 export type CatalogTrustState = "local-trusted" | "quarantined" | "reviewed";
 /** Phase 8 deploys by copy only; direct writable symlinks into objects/ are forbidden. */
@@ -72,6 +83,8 @@ export type CatalogEventType =
   | "installation_managed"
   | "installation_updated"
   | "installation_removed"
+  | "installation_forgotten"
+  | "installation_accepted"
   | "drift_detected"
   | "fake_marker_detected"
   | "fsck_completed";
@@ -139,6 +152,8 @@ export interface CatalogRevisionManifestDto {
   entries: TreeDigestManifestEntry[];
 }
 
+export type InstallationMarkerStatus = "verified" | "missing" | "mismatch" | "not-expected";
+
 export interface ManagedInstallationDto {
   installationId: string;
   skillId: string;
@@ -151,6 +166,8 @@ export interface ManagedInstallationDto {
   scope: "global" | "project" | "custom";
   deployMode: CatalogDeployMode;
   markerNonce: string | null;
+  /** Last persisted auxiliary marker check status (schema v2; dedupes mismatch events). */
+  lastMarkerStatus?: InstallationMarkerStatus | null;
   driftState: InstallationDriftState;
   lastVerifiedAt: string | null;
   createdAt: string;
@@ -232,9 +249,32 @@ export interface CatalogInstallationCheckDto {
   previousState: InstallationDriftState;
   driftState: InstallationDriftState;
   observedTreeDigest: string | null;
-  markerStatus: "verified" | "missing" | "mismatch" | "not-expected";
+  markerStatus: InstallationMarkerStatus;
+  /** Local runtime directories (.venv, venv, node_modules) skipped during content verification. */
+  runtimeDirsPresent?: string[];
   reasons: string[];
   checkedAt: string;
+}
+
+export interface CatalogForgetInstallationResult {
+  installationId: string;
+  skillId: string;
+  lexicalPath: string;
+  forgottenAt: string;
+}
+
+export interface CatalogAcceptCurrentRequest {
+  note?: string;
+  confirm: true;
+}
+
+export interface CatalogAcceptCurrentResult {
+  installation: ManagedInstallationDto;
+  revision: CatalogRevisionDto;
+  source: CatalogSourceDto;
+  storedObjectCount: number;
+  reusedObjectCount: number;
+  warnings: string[];
 }
 
 export interface CatalogVerifyResult {

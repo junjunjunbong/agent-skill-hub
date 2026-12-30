@@ -19,6 +19,8 @@ import {
 } from "../../src/server/routes/catalog.js";
 import type { OperationPlanResponse } from "../../src/server/routes/operations.js";
 import type {
+  CatalogAcceptCurrentResult,
+  CatalogForgetInstallationResult,
   CatalogFsckReportDto,
   CatalogHealthDto,
   CatalogImportResult,
@@ -182,6 +184,8 @@ describe("catalog API", () => {
       { method: "GET", url: `${API}/revisions/${UNKNOWN_ID}` },
       { method: "POST", url: `${API}/import` },
       { method: "POST", url: `${API}/installations/verify` },
+      { method: "POST", url: `${API}/installations/${UNKNOWN_ID}/forget` },
+      { method: "POST", url: `${API}/installations/${UNKNOWN_ID}/accept-current` },
       { method: "POST", url: `${API}/skills/${UNKNOWN_ID}/retire` },
       { method: "POST", url: `${API}/fsck` },
     ] as const;
@@ -300,6 +304,14 @@ describe("catalog API", () => {
         const revision = await hub.read(`catalog/revisions/${id}`, 404);
         expect(revision, id).toMatchObject({ error: "revision-not-found" });
         await hub.refused(`catalog/skills/${id}/retire`, { confirm: true }, 404, "skill-not-found");
+        for (const action of ["forget", "accept-current"]) {
+          await hub.refused(
+            `catalog/installations/${id}/${action}`,
+            { confirm: true },
+            404,
+            "installation-not-found",
+          );
+        }
       }
       await hub.refused(
         "catalog/installations/verify",
@@ -424,6 +436,8 @@ describe("catalog API", () => {
       ["import", { instanceId, confirm: true }],
       [`skills/${skill.skillId}/retire`, { confirm: true }],
       ["installations/verify", {}],
+      [`installations/${UNKNOWN_ID}/forget`, { confirm: true }],
+      [`installations/${UNKNOWN_ID}/accept-current`, { confirm: true }],
     ];
     for (const [url, body] of changes) {
       await hub.refused(`catalog/${url}`, body, 409, "catalog-suspended");
@@ -524,6 +538,130 @@ describe("managed operations over HTTP", () => {
     expect(await exists(dir)).toBe(false);
     expect(await installations()).toEqual([]);
     expect(await hub.send("catalog/fsck")).toMatchObject({ ok: true });
+  });
+
+  it("keeps an edit as a new revision, or lets go of the installation", async () => {
+    const { hub, skillId, targetRoot, revisionIds } = await hubWithRevisions();
+    const dir = path.join(targetRoot, "demo");
+    await hub.commit({
+      kind: "deploy-managed",
+      skillId,
+      revisionId: revisionIds[0],
+      targetRootId: HOME_TARGET_ROOT_ID,
+      relativePath: ".claude/skills/demo",
+    });
+    const { installationId } = (await hub.detail(skillId)).installations[0]!;
+    const accept = `catalog/installations/${installationId}/accept-current`;
+    const forget = `catalog/installations/${installationId}/forget`;
+    const invalid: [url: string, body: object][] = [
+      ...[
+        {},
+        { confirm: false },
+        { confirm: "true" },
+        { note: "x" },
+        { confirm: true, note: "x".repeat(1_001) },
+        { confirm: true, note: null },
+        { confirm: true, path: dir },
+        { confirm: true, installationId },
+      ].map((body): [string, object] => [accept, body]),
+      ...[{}, { confirm: false }, { confirm: "true" }, { confirm: true, deleteFiles: true }].map(
+        (body): [string, object] => [forget, body],
+      ),
+    ];
+    for (const [url, body] of invalid) {
+      await hub.refused(url, body, 400, "invalid-body");
+    }
+    await hub.refused(accept, { confirm: true }, 409, "duplicate-revision");
+
+    await fs.appendFile(path.join(dir, "SKILL.md"), "edited here\n");
+    await makeDir(dir, ".venv/bin");
+    const accepted = await hub.send<CatalogAcceptCurrentResult>(accept, {
+      note: "mine",
+      confirm: true,
+    });
+    expect(accepted).toMatchObject({
+      revision: { note: "mine", parentRevisionIds: [revisionIds[0]] },
+      source: { kind: "local-unmanaged", localOrigin: dir },
+      warnings: ["skipped-runtime-dirs:.venv"],
+    });
+    const detail = await hub.detail(skillId);
+    expect(detail.installations).toEqual([accepted.installation]);
+    // The second import is newer than what was edited here.
+    expect(detail.skill.headRevisionId).toBe(revisionIds[1]);
+    expect(await hub.send("catalog/installations/verify")).toMatchObject({
+      results: [{ installationId, driftState: "current", runtimeDirsPresent: [".venv"] }],
+    });
+
+    const forgotten = await hub.send<CatalogForgetInstallationResult>(forget, { confirm: true });
+    expect(forgotten).toMatchObject({ installationId, skillId, lexicalPath: dir });
+    expect((await hub.detail(skillId)).installations).toEqual([]);
+    expect(await fs.readFile(path.join(dir, "SKILL.md"), "utf8")).toContain("edited here");
+    expect(await exists(path.join(dir, ".venv", "bin"))).toBe(true);
+    await hub.refused(forget, { confirm: true }, 404, "installation-not-found");
+    await hub.refused(accept, { confirm: true }, 404, "installation-not-found");
+    expect((await hub.observe(dir)).ownership).toBe("local-unmanaged");
+  });
+
+  it("answers 409 operation-pending while an update of the directory is unfinished", async () => {
+    const { hub, skillId, targetRoot, revisionIds } = await hubWithRevisions();
+    const dir = path.join(targetRoot, "demo");
+    await hub.commit({
+      kind: "deploy-managed",
+      skillId,
+      revisionId: revisionIds[0],
+      targetRootId: HOME_TARGET_ROOT_ID,
+      relativePath: ".claude/skills/demo",
+    });
+    const [installation] = (await hub.detail(skillId)).installations;
+    const { installationId } = installation!;
+
+    // Another process, which ends once the new copy is in place.
+    const { context } = hub;
+    const shared = {
+      context,
+      permissions: new PermissionPolicyStore(context.permissionsFile, { homeDir: hub.homeDir }),
+      projects: { list: () => [] },
+      approvedRoots: { list: () => [] },
+      getSnapshot: () => null,
+    };
+    const interrupted = new OperationService({
+      ...shared,
+      journal: new OperationJournal(context),
+      catalog: new CatalogService(shared),
+      hooks: {
+        afterState: (state, itemId) => {
+          if (state === "APPLYING" && itemId !== undefined) {
+            throw new Error("crashed");
+          }
+        },
+      },
+    });
+    const plan = await interrupted.plan({
+      kind: "update-managed",
+      installationId,
+      revisionId: revisionIds[1],
+    });
+    expect(plan.blockers).toEqual([]);
+    await expect(
+      interrupted.apply({ plan, expectedPlanDigest: plan.planDigest, confirm: true }),
+    ).rejects.toThrow("crashed");
+
+    const content = await fs.readFile(path.join(dir, "SKILL.md"), "utf8");
+    for (const action of ["forget", "accept-current"]) {
+      await hub.refused(
+        `catalog/installations/${installationId}/${action}`,
+        { confirm: true },
+        409,
+        "operation-pending",
+      );
+    }
+    expect((await hub.detail(skillId)).installations).toEqual([installation]);
+    expect(await fs.readFile(path.join(dir, "SKILL.md"), "utf8")).toBe(content);
+    await hub.send("operations/recover", { confirm: true });
+    expect((await hub.detail(skillId)).installations).toMatchObject([
+      { installationId, installedRevisionId: revisionIds[1] },
+    ]);
+    await hub.send(`catalog/installations/${installationId}/forget`, { confirm: true });
   });
 
   it("takes a target only as a root id and a path that cannot leave it", async () => {

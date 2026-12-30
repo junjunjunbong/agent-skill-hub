@@ -41,7 +41,7 @@ Agent Skills (`SKILL.md` directories) scatter quickly across **Claude Code**, **
 **Agent Skill Hub** stays **localhost-only, offline-first, and read-only by default** — turning that tangled filesystem graph into an auditable inventory with byte-accurate digests, reverse symlink impact analysis, fail-closed permissions, and crash-recoverable local operations.
 
 > [!NOTE]
-> **Release status:** `v0.3.0` is published on npm. `main` includes **Phase 7A/7B** ([PR #1](https://github.com/junjunjunbong/agent-skill-hub/pull/1): `treeDigest`, reverse symlink impact, ownership/permissions model, Grok Build, atomic/locked storage, grant UI/CLI, journaled local operations, 0 known prod audit advisories). On `feat/phase8-managed-catalog`, **Phase 8** adds the SQLite-backed Managed Catalog (`node:sqlite`), immutable content-addressed revisions, drift detection, `deploy-managed`/`update-managed` (copy-only), `/api/v1/catalog/*`, `catalog` CLI commands, and the Library UI.
+> **Release status:** `v0.3.0` is published on npm. `main` includes **Phase 7A/7B** ([PR #1](https://github.com/junjunjunbong/agent-skill-hub/pull/1)) and **Phase 8** ([PR #2](https://github.com/junjunjunbong/agent-skill-hub/pull/2): `node:sqlite` Managed Catalog, immutable revisions, copy-only deploy/update, Library UI, 0 known prod audit advisories). On `feat/phase8-1-hardening`, **Phase 8.1** adds `forget` / `accept-current-content`, runtime-directory drift separation (`.venv`/`venv`/`node_modules`), `recover --confirm`, schema v2 `last_marker_status` deduplication, cross-OS Windows executable-bit verification, and an `InstancePage` target-skill revision picker.
 
 ### Key Features
 
@@ -241,10 +241,11 @@ Highlighted platforms: **Claude Code** · **Codex CLI** · **Grok Build** · **H
 | Create action plan (dry-run) | `agent-skill-hub plan --kind archive --instance <id> --out plan.json` |
 | Apply confirmed plan | `agent-skill-hub apply --plan plan.json --digest <planDigest> --confirm` |
 | Roll back an operation | `agent-skill-hub rollback <operation-id> --confirm` |
-| Inspect / recover journal | `agent-skill-hub journal [--recover] [--quarantine <file> --confirm]` |
+| Inspect / recover journal | `agent-skill-hub journal [--recover --confirm] [--quarantine <file> --confirm]` |
 | Catalog status / list / show | `agent-skill-hub catalog status\|list\|show <skill-id> [--json]` |
-| Import skill into catalog | `agent-skill-hub catalog import <instance-id> --confirm [--note <text>] [--json]` |
+| Import skill / new revision | `agent-skill-hub catalog import <instance-id> [--skill <skill-id>] --confirm [--note <text>] [--json]` |
 | Verify managed drift / fsck | `agent-skill-hub catalog verify [--json]` · `agent-skill-hub catalog fsck [--json]` |
+| Forget / accept drifted copy | `agent-skill-hub catalog forget <inst-id> --confirm [--json]` · `agent-skill-hub catalog accept-current <inst-id> --confirm [--note <text>] [--json]` |
 | Retire catalog skill (soft) | `agent-skill-hub catalog retire <skill-id> --confirm [--json]` |
 
 ---
@@ -303,7 +304,7 @@ All endpoints below except `/api/v1/health` and `/api/v1/session/exchange` requi
 | `GET` | `/api/v1/problems`, `/api/v1/changes` | `H001–H015` diagnostics & snapshot diffs |
 | `POST` | `/api/v1/prompts/preview` | impact analysis & deterministic agent prompt |
 | `POST` / `GET` | `/api/v1/operations/plan`, `/apply`, `/:id/rollback`, `/journal`, `/recover`, `/journal/quarantine` | journaled local operations (`archive`, `unlink`, `restore`, `deploy-managed`, `update-managed`) & recovery |
-| `GET` / `POST` | `/api/v1/catalog/health`, `/skills`, `/skills/:id`, `/revisions/:id`, `/import`, `/installations/verify`, `/skills/:id/retire`, `/fsck` | Managed Catalog inventory, immutable revisions, import, drift verification & fsck |
+| `GET` / `POST` | `/api/v1/catalog/health`, `/skills`, `/skills/:id`, `/revisions/:id`, `/import`, `/installations/verify`, `/installations/:id/forget`, `/installations/:id/accept-current`, `/skills/:id/retire`, `/fsck` | Managed Catalog inventory, immutable revisions, import, drift recovery (`forget` / `accept-current`), verification & fsck |
 
 ---
 

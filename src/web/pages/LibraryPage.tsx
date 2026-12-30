@@ -1,12 +1,15 @@
 import type {
   CatalogFsckReportDto,
   CatalogHealthDto,
+  CatalogInstallationCheckDto,
   CatalogLifecycleState,
   CatalogRevisionDto,
   CatalogSkillSummaryDto,
   CatalogVerifyResult,
   InstallationDriftState,
 } from "../../shared/contracts/catalog.js";
+import { escapeUnsafeText } from "../../shared/safe-text.js";
+import { ApiError } from "../api/client.js";
 import {
   useCatalogSkillsQuery,
   useRunCatalogFsck,
@@ -59,6 +62,44 @@ export function RiskBadges({ revision }: { revision: CatalogRevisionDto }) {
   ));
 }
 
+export function fileCountLabel(count: number): string {
+  return `${count} ${count === 1 ? "file" : "files"}`;
+}
+
+/** Warnings of a finished change. They can quote names from the package, so they are escaped. */
+export function WarningList({ label, warnings }: { label: string; warnings: string[] }) {
+  if (warnings.length === 0) {
+    return null;
+  }
+  return (
+    <ul
+      aria-label={label}
+      className="mt-2 list-disc space-y-0.5 rounded border border-amber-200 bg-amber-50 py-1.5 pr-3 pl-6 text-[12px] text-amber-800"
+    >
+      {warnings.map((warning) => (
+        <li key={warning} className="break-words">
+          {escapeUnsafeText(warning)}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** The way out of a refusal that a grant would lift; renders nothing for other errors. */
+export function PermissionHint({ error }: { error: Error }) {
+  if (!(error instanceof ApiError) || error.code !== "permission-denied") {
+    return null;
+  }
+  return (
+    <>
+      {" — "}
+      <a href={hrefTo(["settings"])} className="underline">
+        grant permissions in Settings
+      </a>
+    </>
+  );
+}
+
 export function SuspendedBanner({ health }: { health: CatalogHealthDto | undefined }) {
   if (health?.suspended !== true) {
     return null;
@@ -69,7 +110,9 @@ export function SuspendedBanner({ health }: { health: CatalogHealthDto | undefin
       className="mt-4 rounded border border-red-300 bg-red-50 px-3 py-2 text-[13px] text-red-800"
     >
       <p className="font-bold">Catalog suspended</p>
-      <p className="mt-0.5 break-words">{health.suspendReason ?? "No reason was recorded."}</p>
+      <p className="mt-0.5 break-words">
+        {escapeUnsafeText(health.suspendReason ?? "No reason was recorded.")}
+      </p>
       <p className="mt-1">
         All catalog mutations are halted, and what is shown here may be incomplete. Nothing is
         repaired automatically: inspect the catalog with fsck, then restore its files from a backup
@@ -89,6 +132,17 @@ function HealthCard({ label, value, hint }: { label: string; value: number; hint
   );
 }
 
+/** Null when no check skipped a runtime directory. */
+function runtimeDirsNote(checks: CatalogInstallationCheckDto[]): string | null {
+  const found = checks.map((check) => check.runtimeDirsPresent ?? []).filter((dirs) => dirs.length);
+  if (found.length === 0) {
+    return null;
+  }
+  const names = [...new Set(found.flat())].map(escapeUnsafeText).join(", ");
+  const subject = found.length === 1 ? "1 installation has" : `${found.length} installations have`;
+  return `${subject} local runtime directories (${names}) skipped from content checks`;
+}
+
 function VerifySummary({ result }: { result: CatalogVerifyResult }) {
   const checks = result.results;
   const counts = DRIFT_STATES.map(
@@ -98,6 +152,7 @@ function VerifySummary({ result }: { result: CatalogVerifyResult }) {
   const findings = checks.filter(
     (check) => check.driftState !== "current" || check.reasons.length > 0,
   );
+  const runtimeNote = runtimeDirsNote(checks);
   return (
     <section
       role="status"
@@ -108,6 +163,9 @@ function VerifySummary({ result }: { result: CatalogVerifyResult }) {
         <span className="font-semibold">{`Installations checked: ${checks.length}`}</span>
         {` · ${counts.join(" · ")}`}
       </p>
+      {runtimeNote !== null && (
+        <p className="mt-1 text-[12px] break-words text-amber-700">{runtimeNote}</p>
+      )}
       {findings.length > 0 && (
         <ul className="mt-2 max-h-64 space-y-1.5 overflow-y-auto">
           {findings.map((check) => (
@@ -117,10 +175,10 @@ function VerifySummary({ result }: { result: CatalogVerifyResult }) {
                 href={hrefTo(["library", check.skillId])}
                 className="font-mono text-[12px] break-all text-indigo-700 underline"
               >
-                {check.lexicalPath}
+                {escapeUnsafeText(check.lexicalPath)}
               </a>
               <span className="text-[11px] break-all text-zinc-500">
-                {check.reasons.join(", ")}
+                {escapeUnsafeText(check.reasons.join(", "))}
               </span>
             </li>
           ))}
@@ -156,10 +214,10 @@ function FsckSummary({ report }: { report: CatalogFsckReportDto }) {
             <li key={`${issue.code}:${issue.subject}:${issue.message}`} className="break-all">
               <span className="font-semibold">{issue.severity}</span>{" "}
               <code className="font-mono text-[11px]">{issue.code}</code>{" "}
-              <code className="font-mono text-[11px]" title={issue.subject}>
-                {shortHash(issue.subject, 12)}
+              <code className="font-mono text-[11px]" title={escapeUnsafeText(issue.subject)}>
+                {escapeUnsafeText(shortHash(issue.subject, 12))}
               </code>{" "}
-              {issue.message}
+              {escapeUnsafeText(issue.message)}
             </li>
           ))}
         </ul>
@@ -212,7 +270,7 @@ function SkillRow({ skill }: { skill: CatalogSkillSummaryDto }) {
               {shortHash(headRevision.treeDigest)}
             </code>
             <div className="text-[11px] whitespace-nowrap text-zinc-500">
-              {`${headRevision.fileCount} files · ${formatBytes(headRevision.totalBytes)}`}
+              {`${fileCountLabel(headRevision.fileCount)} · ${formatBytes(headRevision.totalBytes)}`}
             </div>
           </>
         )}
@@ -313,13 +371,13 @@ export function LibraryPage() {
 
       {verify.isError && (
         <p role="alert" className="mt-4 text-[13px] text-red-700">
-          Could not verify installations: {verify.error.message}
+          Could not verify installations: {escapeUnsafeText(verify.error.message)}
         </p>
       )}
       {verify.data !== undefined && <VerifySummary result={verify.data} />}
       {fsck.isError && (
         <p role="alert" className="mt-4 text-[13px] text-red-700">
-          Could not run fsck: {fsck.error.message}
+          Could not run fsck: {escapeUnsafeText(fsck.error.message)}
         </p>
       )}
       {fsck.data !== undefined && <FsckSummary report={fsck.data} />}
@@ -327,7 +385,7 @@ export function LibraryPage() {
       {skillsQuery.isPending && <p className="mt-4 text-sm text-zinc-500">Loading library…</p>}
       {skillsQuery.isError && (
         <p role="alert" className="mt-4 text-sm text-red-700">
-          Failed to load library: {skillsQuery.error.message}
+          Failed to load library: {escapeUnsafeText(skillsQuery.error.message)}
           {data !== undefined && " The list below may be out of date."}
         </p>
       )}

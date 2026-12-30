@@ -1,24 +1,38 @@
 import { useId, useState, type ReactNode } from "react";
 import type {
+  CatalogAcceptCurrentResult,
+  CatalogForgetInstallationResult,
+  CatalogLifecycleState,
   CatalogRevisionDto,
   CatalogRevisionManifestDto,
   CatalogSourceDto,
+  InstallationMarkerStatus,
   ManagedInstallationDto,
 } from "../../shared/contracts/catalog.js";
 import { escapeUnsafeText } from "../../shared/safe-text.js";
 import { ScopeBadge } from "../components/InventoryBadges.js";
 import {
+  useAcceptCurrentContent,
   useCatalogHealthQuery,
   useCatalogRevisionQuery,
   useCatalogSkillDetailQuery,
+  useForgetInstallation,
   useRetireCatalogSkill,
 } from "../features/catalog/useCatalog.js";
 import { formatBytes, formatDate, shortHash } from "../lib/format.js";
 import { hrefTo } from "../lib/router.js";
-import { DriftBadge, LifecycleBadge, RiskBadges, SuspendedBanner } from "./LibraryPage.js";
+import {
+  DriftBadge,
+  fileCountLabel,
+  LifecycleBadge,
+  PermissionHint,
+  RiskBadges,
+  SuspendedBanner,
+  WarningList,
+} from "./LibraryPage.js";
 
-const NEUTRAL_BADGE =
-  "inline-block rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-zinc-600";
+const BADGE = "inline-block rounded border px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap";
+const NEUTRAL_BADGE = `${BADGE} border-zinc-200 bg-zinc-50 text-zinc-600`;
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -74,7 +88,7 @@ function RetireForm({ skillId, suspended }: { skillId: string; suspended: boolea
       </div>
       {retire.isError && (
         <p role="alert" className="mt-2 text-[12px] text-red-700">
-          Could not retire skill: {retire.error.message}
+          Could not retire skill: {escapeUnsafeText(retire.error.message)}
         </p>
       )}
     </form>
@@ -86,7 +100,7 @@ function Manifest({ manifest }: { manifest: CatalogRevisionManifestDto }) {
   return (
     <>
       <p className="text-[11px] text-zinc-500">
-        {`Read-only manifest · ${entries.length} files · ${manifest.algorithm} `}
+        {`Read-only manifest · ${fileCountLabel(entries.length)} · ${manifest.algorithm} `}
         <code className="font-mono break-all">{treeDigest}</code>
       </p>
       <div className="mt-2 max-h-96 overflow-auto rounded border border-zinc-200 bg-white">
@@ -176,7 +190,7 @@ function RevisionItem({
             ))}
           </>
         )}
-        {` · ${revision.entryName} · ${revision.fileCount} files · ${formatBytes(revision.totalBytes)}`}
+        {` · ${revision.entryName} · ${fileCountLabel(revision.fileCount)} · ${formatBytes(revision.totalBytes)}`}
       </p>
       {revision.note !== null && (
         <p className="mt-1 text-[12px] break-words text-zinc-700">{revision.note}</p>
@@ -221,7 +235,7 @@ function RevisionsSection({
                   <p className="text-[12px] text-zinc-500">Loading manifest…</p>
                 ) : revisionQuery.isError ? (
                   <p role="alert" className="text-[12px] text-red-700">
-                    Could not load manifest: {revisionQuery.error.message}
+                    Could not load manifest: {escapeUnsafeText(revisionQuery.error.message)}
                   </p>
                 ) : (
                   <Manifest manifest={revisionQuery.data.manifest} />
@@ -235,19 +249,206 @@ function RevisionsSection({
   );
 }
 
-function InstallationItem({ installation }: { installation: ManagedInstallationDto }) {
+const MARKER_BADGES: Record<InstallationMarkerStatus, { label: string; style: string }> = {
+  verified: {
+    label: "marker verified",
+    style: `${BADGE} border-emerald-200 bg-emerald-50 text-emerald-700`,
+  },
+  missing: {
+    label: "marker missing",
+    style: `${BADGE} border-amber-200 bg-amber-50 text-amber-700`,
+  },
+  mismatch: { label: "marker mismatch", style: `${BADGE} border-red-200 bg-red-50 text-red-700` },
+  "not-expected": { label: "DB only", style: NEUTRAL_BADGE },
+};
+
+/** The result of the last marker check or, before the first one, what it will look for. */
+function MarkerBadge({ installation }: { installation: ManagedInstallationDto }) {
+  const { lastMarkerStatus, markerNonce } = installation;
+  if (lastMarkerStatus == null) {
+    return (
+      <span className={NEUTRAL_BADGE}>{markerNonce !== null ? "marker expected" : "DB only"}</span>
+    );
+  }
+  const { label, style } = MARKER_BADGES[lastMarkerStatus];
+  return <span className={style}>{label}</span>;
+}
+
+function ForgetForm({
+  installationId,
+  suspended,
+  onForgotten,
+}: {
+  installationId: string;
+  suspended: boolean;
+  onForgotten: (result: CatalogForgetInstallationResult) => void;
+}) {
+  const forget = useForgetInstallation();
+  const [confirmed, setConfirmed] = useState(false);
+  const canSubmit = confirmed && !suspended && !forget.isPending;
+
+  return (
+    <form
+      aria-label="Forget installation"
+      className="mt-2 border-t border-zinc-100 pt-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (canSubmit) {
+          // Not a callback of mutate(): those are dropped once this row is gone,
+          // which is what success leads to. A failure is shown from `forget.error`.
+          forget.mutateAsync({ installationId, confirm: true }).then(onForgotten, () => {});
+        }
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <label className="flex items-start gap-2 text-[12px] text-zinc-700">
+          <input
+            type="checkbox"
+            checked={confirmed}
+            disabled={suspended}
+            onChange={(event) => setConfirmed(event.target.checked)}
+            className="mt-0.5"
+          />
+          Forget this record only — files on disk will not be deleted
+        </label>
+        <button
+          type="submit"
+          disabled={!canSubmit}
+          className="rounded border border-red-200 px-3 py-1.5 text-[12px] font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50"
+        >
+          {forget.isPending ? "Forgetting…" : "Forget"}
+        </button>
+      </div>
+      {forget.isError && (
+        <p role="alert" className="mt-2 text-[12px] break-words text-red-700">
+          Could not forget this installation: {escapeUnsafeText(forget.error.message)}
+          <PermissionHint error={forget.error} />
+        </p>
+      )}
+    </form>
+  );
+}
+
+function AcceptCurrentForm({
+  installationId,
+  accept,
+}: {
+  installationId: string;
+  accept: ReturnType<typeof useAcceptCurrentContent>;
+}) {
+  const [note, setNote] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const canSubmit = confirmed && !accept.isPending;
+
+  return (
+    <form
+      aria-label="Accept current content"
+      className="mt-2 border-t border-zinc-100 pt-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!canSubmit) {
+          return;
+        }
+        const trimmedNote = note.trim();
+        accept.mutate(
+          {
+            installationId,
+            ...(trimmedNote === "" ? {} : { note: trimmedNote }),
+            confirm: true,
+          },
+          {
+            // Only reached if this still counts as drifted; otherwise the form is gone.
+            onSuccess: () => {
+              setNote("");
+              setConfirmed(false);
+            },
+          },
+        );
+      }}
+    >
+      <label className="block text-[12px] font-medium text-zinc-600">
+        Note (optional)
+        <input
+          value={note}
+          onChange={(event) => setNote(event.target.value)}
+          maxLength={1000}
+          placeholder="What changed on disk"
+          className="mt-1 w-full rounded border border-zinc-300 bg-white px-2 py-1.5 text-[12px]"
+        />
+      </label>
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
+        <label className="flex min-w-0 flex-1 items-start gap-2 text-[12px] text-zinc-700">
+          <input
+            type="checkbox"
+            checked={confirmed}
+            onChange={(event) => setConfirmed(event.target.checked)}
+            className="mt-0.5"
+          />
+          <span>
+            Import current disk content as a new immutable revision and re-baseline this
+            installation (requires <code className="font-mono text-[11px]">read-content</code> and{" "}
+            <code className="font-mono text-[11px]">update-managed</code> permissions)
+          </span>
+        </label>
+        <button
+          type="submit"
+          disabled={!canSubmit}
+          className="rounded bg-zinc-900 px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-zinc-700 disabled:opacity-50"
+        >
+          {accept.isPending ? "Accepting…" : "Accept current content"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function AcceptSuccess({ result }: { result: CatalogAcceptCurrentResult }) {
+  const { revision, warnings } = result;
+  return (
+    <div
+      role="status"
+      className="mt-2 rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-[12px] text-emerald-800"
+    >
+      <p>
+        {"Accepted the current content as revision "}
+        <Hash value={revision.revisionId} />
+        {` · tree ${shortHash(revision.treeDigest)} · ${fileCountLabel(revision.fileCount)}`}
+      </p>
+      <WarningList label="Accept warnings" warnings={warnings} />
+    </div>
+  );
+}
+
+function InstallationItem({
+  installation,
+  lifecycleState,
+  suspended,
+  onForgotten,
+}: {
+  installation: ManagedInstallationDto;
+  lifecycleState: CatalogLifecycleState;
+  suspended: boolean;
+  onForgotten: (result: CatalogForgetInstallationResult) => void;
+}) {
+  const { installationId } = installation;
+  // Kept here, because the form goes away with the drift while its outcome must stay.
+  const accept = useAcceptCurrentContent();
+  const isDrifted = installation.driftState === "drifted";
+  // A retired skill takes no new revision, so accepting could only be refused.
+  const isRetired = lifecycleState === "retired";
+
   return (
     <li className="rounded border border-zinc-200 bg-white px-3 py-2">
       <div className="flex flex-wrap items-center gap-2">
-        <code className="min-w-0 font-mono text-[12px] break-all">{installation.lexicalPath}</code>
+        <code className="min-w-0 font-mono text-[12px] break-all">
+          {escapeUnsafeText(installation.lexicalPath)}
+        </code>
         <DriftBadge state={installation.driftState} />
       </div>
       <p className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px] text-zinc-600">
         <ScopeBadge scope={installation.scope} />
         <span className={NEUTRAL_BADGE}>{installation.deployMode}</span>
-        <span className={NEUTRAL_BADGE}>
-          {installation.markerNonce !== null ? "marker expected" : "DB only"}
-        </span>
+        <MarkerBadge installation={installation} />
         <span>
           {"installed tree "}
           <Hash value={installation.installedTreeDigest} />
@@ -258,13 +459,73 @@ function InstallationItem({ installation }: { installation: ManagedInstallationD
             : `verified ${formatDate(installation.lastVerifiedAt)}`}
         </span>
       </p>
-      {installation.driftState === "drifted" && (
+      {isDrifted && (
         <p className="mt-1.5 text-[12px] text-amber-700">
           The files on disk differ from the installed revision. Do not overwrite them silently:
-          review the local changes first, and import them if they should be kept.
+          review the local changes first.
+          {!suspended &&
+            (isRetired
+              ? " This skill is retired and takes no new revisions, so use Forget to stop managing this directory."
+              : " Then use Accept current content to keep them as a new revision, or Forget to stop managing this directory.")}
         </p>
       )}
+      {isDrifted && !suspended && !isRetired && (
+        <AcceptCurrentForm installationId={installationId} accept={accept} />
+      )}
+      {accept.isError && (
+        <p role="alert" className="mt-2 text-[12px] break-words text-red-700">
+          Could not accept the current content: {escapeUnsafeText(accept.error.message)}
+          <PermissionHint error={accept.error} />
+        </p>
+      )}
+      {accept.data !== undefined && <AcceptSuccess result={accept.data} />}
+      <ForgetForm installationId={installationId} suspended={suspended} onForgotten={onForgotten} />
     </li>
+  );
+}
+
+function InstallationsSection({
+  installations,
+  lifecycleState,
+  suspended,
+}: {
+  installations: ManagedInstallationDto[];
+  lifecycleState: CatalogLifecycleState;
+  suspended: boolean;
+}) {
+  const [forgotten, setForgotten] = useState<CatalogForgetInstallationResult | null>(null);
+
+  return (
+    <Section title={`Managed installations (${installations.length})`}>
+      {forgotten !== null && (
+        <p
+          role="status"
+          className="mb-2 rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-[12px] text-emerald-800"
+        >
+          {"Forgot "}
+          <code className="font-mono break-all">{escapeUnsafeText(forgotten.lexicalPath)}</code>
+          {". Its files were left on disk."}
+        </p>
+      )}
+      {installations.length === 0 ? (
+        <p className="text-[13px] text-zinc-500">
+          No directory is managed from this skill. Importing alone does not make the original
+          directory a managed installation.
+        </p>
+      ) : (
+        <ul aria-label="Managed installations" className="space-y-2">
+          {installations.map((installation) => (
+            <InstallationItem
+              key={installation.installationId}
+              installation={installation}
+              lifecycleState={lifecycleState}
+              suspended={suspended}
+              onForgotten={setForgotten}
+            />
+          ))}
+        </ul>
+      )}
+    </Section>
   );
 }
 
@@ -274,10 +535,10 @@ function SourceItem({ source }: { source: CatalogSourceDto }) {
       <span className={NEUTRAL_BADGE}>{source.kind}</span>
       <span className={NEUTRAL_BADGE}>{source.trustState}</span>
       {source.localOrigin !== null && (
-        <code className="font-mono break-all">{source.localOrigin}</code>
+        <code className="font-mono break-all">{escapeUnsafeText(source.localOrigin)}</code>
       )}
       {source.upstreamRef !== null && (
-        <code className="font-mono break-all">{source.upstreamRef}</code>
+        <code className="font-mono break-all">{escapeUnsafeText(source.upstreamRef)}</code>
       )}
       <span className="ml-auto text-[11px] text-zinc-500">{formatDate(source.createdAt)}</span>
     </li>
@@ -296,7 +557,7 @@ export function LibrarySkillPage({ skillId }: { skillId: string }) {
       <div className="p-6">
         <SuspendedBanner health={health.data} />
         <p className="mt-4 text-sm text-red-700" role="alert">
-          Failed to load managed skill: {detail.error?.message}
+          Failed to load managed skill: {escapeUnsafeText(detail.error?.message ?? "")}
         </p>
         <a
           href={hrefTo(["library"])}
@@ -310,6 +571,7 @@ export function LibrarySkillPage({ skillId }: { skillId: string }) {
 
   const { skill, revisions, installations, sources } = detail.data;
   const head = revisions.find((revision) => revision.revisionId === skill.headRevisionId);
+  const suspended = health.data?.suspended === true;
 
   return (
     <div className="p-4 sm:p-6">
@@ -336,30 +598,22 @@ export function LibrarySkillPage({ skillId }: { skillId: string }) {
       <SuspendedBanner health={health.data} />
       {detail.isError && (
         <p role="alert" className="mt-4 text-[13px] text-red-700">
-          Could not refresh this skill: {detail.error.message} What is shown may be out of date.
+          Could not refresh this skill: {escapeUnsafeText(detail.error.message)} What is shown may
+          be out of date.
         </p>
       )}
 
       {skill.lifecycleState === "active" && (
-        <RetireForm skillId={skill.skillId} suspended={health.data?.suspended === true} />
+        <RetireForm skillId={skill.skillId} suspended={suspended} />
       )}
 
       <RevisionsSection revisions={revisions} headRevisionId={skill.headRevisionId} />
 
-      <Section title={`Managed installations (${installations.length})`}>
-        {installations.length === 0 ? (
-          <p className="text-[13px] text-zinc-500">
-            No directory is managed from this skill. Importing alone does not make the original
-            directory a managed installation.
-          </p>
-        ) : (
-          <ul aria-label="Managed installations" className="space-y-2">
-            {installations.map((installation) => (
-              <InstallationItem key={installation.installationId} installation={installation} />
-            ))}
-          </ul>
-        )}
-      </Section>
+      <InstallationsSection
+        installations={installations}
+        lifecycleState={skill.lifecycleState}
+        suspended={suspended}
+      />
 
       <Section title={`Sources (${sources.length})`}>
         {sources.length === 0 ? (

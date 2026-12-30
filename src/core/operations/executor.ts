@@ -13,15 +13,12 @@ import type {
   OperationState,
   RecoveryReport,
 } from "../../shared/contracts/operations.js";
+import type { TreeDigestResult } from "../../shared/contracts/skills.js";
 import type { SupportedOs } from "../../shared/os.js";
 import { writeHubManagedMarker } from "../catalog/marker.js";
 import type { CatalogService } from "../catalog/service.js";
 import type { CatalogStore } from "../catalog/store.js";
-import {
-  computeTreeDigest,
-  SCAN_DIGEST_EXCLUSIONS,
-  type ComputeTreeDigestOptions,
-} from "../identity/tree-digest.js";
+import { computeTreeDigest, SCAN_DIGEST_EXCLUSIONS } from "../identity/tree-digest.js";
 import { sha256Hex } from "../ids.js";
 import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
 import { hasPermission, type PermissionPolicy } from "../policy/permissions.js";
@@ -48,7 +45,12 @@ import {
   type CatalogReader,
   type InstallationLookup,
 } from "./planner.js";
-import { MANAGED_DIGEST_EXCLUSIONS, preflightPlan, STAGING_PREFIX } from "./preflight.js";
+import {
+  preflightPlan,
+  STAGING_PREFIX,
+  verifyManagedCopy,
+  type ExpectedRevision,
+} from "./preflight.js";
 
 /** Every filesystem call that changes or inspects a target; replaceable in tests. */
 export interface OperationFs {
@@ -1135,30 +1137,28 @@ async function inspectEntry(
   if (treeDigest === null) {
     return { status: "original", verified: false };
   }
-  return inspectContent(entryPath, treeDigest, run, SCAN_DIGEST_EXCLUSIONS);
-}
-
-/** `exclusions` must be those under which the expected digest was computed. */
-async function inspectContent(
-  entryPath: string,
-  treeDigest: string,
-  run: Run,
-  exclusions: ComputeTreeDigestOptions,
-): Promise<EntryState> {
-  // The archive can lie outside the boundaries if the state directory is a link.
-  const realArchive = await run.fs.realpath(run.archiveDir).catch(() => null);
   const live = await computeTreeDigest(entryPath, {
     os: run.os,
-    boundaryRealDirs: [...run.boundaries.real, ...(realArchive === null ? [] : [realArchive])],
-    ...exclusions,
+    boundaryRealDirs: await readableDirs(run),
+    ...SCAN_DIGEST_EXCLUSIONS,
   });
+  return contentState(live, live.digest === treeDigest);
+}
+
+/** The archive can lie outside the boundaries if the state directory is a link. */
+async function readableDirs(run: Run): Promise<string[]> {
+  const realArchive = await run.fs.realpath(run.archiveDir).catch(() => null);
+  return [...run.boundaries.real, ...(realArchive === null ? [] : [realArchive])];
+}
+
+function contentState(live: TreeDigestResult, matches: boolean): EntryState {
   if (!live.complete) {
     return {
       status: "changed",
       detail: `its content cannot be verified: ${live.incompleteReasons.join(", ")}`,
     };
   }
-  return live.digest === treeDigest
+  return matches
     ? { status: "original", verified: true }
     : { status: "changed", detail: "its content differs" };
 }
@@ -1342,8 +1342,8 @@ interface ManagedItem {
   place: string;
   /** The new copy until it is put in place; in the same directory as `place`. */
   stagePath: string;
-  /** Where the old copy goes, with its digest; null when nothing is replaced. */
-  previous: { backupPath: string; treeDigest: string } | null;
+  /** Where the old copy goes, with its content; null when nothing is replaced. */
+  previous: (ExpectedRevision & { backupPath: string }) | null;
   /** Where a rollback moves the new copy. */
   asidePath: string;
 }
@@ -1406,7 +1406,11 @@ function managedItemOf(
     stagePath: p.join(p.dirname(place), stagingDirName(operationId, itemId)),
     previous:
       isUpdate && backupPath !== null && ref.previousTreeDigest !== null
-        ? { backupPath, treeDigest: ref.previousTreeDigest }
+        ? {
+            backupPath,
+            revisionId: ref.previousRevisionId ?? null,
+            treeDigest: ref.previousTreeDigest,
+          }
         : null,
     asidePath: p.join(run.archiveDir, "rolled-back", operationId, itemId),
   };
@@ -1420,25 +1424,40 @@ function requireCatalog(run: Run): OperationCatalog {
 }
 
 /** Like `inspectEntry`, for a directory whose content the catalog vouches for. */
-async function inspectManaged(dirPath: string, treeDigest: string, run: Run): Promise<EntryState> {
+async function inspectManaged(
+  dirPath: string,
+  expected: ExpectedRevision,
+  run: Run,
+  { fresh = false }: { fresh?: boolean } = {},
+): Promise<EntryState> {
   const stats = await lstatOrNull(dirPath, run);
   if (stats === null) {
     return { status: "absent" };
   }
-  return stats.isDirectory()
-    ? inspectContent(dirPath, treeDigest, run, MANAGED_DIGEST_EXCLUSIONS)
-    : { status: "changed", detail: "it is not a directory" };
+  if (!stats.isDirectory()) {
+    return { status: "changed", detail: "it is not a directory" };
+  }
+  const { matches, live } = await verifyManagedCopy(dirPath, expected, {
+    os: run.os,
+    boundaryRealDirs: await readableDirs(run),
+    catalog: run.catalog,
+    fresh,
+  });
+  return contentState(live, matches);
 }
 
-async function expectManaged(
-  dirPath: string,
-  treeDigest: string,
-  run: Run,
-  code = "target-changed",
-): Promise<void> {
-  const state = await inspectManaged(dirPath, treeDigest, run);
+async function expectManaged(dirPath: string, expected: ExpectedRevision, run: Run): Promise<void> {
+  const state = await inspectManaged(dirPath, expected, run);
   if (state.status !== "original") {
-    throw new StepError(code, `${dirPath}: the directory ${describeEntry(state)}`);
+    throw new StepError("target-changed", `${dirPath}: the directory ${describeEntry(state)}`);
+  }
+}
+
+/** A staged copy has never been used, so it holds the revision and nothing else. */
+async function expectStaged({ stagePath, ref }: ManagedItem, run: Run): Promise<void> {
+  const state = await inspectManaged(stagePath, ref, run, { fresh: true });
+  if (state.status !== "original") {
+    throw new StepError("staging-changed", `${stagePath}: the directory ${describeEntry(state)}`);
   }
 }
 
@@ -1470,16 +1489,16 @@ async function stageManagedCopy(managed: ManagedItem, run: Run): Promise<void> {
 async function installManagedCopy(managed: ManagedItem, run: Run): Promise<void> {
   const { ref, place, stagePath, previous } = managed;
   await expectWritableParent(place, run);
-  await expectManaged(stagePath, ref.treeDigest, run, "staging-changed");
+  await expectStaged(managed, run);
   if (previous === null) {
     await moveEntry(stagePath, place, run);
   } else {
     await expectInsideArchive(previous.backupPath, run);
-    await expectManaged(place, previous.treeDigest, run);
+    await expectManaged(place, previous, run);
     await moveEntry(place, previous.backupPath, run);
     try {
       // An edit made just before the move is in the backup now, not in place.
-      await expectManaged(previous.backupPath, previous.treeDigest, run);
+      await expectManaged(previous.backupPath, previous, run);
       await moveEntry(stagePath, place, run);
     } catch (error) {
       // At once, so that the skill is missing no longer than necessary. If even
@@ -1488,7 +1507,7 @@ async function installManagedCopy(managed: ManagedItem, run: Run): Promise<void>
       throw error;
     }
   }
-  await expectManaged(place, ref.treeDigest, run);
+  await expectManaged(place, ref, run);
 }
 
 /**
@@ -1513,9 +1532,9 @@ async function judgeManagedItem(
     return "unrelated";
   }
   const { ref, place, stagePath, previous } = managed;
-  const inspect = async (treeDigest: string): Promise<EntryState> =>
-    (await isReachable(place, run)) ? inspectManaged(place, treeDigest, run) : { status: "absent" };
-  const here = await inspect(ref.treeDigest);
+  const inspect = async (expected: ExpectedRevision): Promise<EntryState> =>
+    (await isReachable(place, run)) ? inspectManaged(place, expected, run) : { status: "absent" };
+  const here = await inspect(ref);
   // Putting the copy in place takes the staging directory away.
   const isStaged = (await lstatOrNull(stagePath, run)) !== null;
   const changed = (state: EntryState) =>
@@ -1535,12 +1554,12 @@ async function judgeManagedItem(
   }
 
   const { backupPath } = previous;
-  const backup = await inspectManaged(backupPath, previous.treeDigest, run);
+  const backup = await inspectManaged(backupPath, previous, run);
   if (backup.status === "absent") {
     if (isStaged && here.status !== "absent") {
       return "unrelated";
     }
-    if ((await inspect(previous.treeDigest)).status === "original") {
+    if ((await inspect(previous)).status === "original") {
       return "reverted";
     }
   }
@@ -1616,7 +1635,7 @@ async function revertManagedFiles(managed: ManagedItem, run: Run): Promise<void>
     await moveEntry(place, asidePath, run);
     try {
       // An edit made just before the move must not vanish into the archive.
-      await expectManaged(asidePath, ref.treeDigest, run);
+      await expectManaged(asidePath, ref, run);
     } catch (error) {
       await returnCopy();
       throw error;
@@ -1635,7 +1654,7 @@ async function revertManagedFiles(managed: ManagedItem, run: Run): Promise<void>
     }
     throw error;
   }
-  await expectManaged(place, previous.treeDigest, run);
+  await expectManaged(place, previous, run);
 }
 
 /** Best effort: a leftover is only untidy, and its name is never used again. */
@@ -1816,6 +1835,8 @@ function setRevision(
     markerNonce: to.markerNonce,
     // The content was digested right before, under the operation lock.
     driftState: "current",
+    // It is another directory now, whose marker nobody has checked yet.
+    lastMarkerStatus: null,
     lastVerifiedAt: to.now,
     updatedAt: to.now,
   });
@@ -1838,7 +1859,7 @@ function setRevision(
 /** Null when there is no record to remove. Throws when it no longer is this operation's. */
 function planRecordRemoval(
   managed: ManagedItem,
-  { operationId }: JournalRecord,
+  { operationId, history }: JournalRecord,
   store: CatalogStore,
   /** Set when the directory there is about to be moved. */
   realPlace: string | null,
@@ -1847,8 +1868,14 @@ function planRecordRemoval(
   const installationId = deployedInstallationId(operationId, item.itemId);
   const row = store.getInstallation(installationId);
   if (row === null) {
-    if (realPlace !== null && store.findInstallationByRealPath(realPlace) !== null) {
-      // Someone else manages the directory by now, so it is not ours to remove.
+    // The files go before the record, so once committed only the user can have
+    // removed it, by forgetting the installation. An interrupted deployment may
+    // have none yet. Either way the directory is not ours if someone else manages it.
+    const wasForgotten = history.some(({ state }) => state === "COMMITTED");
+    if (
+      realPlace !== null &&
+      (wasForgotten || store.findInstallationByRealPath(realPlace) !== null)
+    ) {
       throw recordChanged(managed);
     }
     return null;

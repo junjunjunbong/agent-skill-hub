@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { OperationJournal } from "../../src/core/operations/index.js";
 import { createAppContext } from "../../src/core/storage/app-context.js";
 import type {
+  CatalogAcceptCurrentResult,
   CatalogFsckReportDto,
   CatalogHealthDto,
   CatalogImportResult,
@@ -135,7 +136,7 @@ describe("starting the server from the CLI", () => {
     expect(await startOnce(clean.homeDir)).toBe("");
     expect((await startOnce(interrupted.homeDir)).trim()).toBe(
       "warning: 1 operation(s) are unfinished; " +
-        "resolve them with: agent-skill-hub journal --recover",
+        "resolve them with: agent-skill-hub journal --recover --confirm",
     );
     // Starting is no decision to recover.
     expect(await journal.load(record.operationId)).toEqual(record);
@@ -143,6 +144,31 @@ describe("starting the server from the CLI", () => {
       "warning: operations are suspended by 1 corrupted journal record(s); " +
         "inspect them with: agent-skill-hub journal",
     );
+  });
+});
+
+describe("recovering from the CLI", () => {
+  it("settles interrupted operations only with --confirm", SLOW, async () => {
+    const { homeDir } = await newHome();
+    const record = pendingRecord();
+    const journal = new OperationJournal(createAppContext({ homeDir }));
+    await journal.create(record);
+
+    for (const args of [["--recover"], ["--recover", "--no-confirm"]]) {
+      const refused = await cli(homeDir, "journal", ...args);
+      expect(refused, args.join(" ")).toMatchObject({ code: 1, stdout: "" });
+      expect(refused.stderr, args.join(" ")).toContain("confirm");
+      expect(refused.stderr.trim().split("\n"), args.join(" ")).toHaveLength(1);
+      expect(await journal.load(record.operationId)).toEqual(record);
+    }
+    const recovered = await cli(homeDir, "journal", "--recover", "--confirm");
+    expect(recovered.stdout).toContain(`recovered ${record.operationId}`);
+    expect((await journal.load(record.operationId))?.state).not.toBe(record.state);
+
+    const help = await run(homeDir, "--help");
+    expect(help).toContain("Required with --recover and --quarantine");
+    expect(help).toContain("catalog accept-current <installationId> --confirm");
+    expect(help).toContain("catalog forget <installationId> --confirm");
   });
 });
 
@@ -219,10 +245,19 @@ describe("catalog commands of the CLI", () => {
       [["import", instanceId, "--path", skillDir, "--confirm"], "--path"],
       [["retire", "some-skill"], "--confirm"],
       [["retire", "some-skill", "--confirm"], "no such skill"],
+      [["accept-current", "some-installation"], "--confirm"],
+      [["accept-current", "--confirm"], "exactly one installation id"],
+      [["accept-current", "a", "b", "--confirm"], "exactly one installation id"],
+      [["accept-current", "some-installation", "--confirm"], "no such managed installation"],
+      [["forget", "some-installation"], "--confirm"],
+      [["forget", "some-installation", "--json"], "--confirm"],
+      [["forget", "--confirm"], "exactly one installation id"],
+      [["forget", "some-installation", "--confirm"], "no such managed installation"],
+      [["forget", "some-installation", "--note", "x", "--confirm"], "--note"],
       [["show"], "exactly one skill id"],
       [["show", "some-skill", "--json"], "no such skill"],
       [["verify", "--installation", "a", "--installation", "b"], "no such managed installation"],
-      [["export"], "status, list, show, import, verify, fsck, retire"],
+      [["export"], "status, list, show, import, verify, fsck, retire, accept-current, forget"],
     ];
     const results = await Promise.all(cases.map(([args]) => cli(homeDir, "catalog", ...args)));
     for (const [index, [args, message]] of cases.entries()) {
@@ -299,6 +334,29 @@ describe("catalog commands of the CLI", () => {
     expect(JSON.parse(drifted.stdout)).toMatchObject({
       results: [{ installationId, previousState: "current", driftState: "drifted" }],
     });
+
+    await makeDir(dir, ".venv/bin");
+    const accepting = ["catalog", "accept-current", installationId, "--note", "mine"];
+    const accepted = await runJson<CatalogAcceptCurrentResult>(homeDir, ...accepting, "--confirm");
+    expect(accepted).toMatchObject({
+      installation: { installationId, driftState: "current" },
+      revision: { note: "mine", parentRevisionIds: [first.revision.revisionId] },
+      warnings: ["skipped-runtime-dirs:.venv"],
+    });
+    const described = await run(homeDir, ...verify);
+    expect(described).toContain(`${installationId}  current`);
+    expect(described).toContain("not compared: .venv");
+    await fs.appendFile(path.join(dir, "SKILL.md"), "edited once more\n");
+    const again = await run(homeDir, ...["catalog", "accept-current", installationId, "--confirm"]);
+    expect(again).toContain(`accepted the content of ${dir}`);
+    expect(again).toContain("warning: skipped-runtime-dirs:.venv");
+
+    const forgotten = await run(homeDir, "catalog", "forget", installationId, "--confirm");
+    expect(forgotten).toContain(`forgot ${installationId}  ${dir}`);
+    expect(await fs.readFile(path.join(dir, "SKILL.md"), "utf8")).toContain("edited once more");
+    expect(
+      (await runJson<CatalogSkillDetailDto>(homeDir, "catalog", "show", skillId)).installations,
+    ).toEqual([]);
 
     const unusable: [args: string[], message: string][] = [
       [deploy, "needs --skill, --revision, --target-root, --path"],

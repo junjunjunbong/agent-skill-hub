@@ -186,9 +186,11 @@ export function PromptCenterPage({
   );
 
   useEffect(() => {
+    // Only a deep link preselects a target. Defaulting to every instance would
+    // let an unreviewed click generate a prompt that mutates all copies.
     const preferred = variantInstances.some((instance) => instance.id === initialInstanceId)
       ? [initialInstanceId]
-      : variantInstances.map((instance) => instance.id);
+      : [];
     setInstanceIds(preferred);
   }, [activeVariantId, instancesQuery.data?.scanId, initialInstanceId, variantInstances]);
 
@@ -345,7 +347,11 @@ export function PromptCenterPage({
               </p>
               <div className="mt-2 flex flex-wrap gap-2">
                 {availablePlatforms.length === 0 ? (
-                  <span className="text-[12px] text-zinc-500">No platform observations.</span>
+                  <span className="text-[12px] text-zinc-500">
+                    {instanceIds.length === 0
+                      ? "Select an instance to see its observing platforms."
+                      : "No platform observations."}
+                  </span>
                 ) : (
                   availablePlatforms.map((platformId) => (
                     <label

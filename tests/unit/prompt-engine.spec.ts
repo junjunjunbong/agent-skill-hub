@@ -232,4 +232,181 @@ describe("Prompt engine", () => {
     expect(result.riskLevel).toBe("low");
     expect(result.prompt).toContain("without modifying anything");
   });
+
+  describe("reverse symlink impact", () => {
+    const REAL = "/Users/test/.agents/skills/demo";
+    const LINK = "/Users/test/.claude/skills/demo";
+
+    /** ~/.agents/skills/demo (codex) with ~/.claude/skills/demo linking to it (claude-code). */
+    function linkedSnapshot(): ScanSnapshot {
+      const base = snapshot();
+      const [root] = base.roots;
+      const [variant] = base.variants;
+      const [instance] = base.instances;
+      const [observation] = base.observations;
+      if (!root || !variant || !instance || !observation) {
+        throw new Error("incomplete base fixture");
+      }
+      return {
+        ...base,
+        roots: [
+          { ...root, rootId: "agents", platformIds: ["codex"] },
+          {
+            ...root,
+            rootId: "claude",
+            path: "/Users/test/.claude/skills",
+            realPath: "/Users/test/.claude/skills",
+            platformIds: ["claude-code"],
+          },
+        ],
+        variants: [{ ...variant, instanceIds: ["real", "link"] }],
+        instances: [
+          {
+            ...instance,
+            id: "real",
+            lexicalPath: REAL,
+            resolvedPath: REAL,
+            linkType: "directory",
+            symlinkTarget: null,
+            sourceRootId: "agents",
+          },
+          {
+            ...instance,
+            id: "link",
+            lexicalPath: LINK,
+            resolvedPath: REAL,
+            linkType: "symlink",
+            symlinkTarget: REAL,
+            sourceRootId: "claude",
+          },
+        ],
+        observations: [
+          { ...observation, id: "o1", platformId: "codex", instanceId: "real", rootId: "agents" },
+          {
+            ...observation,
+            id: "o2",
+            platformId: "claude-code",
+            instanceId: "link",
+            rootId: "claude",
+          },
+        ],
+      };
+    }
+
+    function generate(
+      action: PromptRequest["action"],
+      selectedInstanceIds: string[],
+      overrides: { snapshot?: ScanSnapshot; selectedPlatformIds?: string[] } = {},
+    ) {
+      return generatePrompt({
+        snapshot: overrides.snapshot ?? linkedSnapshot(),
+        request: {
+          ...baseRequest,
+          action,
+          selectedInstanceIds,
+          selectedPlatformIds: overrides.selectedPlatformIds ?? [],
+        },
+        configDir: "/Users/test/.agent-skill-hub",
+        platforms: [],
+      });
+    }
+
+    it.each(["archive", "delete", "disable", "edit"] as const)(
+      "surfaces the dependent link and its platform when only the real directory is selected for %s",
+      (action) => {
+        const result = generate(action, ["real"]);
+
+        expect(result.riskLevel).toBe("high");
+        expect(result.affectedPlatforms).toEqual(["claude-code", "codex"]);
+        expect(result.affectedPaths).toEqual([REAL, LINK]);
+        expect(result.indirectAffectedInstanceIds).toEqual(["link"]);
+        expect(result.indirectAffectedPaths).toEqual([LINK]);
+        expect(result.unknownExternalDependents).toBe(false);
+        expect(result.impacts).toEqual([
+          expect.objectContaining({
+            instanceId: "real",
+            platformIds: ["codex"],
+            indirectDependentInstanceIds: ["link"],
+            indirectPlatformIds: ["claude-code"],
+            unknownExternalDependents: false,
+          }),
+        ]);
+        expect(result.warnings).toContainEqual(
+          expect.stringMatching(/^HIGH: 1 dependent symlink\/alias instance.*claude-code\.$/),
+        );
+
+        const impactSection = result.prompt
+          .split("## Complete observed impact")[1]
+          ?.split("\n## ")[0];
+        expect(impactSection).toContain(`- ${LINK} (symlink -> ${REAL}; platforms: claude-code)`);
+        expect(impactSection).toContain("Unknown external dependents: none indicated");
+      },
+    );
+
+    it("keeps inspect low risk while surfacing dependents", () => {
+      const result = generate("inspect", ["real"]);
+      expect(result.riskLevel).toBe("low");
+      expect(result.indirectAffectedInstanceIds).toEqual(["link"]);
+      expect(result.affectedPlatforms).toEqual(["claude-code", "codex"]);
+      expect(result.warnings).toEqual([]);
+      expect(result.prompt).toContain(`- ${LINK} (symlink`);
+    });
+
+    it.each(["unlink", "repair-link", "archive"] as const)(
+      "does not report the target as affected when only the leaf link is selected for %s",
+      (action) => {
+        const result = generate(action, ["link"]);
+        expect(result.riskLevel).toBe("medium");
+        expect(result.affectedPlatforms).toEqual(["claude-code"]);
+        expect(result.indirectAffectedInstanceIds).toEqual([]);
+        expect(result.indirectAffectedPaths).toEqual([]);
+        expect(result.warnings).toEqual([]);
+      },
+    );
+
+    it("reports the target when an edit is made through the leaf link", () => {
+      const result = generate("edit", ["link"]);
+      expect(result.riskLevel).toBe("high");
+      expect(result.indirectAffectedInstanceIds).toEqual(["real"]);
+      expect(result.affectedPlatforms).toEqual(["claude-code", "codex"]);
+    });
+
+    it("stays high risk but lists no unselected dependents when every instance is selected", () => {
+      const result = generate("archive", ["real", "link"]);
+      expect(result.riskLevel).toBe("high");
+      expect(result.indirectAffectedInstanceIds).toEqual([]);
+      expect(result.affectedPlatforms).toEqual(["claude-code", "codex"]);
+    });
+
+    it("warns when the platform scope omits an indirect platform and still rejects it as scope", () => {
+      const result = generate("archive", ["real"], { selectedPlatformIds: ["codex"] });
+      expect(result.warnings).toContainEqual(
+        expect.stringContaining("scope does not cover claude-code"),
+      );
+      expect(() => generate("archive", ["real"], { selectedPlatformIds: ["claude-code"] })).toThrow(
+        "does not observe any selected instance",
+      );
+    });
+
+    it("flags dependents that unscanned roots may hide", () => {
+      const base = linkedSnapshot();
+      const [root] = base.roots;
+      if (!root) {
+        throw new Error("incomplete base fixture");
+      }
+      const result = generate("archive", ["link"], {
+        snapshot: {
+          ...base,
+          roots: [
+            ...base.roots,
+            { ...root, rootId: "external", status: "external-symlink", scanned: false },
+          ],
+        },
+      });
+      expect(result.unknownExternalDependents).toBe(true);
+      expect(result.impacts[0]?.unknownExternalDependents).toBe(true);
+      expect(result.warnings).toContainEqual(expect.stringContaining("could not be scanned"));
+      expect(result.prompt).toContain("Unknown external dependents: possible.");
+    });
+  });
 });

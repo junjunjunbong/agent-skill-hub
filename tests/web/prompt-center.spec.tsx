@@ -121,7 +121,7 @@ function response(body: unknown): Response {
   });
 }
 
-function renderPage() {
+function renderPage(initialInstanceId?: string) {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -137,7 +137,10 @@ function renderPage() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={queryClient}>
-      <PromptCenterPage initialVariantId="variant" initialInstanceId="instance" />
+      <PromptCenterPage
+        initialVariantId="variant"
+        {...(initialInstanceId === undefined ? {} : { initialInstanceId })}
+      />
     </QueryClientProvider>,
   );
 }
@@ -154,7 +157,7 @@ describe("Prompt Center", () => {
       configurable: true,
       value: { writeText },
     });
-    renderPage();
+    renderPage("instance");
 
     expect(await screen.findByRole("heading", { name: "Prompt Center" })).toBeDefined();
     expect((screen.getByLabelText("Skill variant") as HTMLSelectElement).value).toBe("variant");
@@ -178,7 +181,7 @@ describe("Prompt Center", () => {
   });
 
   it("requires an instruction before enabling Edit preview", async () => {
-    renderPage();
+    renderPage("instance");
     await screen.findByRole("heading", { name: "Prompt Center" });
     fireEvent.change(screen.getByLabelText("Prompt action"), { target: { value: "edit" } });
     const button = screen.getByRole("button", { name: "Generate preview" }) as HTMLButtonElement;
@@ -187,5 +190,20 @@ describe("Prompt Center", () => {
       target: { value: "Tighten the validation" },
     });
     expect(button.disabled).toBe(false);
+  });
+
+  it("selects no instance by default without a deep-linked instance", async () => {
+    renderPage();
+    const checkbox = (await screen.findByRole("checkbox", {
+      name: /\.agents\/skills\/test-skill/,
+    })) as HTMLInputElement;
+    const button = screen.getByRole("button", { name: "Generate preview" }) as HTMLButtonElement;
+    expect(checkbox.checked).toBe(false);
+    expect(button.disabled).toBe(true);
+    expect(screen.getByText("Select an instance to see its observing platforms.")).toBeDefined();
+
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(true);
+    await waitFor(() => expect(button.disabled).toBe(false));
   });
 });

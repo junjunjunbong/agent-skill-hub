@@ -53,6 +53,14 @@ export interface RunScanOptions {
    * gives a browse-only scan that records nothing about content equality.
    */
   computeDigest?: boolean;
+  /**
+   * Whether the catalog has a record of the directory at this real path, the
+   * sole authority for `hub-managed`. When supplied, a `.hub-managed.json`
+   * without such a record is reported as fake or untracked; when omitted, the
+   * marker alone decides as it did in Phase 7. Asked once per real path. A
+   * lookup that fails vouches for nothing and does not abort the scan.
+   */
+  lookupHubManagedVerified?: (realPath: string) => boolean | Promise<boolean>;
 }
 
 /**
@@ -170,22 +178,56 @@ function skillMdIssue(error: unknown): SkillIssue {
     : { code: "unreadable-path", severity: "error", message: "SKILL.md could not be read" };
 }
 
+/** Asks about each real path once; the answers are keyed by its normalized form. */
+async function lookupHubManaged(
+  instances: readonly SkillInstanceDto[],
+  lookup: NonNullable<RunScanOptions["lookupHubManagedVerified"]>,
+  os: SupportedOs,
+): Promise<Map<string, boolean>> {
+  const realPaths = new Map<string, string>();
+  for (const { resolvedPath } of instances) {
+    if (resolvedPath !== null) {
+      realPaths.set(normalizePathForId(resolvedPath, os), resolvedPath);
+    }
+  }
+  return new Map(
+    await mapWithConcurrency(
+      [...realPaths],
+      ENTRY_CONCURRENCY,
+      async ([key, realPath]): Promise<[string, boolean]> => {
+        try {
+          return [key, (await lookup(realPath)) === true];
+        } catch {
+          return [key, false];
+        }
+      },
+    ),
+  );
+}
+
 /**
- * Settles the ownership of entries that look plugin- or system-owned only
- * because of where the user keeps the project or approved root itself, such as
- * `~/dev/plugins/my-app`. The assembler does not know that directory, so those
- * entries are classified again with it.
+ * Classifies entries again with what the assembler does not know:
+ *
+ * - The project or approved root they are in. Some look plugin- or system-owned
+ *   only because of where the user keeps it, such as `~/dev/plugins/my-app`.
+ * - Whether the catalog has a record of them, which overrides any marker file.
  */
-function reclassifyBelowApprovedBase(
+function reclassifyWithContext(
   inventory: AssembledInventory,
   approvedBaseOf: (instance: SkillInstanceDto) => ApprovedBase | null,
   walkedByPath: ReadonlyMap<string, WalkedSkillDir>,
+  hubManaged: ReadonlyMap<string, boolean>,
   os: SupportedOs,
 ): void {
   for (const instance of inventory.instances) {
     const base = approvedBaseOf(instance);
     const walked = walkedByPath.get(normalizePathForId(instance.lexicalPath, os));
-    if (base === null || walked === undefined || instance.writeAuthority !== "protected") {
+    const hubManagedVerified =
+      instance.resolvedPath === null
+        ? undefined
+        : hubManaged.get(normalizePathForId(instance.resolvedPath, os));
+    const isMisplaced = base !== null && instance.writeAuthority === "protected";
+    if (walked === undefined || (!isMisplaced && hubManagedVerified === undefined)) {
       continue;
     }
     const observations = inventory.observations.filter(
@@ -201,8 +243,9 @@ function reclassifyBelowApprovedBase(
       os,
       fsWritable: walked.fsWritable,
       hasHubManagedMarker: walked.hasHubManagedMarker,
-      approvedRootPath: base.path,
-      approvedRootRealPath: base.realPath,
+      ...(hubManagedVerified === undefined ? {} : { hubManagedVerified }),
+      approvedRootPath: base?.path ?? null,
+      approvedRootRealPath: base?.realPath ?? null,
     });
     instance.readOnly = classification.readOnly;
     instance.ownership = classification.ownership;
@@ -517,10 +560,13 @@ export async function runScan(opts: RunScanOptions): Promise<ScanSnapshot> {
       walkedByPath.set(key, walked);
     }
   }
-  reclassifyBelowApprovedBase(
+  reclassifyWithContext(
     inventory,
     (instance) => baseByRoot.get(`${instance.scope}\0${instance.sourceRootId}`) ?? null,
     walkedByPath,
+    opts.lookupHubManagedVerified === undefined
+      ? new Map()
+      : await lookupHubManaged(inventory.instances, opts.lookupHubManagedVerified, context.os),
     context.os,
   );
 

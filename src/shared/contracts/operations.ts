@@ -1,8 +1,17 @@
 import type { SupportedOs } from "../os.js";
 import type { InstanceLinkType, SkillOwnershipKind, WriteAuthority } from "./skills.js";
 
-/** Initial safe Phase 7B local filesystem operations (plan §17 Phase 7). */
-export type OperationKind = "unlink-symlink" | "remove-broken-symlink" | "archive" | "restore";
+/**
+ * Local filesystem operations: the safe ones of Phase 7B, and the two of
+ * Phase 8 that write a catalog revision to disk, always as a copy.
+ */
+export type OperationKind =
+  | "unlink-symlink"
+  | "remove-broken-symlink"
+  | "archive"
+  | "restore"
+  | "deploy-managed"
+  | "update-managed";
 
 /** Crash-recoverable operation journal lifecycle (Astra §4.2). */
 export type OperationState =
@@ -46,11 +55,40 @@ export interface TargetExpectation {
   writeAuthority: WriteAuthority;
 }
 
+/** What a managed operation installs, and what it expects the catalog to say before. */
+export interface OperationCatalogRef {
+  skillId: string;
+  revisionId: string;
+  treeDigest: string;
+  /** Present on update-managed; null on new deploy-managed. */
+  installationId: string | null;
+  /** Whether to write the auxiliary .hub-managed.json marker file. */
+  writeMarker: boolean;
+  /** Expected prior installed tree digest on update-managed; null on deploy-managed. */
+  previousTreeDigest: string | null;
+  /** Target root id / platform id / scope metadata for managed_installations row. */
+  rootId: string | null;
+  platformId: string | null;
+  scope: "global" | "project" | "custom";
+  /** Pre-generated marker nonce bound into the plan digest when writeMarker is true. */
+  markerNonce: string | null;
+  /**
+   * Set on update-managed, so that a rollback can put the exact record back:
+   * several revisions of one skill may share a tree digest.
+   */
+  previousRevisionId?: string | null;
+  /** Set on update-managed; null when the installation had no marker. */
+  previousMarkerNonce?: string | null;
+}
+
 export interface OperationItemPlan {
   itemId: string;
   kind: OperationKind;
   target: TargetExpectation;
-  /** Destination path (archive path for archive, original path for restore, null for unlink). */
+  /**
+   * Destination path (archive path for archive, original path for restore, null
+   * for unlink, the installed directory itself for the managed kinds).
+   */
   destinationPath: string | null;
   /** Backup path created prior to mutation (for rollback). */
   backupPath: string | null;
@@ -58,6 +96,8 @@ export interface OperationItemPlan {
   affectedPlatformIds: string[];
   unknownExternalDependents: boolean;
   warnings: string[];
+  /** Present on deploy-managed and update-managed, and on no other kind. */
+  catalogRef?: OperationCatalogRef;
 }
 
 export interface OperationPlan {

@@ -1,11 +1,22 @@
 import { constants as fsConstants, type Stats } from "node:fs";
 import fs from "node:fs/promises";
-import type { OperationItemPlan, OperationPlan } from "../../shared/contracts/operations.js";
+import {
+  CATALOG_EXCLUDED_DIR_NAMES,
+  CATALOG_EXCLUDED_FILE_NAMES,
+  CATALOG_EXCLUDED_ROOT_FILE_NAMES,
+  type ManagedInstallationDto,
+} from "../../shared/contracts/catalog.js";
+import type {
+  OperationCatalogRef,
+  OperationItemPlan,
+  OperationPlan,
+} from "../../shared/contracts/operations.js";
 import type { SupportedOs } from "../../shared/os.js";
 import {
   computeTreeDigest,
   SCAN_DIGEST_EXCLUDED_DIR_NAMES,
   SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+  type ComputeTreeDigestOptions,
 } from "../identity/tree-digest.js";
 import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
 import {
@@ -20,6 +31,7 @@ import {
   type PermissionPolicy,
 } from "../policy/permissions.js";
 import {
+  checkSafeRelativePath,
   resolveLiveBoundaries,
   verifyPathWithinBoundaries,
   type BoundarySet,
@@ -27,10 +39,36 @@ import {
 import {
   describeOperationBlocker,
   digestsMatch,
+  isCatalogError,
   isLinkType,
+  isManagedOperation,
   permissionForOperation,
   verifyPlanIntegrity,
+  type CatalogReader,
+  type InstallationLookup,
+  type LiveItemCheck,
 } from "./planner.js";
+
+/**
+ * Unfinished copies wait beside their target under this prefix, so that a
+ * single rename within one directory puts them in place.
+ */
+export const STAGING_PREFIX = ".hub-stage-";
+
+/**
+ * What the digest of a managed copy leaves out: exactly what the catalog leaves
+ * out, or it could not be compared with the digest of a revision.
+ */
+export const MANAGED_DIGEST_EXCLUSIONS = {
+  excludedDirNames: CATALOG_EXCLUDED_DIR_NAMES,
+  excludedFileNames: CATALOG_EXCLUDED_FILE_NAMES,
+  excludedRootFileNames: CATALOG_EXCLUDED_ROOT_FILE_NAMES,
+} as const;
+
+const SCAN_DIGEST_EXCLUSIONS = {
+  excludedDirNames: SCAN_DIGEST_EXCLUDED_DIR_NAMES,
+  excludedFileNames: SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+} as const;
 
 export type PreflightFailureCode =
   | "plan-tampered"
@@ -49,7 +87,11 @@ export type PreflightFailureCode =
   | "destination-exists"
   | "backup-missing"
   | "parent-not-writable"
-  | "invalid-destination";
+  | "invalid-destination"
+  /** The catalog is missing, suspended or unreadable, so it can vouch for nothing. */
+  | "catalog-unavailable"
+  /** The skill, revision or installation is no longer what was planned. */
+  | "catalog-changed";
 
 export interface PreflightFailure {
   code: PreflightFailureCode;
@@ -67,11 +109,8 @@ export interface PreflightResult {
   checkedAt: string;
 }
 
-export interface PreflightInput {
-  plan: OperationPlan;
-  /** The digest the user confirmed; always pass it when applying a plan. */
-  expectedPlanDigest?: string;
-  /** Everything below comes from the live stores, never from the plan's snapshot. */
+/** Everything in it comes from the live stores, never from a snapshot. */
+export interface LiveInput {
   policy: PermissionPolicy;
   homeDir: string;
   projectPaths: readonly string[];
@@ -80,6 +119,21 @@ export interface PreflightInput {
   projects?: readonly { id: string; path: string }[];
   approvedRoots?: readonly { path: string; realPath: string }[];
   archiveDir: string;
+  /** The Hub's own state, where nothing may be installed; `archiveDir` by default. */
+  stateDir?: string;
+  /**
+   * The catalog record of a real path, which alone makes it hub-managed. When
+   * supplied, a marker file without one counts for nothing.
+   */
+  lookupInstallationByRealPath?: InstallationLookup;
+  /** The managed kinds are refused without it, or without the lookup. */
+  catalog?: CatalogReader;
+}
+
+export interface PreflightInput extends LiveInput {
+  plan: OperationPlan;
+  /** The digest the user confirmed; always pass it when applying a plan. */
+  expectedPlanDigest?: string;
   now?: Date;
 }
 
@@ -89,6 +143,8 @@ class Refusal extends Error {
     readonly code: PreflightFailureCode,
     message: string,
     readonly path: string,
+    /** Set when ownership was the reason or had been settled already. */
+    readonly classification: OwnershipClassification | null = null,
   ) {
     super(message);
   }
@@ -102,7 +158,26 @@ interface LiveContext {
   projects: readonly { id: string; path: string }[];
   approvedRoots: readonly { path: string; realPath: string }[];
   archiveDir: string;
+  stateDir: string;
+  lookupInstallation: InstallationLookup | null;
+  catalog: CatalogReader | null;
   warnings: string[];
+}
+
+async function liveContext(input: LiveInput, os: SupportedOs): Promise<LiveContext> {
+  return {
+    os,
+    policy: input.policy,
+    homeRealPath: await fs.realpath(input.homeDir).catch(() => input.homeDir),
+    boundaries: await resolveLiveBoundaries({ ...input, os }),
+    projects: input.projects ?? [],
+    approvedRoots: input.approvedRoots ?? [],
+    archiveDir: input.archiveDir,
+    stateDir: input.stateDir ?? input.archiveDir,
+    lookupInstallation: input.lookupInstallationByRealPath ?? null,
+    catalog: input.catalog ?? null,
+    warnings: [],
+  };
 }
 
 /**
@@ -115,27 +190,21 @@ interface LiveContext {
  * run this under the operation lock and apply right after.
  */
 export async function preflightPlan(input: PreflightInput): Promise<PreflightResult> {
-  const { plan, policy } = input;
+  const { plan } = input;
   const now = input.now ?? new Date();
-  const warnings: string[] = [];
+  let warnings: string[] = [];
   const failures = checkPlan(input, now);
 
   if (failures.length === 0) {
-    const context: LiveContext = {
-      os: plan.os,
-      policy,
-      homeRealPath: await fs.realpath(input.homeDir).catch(() => input.homeDir),
-      boundaries: await resolveLiveBoundaries({ ...input, os: plan.os }),
-      projects: input.projects ?? [],
-      approvedRoots: input.approvedRoots ?? [],
-      archiveDir: input.archiveDir,
-      warnings,
-    };
+    const context = await liveContext(input, plan.os);
+    warnings = context.warnings;
     for (const item of plan.items) {
       try {
-        await (item.kind === "restore"
-          ? checkRestoreItem(item, context)
-          : checkExistingItem(item, context));
+        await (isManagedOperation(item.kind)
+          ? checkManagedItem(item, context)
+          : item.kind === "restore"
+            ? checkRestoreItem(item, context)
+            : checkExistingItem(item, context));
       } catch (error) {
         if (!(error instanceof Refusal)) {
           throw error;
@@ -146,6 +215,25 @@ export async function preflightPlan(input: PreflightInput): Promise<PreflightRes
     }
   }
   return { ok: failures.length === 0, failures, warnings, checkedAt: now.toISOString() };
+}
+
+/**
+ * The checks of preflight for one managed item that is still being planned, so
+ * that a plan without blockers passes preflight unless something changes.
+ */
+export async function inspectManagedItem(
+  item: OperationItemPlan,
+  input: LiveInput & { os: SupportedOs },
+): Promise<LiveItemCheck> {
+  try {
+    const classification = await checkManagedItem(item, await liveContext(input, input.os));
+    return { refusals: [], classification };
+  } catch (error) {
+    if (!(error instanceof Refusal)) {
+      throw error;
+    }
+    return { refusals: [error.message], classification: error.classification };
+  }
 }
 
 function checkPlan(input: PreflightInput, now: Date): PreflightFailure[] {
@@ -245,6 +333,7 @@ async function checkExistingItem(item: OperationItemPlan, context: LiveContext):
     os: context.os,
     fsWritable,
     hasHubManagedMarker,
+    ...(await hubManagedEvidence(resolvedPath, context)),
   });
   assertAuthorized(item, classification, parent, stats, context);
   if (!isLinkType(linkType)) {
@@ -301,8 +390,245 @@ async function checkRestoreItem(item: OperationItemPlan, context: LiveContext): 
     issues: [],
     os: context.os,
     fsWritable: null,
+    ...(await hubManagedEvidence(parent.entryRealPath, context)),
   });
   assertAuthorized(item, classification, parent, null, context);
+}
+
+/** Without a catalog to ask nothing is said, and the marker keeps deciding. */
+async function hubManagedEvidence(
+  realPath: string | null,
+  { lookupInstallation }: LiveContext,
+): Promise<{ hubManagedVerified?: boolean }> {
+  return lookupInstallation === null
+    ? {}
+    : { hubManagedVerified: realPath !== null && (await lookupInstallation(realPath)) !== null };
+}
+
+/** deploy-managed and update-managed: the catalog first, then the place on disk. */
+async function checkManagedItem(
+  item: OperationItemPlan,
+  context: LiveContext,
+): Promise<OwnershipClassification> {
+  const { catalogRef: ref, target } = item;
+  const { catalog, lookupInstallation } = context;
+  if (ref === undefined) {
+    throw new Refusal("catalog-changed", "the plan names no catalog revision", target.lexicalPath);
+  }
+  if (catalog === null || lookupInstallation === null) {
+    throw new Refusal("catalog-unavailable", "no skill catalog is configured", target.lexicalPath);
+  }
+  const installations = await checkCatalogRef(ref, catalog, target.lexicalPath);
+  return item.kind === "deploy-managed"
+    ? checkDeployItem(item, lookupInstallation, context)
+    : checkUpdateItem(item, ref, installations, lookupInstallation, context);
+}
+
+/** Returns the installations of the skill once skill and revision are confirmed. */
+async function checkCatalogRef(
+  ref: OperationCatalogRef,
+  catalog: CatalogReader,
+  lexicalPath: string,
+): Promise<readonly ManagedInstallationDto[]> {
+  const refuse = (code: PreflightFailureCode, message: string): never => {
+    throw new Refusal(code, message, lexicalPath);
+  };
+  try {
+    const { initialized, suspended, suspendReason } = await catalog.getHealth();
+    if (suspended || !initialized) {
+      refuse(
+        "catalog-unavailable",
+        suspended
+          ? `the skill catalog is suspended: ${suspendReason ?? "unknown reason"}`
+          : "the skill catalog does not exist",
+      );
+    }
+    const { skill, revisions, installations } = await catalog.getSkillDetail(ref.skillId);
+    if (skill.lifecycleState !== "active") {
+      refuse("catalog-changed", `the skill ${skill.slug} is retired`);
+    }
+    const revision = revisions.find(({ revisionId }) => revisionId === ref.revisionId);
+    if (revision === undefined) {
+      refuse(
+        "catalog-changed",
+        `revision ${ref.revisionId} does not belong to skill ${ref.skillId}`,
+      );
+    }
+    if (revision?.treeDigest !== ref.treeDigest) {
+      refuse("catalog-changed", "the plan and the revision name different contents");
+    }
+    // Reads and verifies the manifest, without which nothing can be written out.
+    await catalog.getRevisionDetail(ref.revisionId);
+    return installations;
+  } catch (error) {
+    if (!isCatalogError(error)) {
+      throw error;
+    }
+    const isGone = error.code === "skill-not-found" || error.code === "revision-not-found";
+    return refuse(isGone ? "catalog-changed" : "catalog-unavailable", error.message);
+  }
+}
+
+/** The directory must not exist yet, neither on disk nor in the catalog. */
+async function checkDeployItem(
+  item: OperationItemPlan,
+  lookupInstallation: InstallationLookup,
+  context: LiveContext,
+): Promise<OwnershipClassification> {
+  const { destinationPath } = item;
+  const { os } = context;
+  const p = pathModuleFor(os);
+  if (destinationPath === null || !p.isAbsolute(destinationPath)) {
+    throw new Refusal(
+      "invalid-destination",
+      "the plan names no destination",
+      item.target.lexicalPath,
+    );
+  }
+  const name = p.basename(destinationPath);
+  if (
+    p.normalize(destinationPath) !== destinationPath ||
+    !checkSafeRelativePath(name, "win32").allowed ||
+    name.startsWith(STAGING_PREFIX)
+  ) {
+    throw new Refusal("invalid-destination", "the name is not usable", destinationPath);
+  }
+  const parent = await locateParent(destinationPath, "invalid-destination", context);
+  await assertOutsideHubState(destinationPath, parent.entryRealPath, context);
+  await assertVacant(destinationPath);
+  const recorded = await lookupInstallation(parent.entryRealPath);
+  if (recorded !== null) {
+    throw new Refusal(
+      "catalog-changed",
+      `the catalog already has a managed installation here (${recorded.installationId})`,
+      destinationPath,
+    );
+  }
+  const classification = classifyOwnership({
+    ...findDeepestApprovedRoot(destinationPath, context),
+    lexicalPath: destinationPath,
+    resolvedPath: parent.entryRealPath,
+    linkType: "directory",
+    sourceKinds: [],
+    issues: [],
+    os,
+    fsWritable: null,
+    hubManagedVerified: false,
+  });
+  assertAuthorized(item, classification, parent, null, context);
+  return classification;
+}
+
+/** The directory must be exactly the unchanged copy that the catalog has on record. */
+async function checkUpdateItem(
+  item: OperationItemPlan,
+  ref: OperationCatalogRef,
+  installations: readonly ManagedInstallationDto[],
+  lookupInstallation: InstallationLookup,
+  context: LiveContext,
+): Promise<OwnershipClassification> {
+  const { os } = context;
+  const { lexicalPath } = item.target;
+  const refuse = (code: PreflightFailureCode, message: string): Refusal =>
+    new Refusal(code, message, lexicalPath);
+  const samePath = (left: string, right: string): boolean =>
+    normalizePathForId(left, os) === normalizePathForId(right, os);
+
+  const installation = installations.find((entry) => entry.installationId === ref.installationId);
+  if (installation === undefined) {
+    throw refuse("catalog-changed", "the catalog has no record of this installation");
+  }
+  if (
+    installation.installedTreeDigest !== ref.previousTreeDigest ||
+    installation.installedRevisionId !== ref.previousRevisionId ||
+    installation.markerNonce !== (ref.previousMarkerNonce ?? null) ||
+    !samePath(installation.lexicalPath, lexicalPath)
+  ) {
+    throw refuse("catalog-changed", "the record of this installation changed since planning");
+  }
+
+  const parent = await locateParent(lexicalPath, "target-missing", context);
+  const stats = await lstatOrNull(lexicalPath);
+  if (stats === null) {
+    throw refuse("target-missing", "the installation no longer exists");
+  }
+  assertEntryType(stats, item, lexicalPath);
+  const live = await verifyPathWithinBoundaries(lexicalPath, context.boundaries, os);
+  if (!live.allowed) {
+    throw refuse(
+      "outside-boundary",
+      `the target is not inside an approved boundary (${live.reason})`,
+    );
+  }
+  const { realPath } = live;
+  if (!samePath(realPath, installation.realPath)) {
+    throw refuse(
+      "symlink-target-changed",
+      `the path now leads to ${realPath} instead of ${installation.realPath}`,
+    );
+  }
+  await assertOutsideHubState(lexicalPath, realPath, context);
+
+  const recorded = await lookupInstallation(realPath);
+  const classification = classifyOwnership({
+    ...findDeepestApprovedRoot(lexicalPath, context),
+    lexicalPath,
+    resolvedPath: realPath,
+    linkType: "directory",
+    sourceKinds: [],
+    issues: [],
+    os,
+    fsWritable: (await probeDirectory(realPath, os)).writable,
+    hasHubManagedMarker: await detectHubManagedMarker(realPath),
+    hubManagedVerified: recorded !== null,
+  });
+  assertAuthorized(item, classification, parent, stats, context);
+  if (recorded?.installationId !== installation.installationId) {
+    throw refuse("ownership-changed", "another installation is on record for this directory");
+  }
+  // The permission is about the content, but replacing it renames the directory.
+  if (allowsEntryRemoval(parent.probe, stats.uid) !== true) {
+    throw refuse("parent-not-writable", "the containing directory does not allow replacing it");
+  }
+
+  await assertDigest(lexicalPath, installation.installedTreeDigest, context.boundaries.real, {
+    os,
+    ...MANAGED_DIGEST_EXCLUSIONS,
+  });
+  // After the content, whose finding says more than what an earlier check left.
+  if (installation.driftState !== "current") {
+    throw refuse(
+      "catalog-changed",
+      `the installation is recorded as ${installation.driftState}; verify it again first`,
+    );
+  }
+
+  if (item.backupPath === null) {
+    throw refuse("invalid-destination", "the plan names no archive path");
+  }
+  await assertInsideArchive(item.backupPath, context);
+  await assertVacant(item.backupPath);
+  return classification;
+}
+
+/** Installing into the catalog or the archive would damage what they vouch for. */
+async function assertOutsideHubState(
+  lexicalPath: string,
+  realPath: string,
+  { stateDir, os }: LiveContext,
+): Promise<void> {
+  const realStateDir = (await resolveExistingPart(stateDir, os)) ?? stateDir;
+  const overlaps = [
+    [stateDir, lexicalPath],
+    [realStateDir, realPath],
+  ].some(([hub = "", place = ""]) => isPathInside(hub, place, os) || isPathInside(place, hub, os));
+  if (overlaps) {
+    throw new Refusal(
+      "invalid-destination",
+      "the target overlaps the Hub's own state directory",
+      lexicalPath,
+    );
+  }
 }
 
 interface ParentLocation {
@@ -374,6 +700,7 @@ function assertAuthorized(
       CODE_FOR_BLOCKER[first],
       blockers.map((blocker) => describeOperationBlocker(blocker, item.kind)).join("; "),
       item.target.lexicalPath,
+      classification,
     );
   }
 }
@@ -447,12 +774,20 @@ async function assertContent(
     context.warnings.push(`${dirPath}: content could not be verified; no digest was recorded`);
     return;
   }
-  const live = await computeTreeDigest(dirPath, {
+  await assertDigest(dirPath, treeDigest, boundaryRealDirs, {
     os: context.os,
-    boundaryRealDirs,
-    excludedDirNames: SCAN_DIGEST_EXCLUDED_DIR_NAMES,
-    excludedFileNames: SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+    ...SCAN_DIGEST_EXCLUSIONS,
   });
+}
+
+/** `opts` must name the exclusions under which the expected digest was computed. */
+async function assertDigest(
+  dirPath: string,
+  expected: string,
+  boundaryRealDirs: readonly string[],
+  opts: ComputeTreeDigestOptions,
+): Promise<void> {
+  const live = await computeTreeDigest(dirPath, { ...opts, boundaryRealDirs });
   if (!live.complete) {
     throw new Refusal(
       "content-changed",
@@ -460,7 +795,7 @@ async function assertContent(
       dirPath,
     );
   }
-  if (live.digest !== treeDigest) {
+  if (live.digest !== expected) {
     throw new Refusal("content-changed", "the content changed since it was recorded", dirPath);
   }
 }

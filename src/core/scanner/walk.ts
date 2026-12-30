@@ -28,6 +28,13 @@ export const DEFAULT_EXCLUDED_DIR_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Copies that a managed operation has not finished yet wait beside their target
+ * under this prefix (`STAGING_PREFIX` in `operations/preflight.ts`, which cannot
+ * be imported here without loading everything that operations need).
+ */
+const UNFINISHED_COPY = /^\.hub-stage-/;
+
+/**
  * One directory the walker decided to surface: either a skill directory
  * (SKILL.md present) or a problem candidate (broken symlink, unreadable dir,
  * external symlink target, immediate child without any skill beneath it).
@@ -348,7 +355,7 @@ export async function walkRoot(
       });
 
     for (const entry of dirEntries) {
-      if (excluded.has(entry.name)) {
+      if (excluded.has(entry.name) || UNFINISHED_COPY.test(entry.name)) {
         continue;
       }
       const childLexical = path.join(dirLexical, entry.name);

@@ -10,6 +10,7 @@ import type {
 } from "../../shared/contracts/skills.js";
 import type { SupportedOs } from "../../shared/os.js";
 import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
+import type { BoundarySet } from "../storage/boundary.js";
 
 /** Marker file the Hub writes into directories it deployed itself. */
 export const HUB_MANAGED_MARKER = ".hub-managed.json";
@@ -60,6 +61,55 @@ export interface OwnershipClassification {
   writeAuthority: WriteAuthority;
   readOnly: boolean;
   reasons: string[];
+}
+
+/** Spreads into {@link OwnershipInput}. */
+export interface ApprovedRootMatch {
+  scope: "global" | "project" | "custom";
+  approvedRootPath: string | null;
+  approvedRootRealPath: string | null;
+}
+
+/**
+ * The project or approved root an entry belongs to, shared by everything that
+ * classifies ownership so that planning and preflight cannot disagree. Roots
+ * may be nested, and then the deepest one counts, as it does for the scan.
+ *
+ * With live `boundaries`, a root missing from them (gone, or leading somewhere
+ * else than the directory the user approved) vouches for nothing: neither its
+ * path nor its real path is passed on. Without them the real path is unknown.
+ */
+export function findDeepestApprovedRoot(
+  targetPath: string,
+  opts: {
+    projects: readonly { path: string }[];
+    approvedRoots: readonly { path: string }[];
+    boundaries?: BoundarySet | undefined;
+    os: SupportedOs;
+  },
+): ApprovedRootMatch {
+  const { boundaries, os } = opts;
+  const liveKeys = boundaries?.lexical.map((entry) => normalizePathForId(entry, os));
+  let deepest: ApprovedRootMatch = {
+    scope: "global",
+    approvedRootPath: null,
+    approvedRootRealPath: null,
+  };
+  let deepestLevel = -1;
+  for (const { scope, path: rootPath } of [
+    ...opts.projects.map((entry) => ({ scope: "project" as const, path: entry.path })),
+    ...opts.approvedRoots.map((entry) => ({ scope: "custom" as const, path: entry.path })),
+  ]) {
+    const key = normalizePathForId(rootPath, os);
+    const level = segmentsOf(key).length;
+    const realPath = boundaries?.real[liveKeys?.indexOf(key) ?? -1] ?? null;
+    const isLive = boundaries === undefined || realPath !== null;
+    if (isLive && level > deepestLevel && isPathInside(rootPath, targetPath, os)) {
+      deepest = { scope, approvedRootPath: rootPath, approvedRootRealPath: realPath };
+      deepestLevel = level;
+    }
+  }
+  return deepest;
 }
 
 /** Ancestor directory names that mark plugin or marketplace caches. */

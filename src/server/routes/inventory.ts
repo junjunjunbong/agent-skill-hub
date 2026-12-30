@@ -117,8 +117,11 @@ export function registerInventoryRoutes(app: FastifyInstance, state: ServerState
       // time — against boundaries built from the live stores, not the
       // snapshot. A symlink swapped in since the scan is refused, and removing
       // a project or approved root ends access immediately (fail closed,
-      // before any rescan).
+      // before any rescan). Another process sharing this home may have removed
+      // it, hence the refresh.
       const { context } = state;
+      await state.projects.refresh();
+      await state.approvedRoots.refresh();
       const boundaries = await resolveLiveBoundaries({
         homeDir: context.homeDir,
         projects: state.projects.list(),

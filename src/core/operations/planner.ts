@@ -14,6 +14,7 @@ import type {
   PlatformObservationDto,
   SkillInstanceDto,
   SkillIssueCode,
+  SkillScope,
 } from "../../shared/contracts/skills.js";
 import { toSupportedOs, type SupportedOs } from "../../shared/os.js";
 import {
@@ -27,8 +28,10 @@ import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
 import {
   classifyObservationOwnership,
   classifyOwnership,
+  findDeepestApprovedRoot,
   isProtectedOwnership,
   type OwnershipClassification,
+  type OwnershipInput,
 } from "../policy/ownership.js";
 import {
   checkOperationAllowed,
@@ -92,6 +95,11 @@ export interface PlanOperationInput {
   policy: PermissionPolicy;
   /** Live boundaries. Without them only the snapshot's recorded paths are checked. */
   boundaries?: BoundarySet;
+  /** The approvals behind `boundaries`; the snapshot's own list by default. */
+  projects?: readonly { path: string }[];
+  approvedRoots?: readonly { path: string }[];
+  /** Conditions outside the targets that the user should see with the plan. */
+  extraWarnings?: readonly string[];
   now?: Date;
   ttlMs?: number;
   /** Marks a plan made for export; preflight refuses to execute it. */
@@ -188,6 +196,7 @@ export function planOperation(input: PlanOperationInput): OperationPlan {
     riskLevel: draft.highRisk ? "high" : BASE_RISK[kind],
     blockers: unique(draft.blockers),
     warnings: unique([
+      ...(input.extraWarnings ?? []),
       ...draft.warnings,
       ...draft.items.flatMap((item) =>
         item.warnings.map((warning) => `${item.target.lexicalPath}: ${warning}`),
@@ -252,7 +261,7 @@ function draftForInstances(input: ReadyInput): PlanDraft {
         : instance.resolvedPath;
     const classification =
       kind === "remove-broken-symlink" && isBrokenLink
-        ? classifyBrokenLink(instance, observations, os)
+        ? classifyBrokenLink(input, instance, observations)
         : recordedClassification(instance, observations);
 
     const refusals = [
@@ -401,9 +410,9 @@ function draftRestore(input: ReadyInput): PlanDraft {
     const { sourcePath, linkType, backupPath } = mapping;
     const roots = rootsById(snapshot, rootId === null ? [] : [rootId]);
     const classification = classifyOwnership({
+      ...approvedRootOf(input, sourcePath, roots[0]?.scope),
       lexicalPath: sourcePath,
       resolvedPath: realPath,
-      scope: roots[0]?.scope ?? "global",
       linkType,
       sourceKinds: [],
       issues: [],
@@ -596,27 +605,45 @@ function recordedClassification(
     : recorded;
 }
 
+/** Judges a location by the same approvals as preflight; a plugin root stays one. */
+function approvedRootOf(
+  input: ReadyInput,
+  lexicalPath: string,
+  recordedScope: SkillScope | undefined,
+): Pick<OwnershipInput, "scope" | "approvedRootPath" | "approvedRootRealPath"> {
+  const { snapshot, boundaries } = input;
+  if (recordedScope === "plugin") {
+    return { scope: "plugin" };
+  }
+  return findDeepestApprovedRoot(lexicalPath, {
+    projects: input.projects ?? snapshot.projects,
+    approvedRoots: input.approvedRoots ?? snapshot.roots.filter((root) => root.scope === "custom"),
+    boundaries,
+    os: snapshot.os,
+  });
+}
+
 /**
  * Ownership of a broken link's own entry. Findings about its target (escaped,
  * unreadable) must not block the cleanup, while a managed link stays managed.
  */
 function classifyBrokenLink(
+  input: ReadyInput,
   instance: SkillInstanceDto,
   observations: readonly PlatformObservationDto[],
-  os: SupportedOs,
 ): OwnershipClassification {
   const recorded = recordedClassification(instance, observations);
   if (isProtectedOwnership(recorded.ownership)) {
     return recorded;
   }
   return classifyOwnership({
+    ...approvedRootOf(input, instance.lexicalPath, instance.scope),
     lexicalPath: instance.lexicalPath,
     resolvedPath: null,
-    scope: instance.scope,
     linkType: instance.linkType,
     sourceKinds: observations.map((entry) => entry.sourceKind),
     issues: [],
-    os,
+    os: input.snapshot.os,
     fsWritable: null,
   });
 }

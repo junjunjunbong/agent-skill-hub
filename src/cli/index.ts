@@ -76,6 +76,8 @@ rollback options:
 
 journal options:
   --recover         Resolve operations that were interrupted
+  --quarantine <f>  Move a corrupted journal record aside, by its reported file name
+  --confirm         Required with --quarantine; without it nothing is moved
   --home <dir>      Override the home directory (testing/demos)
 
 Other:
@@ -99,7 +101,11 @@ async function runScanCommand(argv: string[]): Promise<void> {
     (await customStore.load()).platforms,
   );
   const config = (await new ConfigStore(context.configFile).load()).config;
-  const approvedRoots = new ApprovedRootStore(context.approvedRootsFile, context.homeDir, context.os);
+  const approvedRoots = new ApprovedRootStore(
+    context.approvedRootsFile,
+    context.homeDir,
+    context.os,
+  );
   await approvedRoots.load();
   const cache = await SkillMdCache.load(context.skillMdCacheFile);
 
@@ -228,6 +234,22 @@ async function openOperations(homeDir: string | undefined): Promise<OperationSer
   });
 }
 
+/** Control characters (C0, DEL, C1), line separators and bidirectional overrides. */
+const UNSAFE_IN_TERMINAL = /[\p{Cc}\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+
+/**
+ * One line of output with untrusted parts, such as names of scanned directories
+ * or messages quoting them. Escape codes or line breaks in them could otherwise
+ * forge what the user reads before confirming. Escaped, not dropped, because a
+ * path that silently lost a character would name a different entry.
+ */
+function safeTerminalText(value: string): string {
+  return value.replace(
+    UNSAFE_IN_TERMINAL,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 /** A mistake in the command line, reported without a stack trace. */
 class UsageError extends Error {}
 
@@ -245,7 +267,7 @@ async function runOperationCommand(run: () => Promise<void>): Promise<void> {
     if (!isExpected) {
       throw error;
     }
-    console.error((error as Error).message);
+    console.error(safeTerminalText((error as Error).message));
     process.exitCode = 1;
   }
 }
@@ -262,7 +284,18 @@ function describePlan(plan: OperationPlan): string {
     ...plan.blockers.map((blocker) => `blocked: ${blocker}`),
     `expires: ${plan.expiresAt}`,
     `digest: ${plan.planDigest}`,
-  ].join("\n");
+  ]
+    .map(safeTerminalText)
+    .join("\n");
+}
+
+/**
+ * The plan for standard output. JSON leaves DEL, C1 and bidirectional characters
+ * as they are. They only occur inside strings, where the escape means the same,
+ * so the plan and its digest stay valid.
+ */
+function printablePlanJson(plan: OperationPlan): string {
+  return exportPlanJson(plan).split("\n").map(safeTerminalText).join("\n");
 }
 
 async function runPlanCommand(argv: string[]): Promise<void> {
@@ -297,12 +330,12 @@ async function runPlanCommand(argv: string[]): Promise<void> {
   });
   if (values.out === undefined) {
     // Keeps standard output pure JSON, so it can be redirected to a file.
-    process.stdout.write(exportPlanJson(plan));
+    process.stdout.write(printablePlanJson(plan));
     console.error(describePlan(plan));
   } else {
     await writeFileAtomic(path.resolve(values.out), exportPlanJson(plan), { mode: 0o600 });
     console.log(describePlan(plan));
-    console.log(`written to ${values.out}; nothing was changed`);
+    console.log(safeTerminalText(`written to ${values.out}; nothing was changed`));
   }
   if (plan.blockers.length > 0) {
     process.exitCode = 1;
@@ -315,7 +348,7 @@ function reportResult(
 ): void {
   const { operationId, state, changedPaths, errors } = result;
   for (const { code, message } of errors) {
-    console.error(`${code}: ${message}`);
+    console.error(safeTerminalText(`${code}: ${message}`));
   }
   if (state === "FAILED") {
     // A refusal is never journaled, so its id would lead nowhere.
@@ -323,7 +356,7 @@ function reportResult(
   } else {
     console.log(`operation ${operationId}: ${state}`);
     for (const changedPath of changedPaths) {
-      console.log(`  ${changedPath}`);
+      console.log(safeTerminalText(`  ${changedPath}`));
     }
   }
   if (state !== goal) {
@@ -378,14 +411,31 @@ async function runRollbackCommand(argv: string[]): Promise<void> {
 async function runJournalCommand(argv: string[]): Promise<void> {
   const { values } = parseArgs({
     args: argv,
-    options: { recover: { type: "boolean", default: false }, home: { type: "string" } },
+    options: {
+      recover: { type: "boolean", default: false },
+      quarantine: { type: "string" },
+      confirm: { type: "boolean", default: false },
+      home: { type: "string" },
+    },
     strict: true,
   });
+  if (values.quarantine !== undefined && !values.confirm) {
+    throw new UsageError(
+      "--quarantine moves a journal record aside, after which its operation can no longer be " +
+        "undone here; add --confirm to do it",
+    );
+  }
   const operations = await openOperations(values.home);
+  if (values.quarantine !== undefined) {
+    const quarantinedPath = await operations.quarantineCorrupt(values.quarantine);
+    console.log(safeTerminalText(`moved ${values.quarantine} aside to ${quarantinedPath}`));
+  }
   if (values.recover) {
     const { actions, suspended } = await operations.recover();
     for (const { operationId, fromState, toState, note } of actions) {
-      console.log(`recovered ${operationId}: ${fromState} -> ${toState} (${note})`);
+      console.log(
+        safeTerminalText(`recovered ${operationId}: ${fromState} -> ${toState} (${note})`),
+      );
     }
     if (actions.length === 0 && !suspended) {
       console.log("nothing to recover");
@@ -396,19 +446,22 @@ async function runJournalCommand(argv: string[]): Promise<void> {
   for (const { operationId, kind, state, updatedAt, items } of records) {
     console.log(`${operationId}  ${updatedAt}  ${kind}  ${state}`);
     for (const { target } of items) {
-      console.log(`  ${target.lexicalPath}`);
+      console.log(safeTerminalText(`  ${target.lexicalPath}`));
     }
   }
   if (records.length === 0) {
     console.log("no operations are journaled");
   }
   for (const { operationId, actionRequired } of health.pendingOperations) {
-    console.error(`unfinished ${operationId}: ${actionRequired}`);
+    console.error(safeTerminalText(`unfinished ${operationId}: ${actionRequired}`));
   }
   if (health.suspended) {
     console.error(
-      `operations are suspended by corrupted journal records: ${health.corruptedFiles.join(", ")}`,
+      safeTerminalText(
+        `operations are suspended by corrupted journal records: ${health.corruptedFiles.join(", ")}`,
+      ),
     );
+    console.error("inspect them, then move each aside with: journal --quarantine <file> --confirm");
   }
   if (health.suspended || health.pendingOperations.length > 0) {
     process.exitCode = 1;

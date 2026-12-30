@@ -1,11 +1,17 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { z } from "zod";
 import type { ProjectDto } from "../../shared/contracts/scans.js";
 import type { SupportedOs } from "../../shared/os.js";
 import { sha256Hex } from "../ids.js";
 import { normalizePathForId } from "../paths.js";
 import { createSerialQueue, withFileLock } from "./atomic.js";
-import type { AppConfig, ConfigStore, ProjectRecord } from "./config-store.js";
+import {
+  DEFAULT_CONFIG,
+  type AppConfig,
+  type ConfigStore,
+  type ProjectRecord,
+} from "./config-store.js";
 
 export type ProjectsErrorCode =
   "not-absolute" | "path-not-found" | "not-a-directory" | "duplicate" | "not-found";
@@ -21,17 +27,42 @@ export class ProjectsError extends Error {
 }
 
 /**
- * False when there is no such file; throws when it exists but cannot be read.
+ * What `ConfigStore` accepts. Repeated here because its `load()` moves a file it
+ * cannot parse aside, which must not happen on a plain read without the lock.
+ */
+const persistedConfigSchema: z.ZodType<AppConfig> = z.strictObject({
+  schemaVersion: z.literal(1),
+  projects: z
+    .array(
+      z.strictObject({
+        id: z.string().min(1),
+        path: z.string().min(1),
+        addedAt: z.string().min(1),
+      }),
+    )
+    .default([]),
+});
+
+/** Defaults, and with them no projects, when the content cannot be understood. */
+function parseConfig(raw: string): AppConfig {
+  try {
+    return persistedConfigSchema.parse(JSON.parse(raw));
+  } catch {
+    return structuredClone(DEFAULT_CONFIG);
+  }
+}
+
+/**
+ * Null when there is no such file; throws when it exists but cannot be read.
  * ConfigStore.load() reports both as an empty config, and saving on top of the
  * latter would erase every project.
  */
-async function isReadable(filePath: string): Promise<boolean> {
+async function readIfPresent(filePath: string): Promise<string | null> {
   try {
-    await (await fs.open(filePath, "r")).close();
-    return true;
+    return await fs.readFile(filePath, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return false;
+      return null;
     }
     throw error;
   }
@@ -66,12 +97,26 @@ export class ProjectsManager {
       withFileLock(`${filePath}.lock`, async () => {
         // Removing a project writes a shorter list, it never deletes the file,
         // so a missing file says nothing and leaves memory as it is.
-        if (await isReadable(filePath)) {
+        if ((await readIfPresent(filePath)) !== null) {
           this.config = (await this.store.load()).config;
         }
         return change();
       }),
     );
+  }
+
+  /**
+   * Takes over what is on disk now, so that a project removed by another
+   * process stops counting here too. Never changes the file. A missing or
+   * corrupted one approves nothing. One that cannot be read rejects and leaves
+   * memory as it was, so callers must not go on.
+   */
+  refresh(): Promise<void> {
+    const filePath = this.store["filePath"];
+    return this.serialize(async () => {
+      const raw = await readIfPresent(filePath);
+      this.config = raw === null ? structuredClone(DEFAULT_CONFIG) : parseConfig(raw);
+    });
   }
 
   list(): ProjectRecord[] {

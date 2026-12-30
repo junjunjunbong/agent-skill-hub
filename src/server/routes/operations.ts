@@ -38,6 +38,12 @@ const applyBodySchema = z.strictObject({
   confirm: z.literal(true),
 });
 
+const quarantineBodySchema = z.strictObject({
+  /** One of the `corruptedFiles` of the journal health, never a path. */
+  fileName: z.string().min(1),
+  confirm: z.literal(true),
+});
+
 const emptyBodySchema = z.strictObject({}).optional();
 
 export interface OperationPlanResponse {
@@ -48,6 +54,18 @@ export interface OperationJournalResponse {
   health: RecoveryReport;
   records: JournalRecord[];
 }
+
+export interface JournalQuarantineResponse {
+  /** Where the corrupted record was moved; its content is kept. */
+  quarantinedPath: string;
+}
+
+/** Codes for something the client named that does not exist. */
+const NOT_FOUND_CODES: ReadonlySet<string> = new Set([
+  "plan-not-found",
+  "operation-not-found",
+  "not-a-corrupt-file",
+]);
 
 /** Sends the 400 itself and returns null when the body does not match. */
 async function parseBody<T>(
@@ -94,8 +112,9 @@ async function sendOperationError(reply: FastifyReply, error: unknown): Promise<
     return;
   }
   if (error instanceof OperationServiceError || error instanceof JournalError) {
-    const isUnknownId = error.code === "plan-not-found" || error.code === "operation-not-found";
-    await reply.code(isUnknownId ? 404 : 409).send({ error: error.code, message: error.message });
+    await reply
+      .code(NOT_FOUND_CODES.has(error.code) ? 404 : 409)
+      .send({ error: error.code, message: error.message });
     return;
   }
   throw error;
@@ -185,6 +204,19 @@ export function registerOperationRoutes(
     withOperations(reply, async (operations) => {
       const [health, records] = [await operations.journalHealth(), await operations.listJournal()];
       await reply.send({ health, records } satisfies OperationJournalResponse);
+    }),
+  );
+
+  // The only way to resolve a corrupted record, which suspends every operation.
+  // The name has to be one the journal reports as corrupted, so neither a
+  // healthy record nor a file elsewhere can be moved.
+  app.post("/api/v1/operations/journal/quarantine", (request, reply) =>
+    withOperations(reply, async (operations) => {
+      const body = await parseBody(quarantineBodySchema, request.body, reply);
+      if (body !== null) {
+        const quarantinedPath = await operations.quarantineCorrupt(body.data.fileName);
+        await reply.send({ quarantinedPath } satisfies JournalQuarantineResponse);
+      }
     }),
   );
 

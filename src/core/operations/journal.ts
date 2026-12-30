@@ -26,6 +26,9 @@ import {
  * Legal state changes. Work starts only after JOURNAL_PREPARED, so every state
  * from there on can end in recovery. COMMITTED still leads to a rollback the
  * user asks for later, which keeps apply and undo in one auditable record.
+ *
+ * ROLLBACK_BLOCKED is not an end either: the backup is still in the archive, so
+ * the rollback can be repeated once whatever stood in its way is gone.
  */
 export const ALLOWED_TRANSITIONS: Record<OperationState, readonly OperationState[]> = {
   PLANNED: ["PREFLIGHTED", "FAILED"],
@@ -46,10 +49,10 @@ export const ALLOWED_TRANSITIONS: Record<OperationState, readonly OperationState
   RECOVERY_REQUIRED: ["ROLLED_BACK", "ROLLBACK_BLOCKED", "COMMITTED", "FAILED"],
   COMMITTED: ["ROLLED_BACK", "ROLLBACK_BLOCKED"],
   ROLLED_BACK: [],
-  ROLLBACK_BLOCKED: [],
+  ROLLBACK_BLOCKED: ["ROLLED_BACK", "ROLLBACK_BLOCKED"],
 };
 
-/** States an interrupted process can leave behind, and what to do about each. */
+/** States that still need someone to act, and what to do about each. */
 const PENDING_ACTIONS: Partial<Record<OperationState, string>> = {
   JOURNAL_PREPARED:
     "Interrupted before the backup was confirmed; verify the targets, then roll back.",
@@ -58,6 +61,8 @@ const PENDING_ACTIONS: Partial<Record<OperationState, string>> = {
   VERIFIED: "Applied and verified but not committed; commit through recovery or roll back.",
   FAILED: "The operation failed; inspect the recorded error, then roll back.",
   RECOVERY_REQUIRED: "Manual recovery required; roll back or confirm the applied result.",
+  ROLLBACK_BLOCKED:
+    "The rollback was blocked; clear the cause named in the recorded error, then roll back again.",
 };
 
 export type JournalErrorCode =
@@ -266,7 +271,7 @@ export class OperationJournal {
     return withFileLock(this.lockFilePath, fn, opts);
   }
 
-  /** Reports corrupted records and operations that were left unfinished. */
+  /** Reports corrupted records and operations that were left unfinished or blocked. */
   async inspectHealth(): Promise<RecoveryReport> {
     const { records, corruptedFiles } = await this.scan();
     return {

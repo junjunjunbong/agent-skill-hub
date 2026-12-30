@@ -71,8 +71,9 @@ export function SuspendedBanner({ health }: { health: CatalogHealthDto | undefin
       <p className="font-bold">Catalog suspended</p>
       <p className="mt-0.5 break-words">{health.suspendReason ?? "No reason was recorded."}</p>
       <p className="mt-1">
-        All catalog mutations are halted until the catalog is recovered. It is never reset
-        automatically, and what is shown here may be incomplete.
+        All catalog mutations are halted, and what is shown here may be incomplete. Nothing is
+        repaired automatically: inspect the catalog with fsck, then restore its files from a backup
+        by hand.
       </p>
     </div>
   );

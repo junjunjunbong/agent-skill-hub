@@ -14,8 +14,7 @@ import type {
 import type { SupportedOs } from "../../shared/os.js";
 import {
   computeTreeDigest,
-  SCAN_DIGEST_EXCLUDED_DIR_NAMES,
-  SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+  SCAN_DIGEST_EXCLUSIONS,
   type ComputeTreeDigestOptions,
 } from "../identity/tree-digest.js";
 import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
@@ -40,6 +39,7 @@ import {
   describeOperationBlocker,
   digestsMatch,
   isCatalogError,
+  isCatalogSuspension,
   isLinkType,
   isManagedOperation,
   permissionForOperation,
@@ -65,11 +65,6 @@ export const MANAGED_DIGEST_EXCLUSIONS = {
   excludedRootFileNames: CATALOG_EXCLUDED_ROOT_FILE_NAMES,
 } as const;
 
-const SCAN_DIGEST_EXCLUSIONS = {
-  excludedDirNames: SCAN_DIGEST_EXCLUDED_DIR_NAMES,
-  excludedFileNames: SCAN_DIGEST_EXCLUDED_FILE_NAMES,
-} as const;
-
 export type PreflightFailureCode =
   | "plan-tampered"
   | "plan-expired"
@@ -88,8 +83,12 @@ export type PreflightFailureCode =
   | "backup-missing"
   | "parent-not-writable"
   | "invalid-destination"
-  /** The catalog is missing, suspended or unreadable, so it can vouch for nothing. */
+  /** Undoing the operation would have to move entries between volumes. */
+  | "cross-volume-unsupported"
+  /** The catalog is missing or unreadable, so it can vouch for nothing. */
   | "catalog-unavailable"
+  /** The catalog cannot be trusted as it is, so who manages what is unknown. */
+  | "catalog-suspended"
   /** The skill, revision or installation is no longer what was planned. */
   | "catalog-changed";
 
@@ -174,9 +173,25 @@ async function liveContext(input: LiveInput, os: SupportedOs): Promise<LiveConte
     approvedRoots: input.approvedRoots ?? [],
     archiveDir: input.archiveDir,
     stateDir: input.stateDir ?? input.archiveDir,
-    lookupInstallation: input.lookupInstallationByRealPath ?? null,
+    lookupInstallation:
+      input.lookupInstallationByRealPath === undefined
+        ? null
+        : refusingSuspension(input.lookupInstallationByRealPath),
     catalog: input.catalog ?? null,
     warnings: [],
+  };
+}
+
+/** Turns the refusal of a suspended catalog into one of the item being checked. */
+function refusingSuspension(lookup: InstallationLookup): InstallationLookup {
+  return async (realPath) => {
+    try {
+      return await lookup(realPath);
+    } catch (error) {
+      throw isCatalogSuspension(error)
+        ? new Refusal("catalog-suspended", error.message, realPath)
+        : error;
+    }
   };
 }
 
@@ -420,7 +435,7 @@ async function checkManagedItem(
   }
   const installations = await checkCatalogRef(ref, catalog, target.lexicalPath);
   return item.kind === "deploy-managed"
-    ? checkDeployItem(item, lookupInstallation, context)
+    ? checkDeployItem(item, catalog, lookupInstallation, context)
     : checkUpdateItem(item, ref, installations, lookupInstallation, context);
 }
 
@@ -437,7 +452,7 @@ async function checkCatalogRef(
     const { initialized, suspended, suspendReason } = await catalog.getHealth();
     if (suspended || !initialized) {
       refuse(
-        "catalog-unavailable",
+        suspended ? "catalog-suspended" : "catalog-unavailable",
         suspended
           ? `the skill catalog is suspended: ${suspendReason ?? "unknown reason"}`
           : "the skill catalog does not exist",
@@ -461,17 +476,28 @@ async function checkCatalogRef(
     await catalog.getRevisionDetail(ref.revisionId);
     return installations;
   } catch (error) {
-    if (!isCatalogError(error)) {
-      throw error;
-    }
-    const isGone = error.code === "skill-not-found" || error.code === "revision-not-found";
-    return refuse(isGone ? "catalog-changed" : "catalog-unavailable", error.message);
+    throw catalogRefusal(error, lexicalPath) ?? error;
   }
+}
+
+/** Null for anything but a refusal or failure of the catalog itself. */
+function catalogRefusal(error: unknown, lexicalPath: string): Refusal | null {
+  if (!isCatalogError(error)) {
+    return null;
+  }
+  const isGone = error.code === "skill-not-found" || error.code === "revision-not-found";
+  const code = isCatalogSuspension(error)
+    ? "catalog-suspended"
+    : isGone
+      ? "catalog-changed"
+      : "catalog-unavailable";
+  return new Refusal(code, error.message, lexicalPath);
 }
 
 /** The directory must not exist yet, neither on disk nor in the catalog. */
 async function checkDeployItem(
   item: OperationItemPlan,
+  catalog: CatalogReader,
   lookupInstallation: InstallationLookup,
   context: LiveContext,
 ): Promise<OwnershipClassification> {
@@ -504,6 +530,7 @@ async function checkDeployItem(
       destinationPath,
     );
   }
+  await assertOutsideInstallations(destinationPath, parent.entryRealPath, catalog, os);
   const classification = classifyOwnership({
     ...findDeepestApprovedRoot(destinationPath, context),
     lexicalPath: destinationPath,
@@ -516,7 +543,74 @@ async function checkDeployItem(
     hubManagedVerified: false,
   });
   assertAuthorized(item, classification, parent, null, context);
+  await assertCanBeArchived(destinationPath, parent.entryRealPath, classification, context);
   return classification;
+}
+
+/**
+ * One installation inside another would make the outer one drift, and updating
+ * or rolling back the outer one would take the inner one away.
+ */
+async function assertOutsideInstallations(
+  lexicalPath: string,
+  realPath: string,
+  catalog: CatalogReader,
+  os: SupportedOs,
+): Promise<void> {
+  const managed = await catalog.listManagedRealPaths().catch((error: unknown) => {
+    throw catalogRefusal(error, lexicalPath) ?? error;
+  });
+  for (const existing of managed ?? []) {
+    if (isPathInside(existing, realPath, os) || isPathInside(realPath, existing, os)) {
+      throw new Refusal(
+        "invalid-destination",
+        `the target overlaps a managed installation: ${existing}`,
+        lexicalPath,
+      );
+    }
+  }
+}
+
+/**
+ * Rolling a deployment back moves the copy into the archive, and entries are
+ * only ever moved within one volume. Installing on another one works, but
+ * nothing could undo it afterwards.
+ */
+async function assertCanBeArchived(
+  lexicalPath: string,
+  realPath: string,
+  classification: OwnershipClassification,
+  { archiveDir, os }: LiveContext,
+): Promise<void> {
+  const parentPath = pathModuleFor(os).dirname(realPath);
+  if ((await deviceOf(parentPath, os)) !== (await deviceOf(archiveDir, os))) {
+    throw new Refusal(
+      "cross-volume-unsupported",
+      `the target is on another volume than the archive (${archiveDir}), ` +
+        "so the installation could not be rolled back",
+      lexicalPath,
+      classification,
+    );
+  }
+}
+
+/** The volume a directory is on, or would be on once it is created. */
+async function deviceOf(dirPath: string, os: SupportedOs): Promise<number> {
+  try {
+    return (await fs.stat(dirPath)).dev;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    const parentPath = pathModuleFor(os).dirname(dirPath);
+    // A dangling link is there, although nothing can be created through it.
+    if (code === "ENOENT" && parentPath !== dirPath && (await lstatOrNull(dirPath)) === null) {
+      return deviceOf(parentPath, os);
+    }
+    throw new Refusal(
+      "invalid-destination",
+      `the volume of this directory could not be determined (${code ?? "unknown error"})`,
+      dirPath,
+    );
+  }
 }
 
 /** The directory must be exactly the unchanged copy that the catalog has on record. */

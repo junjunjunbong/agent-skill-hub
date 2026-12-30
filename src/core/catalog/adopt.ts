@@ -16,11 +16,17 @@ import {
   type CatalogSourceKind,
   type CatalogTrustState,
 } from "../../shared/contracts/catalog.js";
+import type { TreeDigestManifestEntry } from "../../shared/contracts/skills.js";
 import { toSupportedOs, type SupportedOs } from "../../shared/os.js";
-import { computeTreeDigest, DEFAULT_MAX_DIGEST_DEPTH } from "../identity/tree-digest.js";
+import {
+  computeTreeDigest,
+  DEFAULT_MAX_DIGEST_DEPTH,
+  serializeTreeDigestManifest,
+} from "../identity/tree-digest.js";
 import { isPathInside } from "../paths.js";
 import { parseSkillMd, readSkillMd } from "../scanner/skill-md.js";
 import type { AppContext } from "../storage/app-context.js";
+import { syncDirectory } from "../storage/atomic.js";
 import { checkSafeRelativePath } from "../storage/boundary.js";
 import type { CatalogDatabase } from "./db.js";
 import { CATALOG_DIGEST_EXCLUSIONS } from "./drift.js";
@@ -656,6 +662,11 @@ export interface ExtractedSkill {
   totalBytes: number;
 }
 
+/** The canonical text of a manifest as Windows sees it, which has no executable bit. */
+function manifestWithoutModes(entries: readonly TreeDigestManifestEntry[]): string {
+  return serializeTreeDigestManifest(entries.map((entry) => ({ ...entry, executable: false })));
+}
+
 /**
  * Writes one revision out as an ordinary directory of independent copies.
  * Nothing in it links back into the object store, so editing the result can
@@ -664,6 +675,9 @@ export interface ExtractedSkill {
  * `destDir` must not exist, not even as a dangling link, while its parent
  * must. The result is digested again before this resolves; if anything fails,
  * what was created is removed, so `destDir` is either complete or absent.
+ *
+ * Windows cannot store the executable bit of a revision from another system, so
+ * there everything but that bit has to match.
  */
 export async function extractSkillToDirectory(
   objectStore: ObjectStore,
@@ -700,10 +714,15 @@ export async function extractSkillToDirectory(
   }
 
   try {
+    const createdDirs = new Set([path.resolve(destDir)]);
     for (const entry of entries) {
       const bytes = await objectStore.readObject(entry.digest, entry.sizeBytes);
       const filePath = path.join(destDir, ...entry.path.split("/"));
-      await fs.mkdir(path.dirname(filePath), { recursive: true });
+      const parentDir = path.dirname(filePath);
+      await fs.mkdir(parentDir, { recursive: true });
+      for (let dir = parentDir; !createdDirs.has(dir); dir = path.dirname(dir)) {
+        createdDirs.add(dir);
+      }
       const handle = await fs.open(
         filePath,
         "wx",
@@ -717,13 +736,22 @@ export async function extractSkillToDirectory(
       }
     }
     const written = await computeTreeDigest(destDir, { ...CATALOG_DIGEST_EXCLUSIONS, os });
-    if (written.digest !== treeDigest) {
+    const matches =
+      os === "win32"
+        ? written.complete &&
+          manifestWithoutModes(written.entries) === manifestWithoutModes(entries)
+        : written.digest === treeDigest;
+    if (!matches) {
       throw new CatalogAdoptError(
         "digest-mismatch",
         `the extracted copy does not match ${treeDigest}: ${
           written.complete ? `it hashes to ${written.digest}` : written.incompleteReasons.join(", ")
         }`,
       );
+    }
+    // The files are durable already, but not yet their names.
+    for (const dir of [...createdDirs, path.dirname(destDir)]) {
+      await syncDirectory(dir);
     }
   } catch (error) {
     await fs.rm(destDir, { recursive: true, force: true }).catch(() => undefined);

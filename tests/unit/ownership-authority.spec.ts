@@ -286,6 +286,20 @@ describe("classifyOwnership with catalog verification", () => {
     });
   });
 
+  it("neither believes nor denies a marker the catalog could not be asked about", () => {
+    const unasked = { hubManagedVerified: null, hasHubManagedMarker: true };
+    expect(classify(unasked)).toEqual({
+      ownership: "unknown",
+      writeAuthority: "writable",
+      readOnly: false,
+      reasons: ["hub-marker-unverified"],
+    });
+    expect(classify({ hubManagedVerified: null })).toEqual(classify());
+    // A protected source stays one, whoever wrote a marker into it.
+    const plugin = { ...unasked, scope: "plugin" } as const;
+    expect(classify(plugin)).toEqual(classify({ scope: "plugin" }));
+  });
+
   it.each([undefined, false])("reports nothing fake without a marker (%s)", (marker) => {
     expect(classify({ hubManagedVerified: false, hasHubManagedMarker: marker })).toEqual(
       classify(),

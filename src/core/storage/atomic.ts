@@ -36,11 +36,12 @@ export async function writeFileAtomic(
 }
 
 /**
- * Makes a completed rename survive power loss where the OS supports it.
- * Every failure is ignored on purpose: the new content is already visible, so
- * rejecting here would tell callers a successful write had failed.
+ * Makes entries that were created in or renamed into a directory survive power
+ * loss where the OS supports it. Every failure is ignored on purpose: the new
+ * content is already visible, so rejecting here would tell callers a successful
+ * write had failed.
  */
-async function syncDirectory(dir: string): Promise<void> {
+export async function syncDirectory(dir: string): Promise<void> {
   if (process.platform === "win32") {
     return;
   }

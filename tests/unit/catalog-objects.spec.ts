@@ -636,6 +636,29 @@ describe("runCatalogFsck", () => {
     expect((await fsck()).ok).toBe(true);
   });
 
+  it("reports rows that refer to nothing, without guessing at orphans", async () => {
+    const { treeDigest } = await importPackage();
+    // As left behind by a tool that does not enforce foreign keys.
+    db.exec("PRAGMA foreign_keys = OFF");
+    db.run(
+      `INSERT INTO managed_installations (installation_id, skill_id, installed_revision_id,
+         installed_tree_digest, lexical_path, real_path, scope, deploy_mode, drift_state,
+         created_at, updated_at)
+       VALUES ('inst-1', 'skill-1', 'gone', ?, '/a', '/a', 'global', 'copy', 'current', ?, ?)`,
+      treeDigest,
+      NOW,
+      NOW,
+    );
+    await store.writeObject(Buffer.from("may belong to the lost revision"));
+    expect(db.integrityCheck().ok).toBe(true);
+    const report = await fsck();
+    expect(report).toMatchObject({ ok: false, checkedRevisions: 1, orphanObjectDigests: [] });
+    expect(report.issues).toEqual([issue("db-integrity-failed", "catalog.db")]);
+    expect(report.issues[0]!.message).toBe(
+      "row 1 of managed_installations refers to a row of skill_revisions that does not exist",
+    );
+  });
+
   it("lists orphans as warnings and leaves them alone", async () => {
     await importPackage();
     const { digest } = await store.writeObject(Buffer.from("left by a crashed import"));

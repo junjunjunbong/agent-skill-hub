@@ -1,6 +1,7 @@
 import type { CatalogService } from "../core/catalog/service.js";
+import { listPendingStagingDirNames, type OperationJournal } from "../core/operations/index.js";
 import type { PlatformRegistry } from "../core/platform-registry/registry.js";
-import { runScan } from "../core/scanner/scan.js";
+import { createHubManagedLookup, runScan } from "../core/scanner/scan.js";
 import { SkillMdCache } from "../core/scanner/skill-md-cache.js";
 import type { SnapshotStore } from "../core/snapshots/store.js";
 import { diffSnapshots, historyItem } from "../core/diff/snapshots.js";
@@ -43,6 +44,8 @@ export class ScanService {
       snapshots: SnapshotStore;
       /** When supplied, it alone decides what a scan reports as hub-managed. */
       catalog?: CatalogService;
+      /** When supplied, copies that an operation is still staging are not reported. */
+      journal?: OperationJournal;
     },
   ) {}
 
@@ -76,20 +79,20 @@ export class ScanService {
       try {
         await this.deps.projects.refresh();
         await this.deps.approvedRoots.refresh();
-        const { catalog } = this.deps;
-        const cache = await SkillMdCache.load(this.deps.context.skillMdCacheFile);
+        const { catalog, context, journal } = this.deps;
+        const cache = await SkillMdCache.load(context.skillMdCacheFile);
         const snapshot = await runScan({
-          context: this.deps.context,
+          context,
           platformDefs: this.deps.registry.listAll(),
           projects: this.deps.projects.list(),
           approvedRoots: this.deps.approvedRoots.list(),
           cache,
           ...(catalog === undefined
             ? {}
-            : {
-                lookupHubManagedVerified: async (realPath) =>
-                  (await catalog.lookupInstallationByRealPath(realPath)) !== null,
-              }),
+            : { lookupHubManagedVerified: createHubManagedLookup(catalog, context.os) }),
+          ...(journal === undefined
+            ? {}
+            : { ignoredDirNames: await listPendingStagingDirNames(journal) }),
         });
         await this.deps.snapshots.save(snapshot);
         await cache.save();

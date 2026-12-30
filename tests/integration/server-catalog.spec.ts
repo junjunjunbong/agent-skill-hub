@@ -4,7 +4,11 @@ import fastify, { type FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 import { withCatalogLock } from "../../src/core/catalog/db.js";
 import { CatalogService } from "../../src/core/catalog/service.js";
-import { HOME_TARGET_ROOT_ID } from "../../src/core/operations/index.js";
+import {
+  HOME_TARGET_ROOT_ID,
+  OperationJournal,
+  OperationService,
+} from "../../src/core/operations/index.js";
 import { HUB_MANAGED_MARKER } from "../../src/core/policy/ownership.js";
 import { PermissionPolicyStore } from "../../src/core/policy/permissions.js";
 import { createAppContext } from "../../src/core/storage/app-context.js";
@@ -435,6 +439,9 @@ describe("catalog API", () => {
       relativePath: ".claude/skills/demo",
     });
     expect(plan.blockers).toEqual([expect.stringContaining("suspended")]);
+    // Nor does any other operation take the skill for an unmanaged one.
+    const archive = await hub.plan({ kind: "archive", selectedInstanceIds: [instanceId] });
+    expect(archive.blockers).toEqual([expect.stringContaining("suspended")]);
     // Scans go on, and nothing touched the damaged file.
     expect(await hub.scan()).toHaveLength(1);
     expect(await fs.readFile(catalogDbFile, "utf8")).toBe(damaged);
@@ -581,18 +588,50 @@ describe("managed operations over HTTP", () => {
     expect(await fs.readdir(targetRoot)).toEqual([]);
   });
 
-  it("never reports a copy that is still being staged", async () => {
-    const hub = await Hub.create();
-    for (const rootRel of [".claude/skills", ".claude/skills/group"]) {
-      await addSkill(hub.homeDir, rootRel, ".hub-stage-op-1-item-1");
-      await addSkill(hub.homeDir, rootRel, "hub-stage-real");
-    }
-    await makeDir(hub.homeDir, ".claude/skills/.hub-stage-op-2-item-1");
+  it("does not report a copy being staged, but everything else named like one", async () => {
+    const { hub, skillId, targetRoot, revisionIds } = await hubWithRevisions();
+    const plan = await hub.plan({
+      kind: "deploy-managed",
+      skillId,
+      revisionId: revisionIds[0],
+      targetRootId: HOME_TARGET_ROOT_ID,
+      relativePath: ".claude/skills/demo",
+    });
+    const { context } = hub;
+    const shared = {
+      context,
+      permissions: new PermissionPolicyStore(context.permissionsFile, { homeDir: hub.homeDir }),
+      projects: { list: () => [] },
+      approvedRoots: { list: () => [] },
+      getSnapshot: () => null,
+    };
+    // Another process that ends while its copy is staged and not yet in place.
+    const interrupted = new OperationService({
+      ...shared,
+      journal: new OperationJournal(context),
+      catalog: new CatalogService(shared),
+      hooks: {
+        afterState: (state) => {
+          if (state === "BACKUP_READY") {
+            throw new Error("crashed");
+          }
+        },
+      },
+    });
+    await expect(
+      interrupted.apply({ plan, expectedPlanDigest: plan.planDigest, confirm: true }),
+    ).rejects.toThrow("crashed");
+    const [staged] = await fs.readdir(targetRoot);
+    expect(staged).toMatch(/^\.hub-stage-op-/);
+    expect(await exists(path.join(targetRoot, staged!, "SKILL.md"))).toBe(true);
+
+    await addSkill(hub.homeDir, ".claude/skills", ".hub-stage-evil");
+    await addSkill(hub.homeDir, ".claude/skills/group", ".hub-stage-op-1-item-1");
     const found = (await hub.scan()).map((entry) => path.relative(hub.homeDir, entry.lexicalPath));
     expect(found.map((entry) => entry.split(path.sep).join("/")).sort()).toEqual([
       ".agents/skills/demo",
-      ".claude/skills/group/hub-stage-real",
-      ".claude/skills/hub-stage-real",
+      ".claude/skills/.hub-stage-evil",
+      ".claude/skills/group/.hub-stage-op-1-item-1",
     ]);
   });
 });

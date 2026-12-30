@@ -30,6 +30,7 @@ import {
   type StageDirectoryOptions,
 } from "../../src/core/catalog/index.js";
 import { computeTreeDigest } from "../../src/core/identity/tree-digest.js";
+import { normalizePathForId } from "../../src/core/paths.js";
 import { loadBuiltinPlatforms } from "../../src/core/platform-registry/load-builtin.js";
 import { PermissionPolicyStore } from "../../src/core/policy/permissions.js";
 import { runScan } from "../../src/core/scanner/scan.js";
@@ -1018,6 +1019,45 @@ describe("extractSkillToDirectory", () => {
     expect(await exists(dest)).toBe(false);
   });
 
+  it("does without the executable bit on Windows, but not without anything else", async () => {
+    const script = await objectStore.writeObject(Buffer.from("echo 1\n"));
+    const entryOf = (entryPath: string, executable: boolean) =>
+      ({ path: entryPath, type: "file", ...script, executable }) as const;
+    const { treeDigest } = await objectStore.writeManifest([entryOf("scripts/run.sh", true)]);
+    const dest = path.join(homeDir, "dest");
+    // The digest on record covers the bit, so it is not the digest of this copy.
+    const extracted = await extractSkillToDirectory(objectStore, treeDigest, dest, { os: "win32" });
+    expect(extracted).toMatchObject({ treeDigest, fileCount: 1 });
+    expect((await computeTreeDigest(dest, { os: "win32" })).digest).not.toBe(treeDigest);
+    expect(await fs.readFile(path.join(dest, "scripts", "run.sh"), "utf8")).toBe("echo 1\n");
+    await fs.rm(dest, { recursive: true });
+
+    // Here an entry is missing from what is digested, and here a byte is wrong.
+    const odd = await objectStore.writeManifest([
+      entryOf("scripts/run.sh", true),
+      entryOf(HUB_MANAGED_MARKER, false),
+    ]);
+    await expect(
+      extractSkillToDirectory(objectStore, odd.treeDigest, dest, { os: "win32" }),
+    ).rejects.toThrow(coded("digest-mismatch"));
+    vi.spyOn(objectStore, "readObject").mockResolvedValue(Buffer.from("echo 2\n"));
+    await expect(
+      extractSkillToDirectory(objectStore, treeDigest, dest, { os: "win32" }),
+    ).rejects.toThrow(coded("digest-mismatch"));
+    expect(await exists(dest)).toBe(false);
+  });
+
+  it.runIf(IS_POSIX)("makes the names of what it created durable, too", async () => {
+    const treeDigest = await store({ "docs/deep/a.md": "a" });
+    const dest = path.join(homeDir, "dest");
+    const open = vi.spyOn(fs, "open");
+    await extractSkillToDirectory(objectStore, treeDigest, dest);
+    const opened = open.mock.calls.map(([target]) => String(target));
+    for (const dir of [homeDir, dest, path.join(dest, "docs"), path.join(dest, "docs", "deep")]) {
+      expect(opened).toContain(dir);
+    }
+  });
+
   it("checks portability before it writes a single byte", async () => {
     const { digest, sizeBytes } = await objectStore.writeObject(Buffer.from("x"));
     const file = { type: "file", sizeBytes, digest, executable: false } as const;
@@ -1252,6 +1292,7 @@ describe("CatalogService before the first import", () => {
     expect(await service.getHealth()).toEqual(health);
     expect(await service.listSkills()).toEqual({ health, skills: [] });
     expect(await service.lookupInstallationByRealPath(homeDir)).toBeNull();
+    expect(await service.listManagedRealPaths()).toBeNull();
     await expect(service.getSkillDetail("x")).rejects.toThrow(serviceError("skill-not-found"));
     await expect(service.getRevisionDetail("x")).rejects.toThrow(
       serviceError("revision-not-found"),
@@ -1269,16 +1310,29 @@ describe("CatalogService before the first import", () => {
     expect(await exists(context.catalogDbFile)).toBe(false);
   });
 
-  it("reports content left behind by a deleted database", async () => {
+  it("suspends when the database is gone but its content is not", async () => {
     const world = new World();
     const { id } = await world.observe(await makeSkill());
     await world.service().importFromInstance({ instanceId: id, confirm: true });
     for (const suffix of ["", "-wal", "-shm"]) {
       await fs.rm(`${context.catalogDbFile}${suffix}`, { force: true });
     }
-    const report = await world.service().runFsck();
-    expect(report.orphanManifestDigests).toHaveLength(1);
-    expect(report.orphanObjectDigests).toHaveLength(1);
+    const service = world.service();
+    const reason = "catalog database is missing or empty while catalog artifacts exist";
+    expect(await service.getHealth()).toMatchObject({ suspended: true, suspendReason: reason });
+    await expect(service.importFromInstance({ instanceId: id, confirm: true })).rejects.toThrow(
+      serviceError("catalog-suspended"),
+    );
+    await expect(service.lookupInstallationByRealPath(homeDir)).rejects.toThrow(
+      serviceError("catalog-suspended"),
+    );
+    // Not called orphans: with a restored database they are what it refers to.
+    expect(await service.runFsck()).toMatchObject({
+      ok: false,
+      orphanManifestDigests: [],
+      orphanObjectDigests: [],
+      issues: [{ code: "db-integrity-failed", message: reason }],
+    });
     expect(await exists(context.catalogDbFile)).toBe(false);
   });
 });
@@ -1511,6 +1565,9 @@ describe("CatalogService.adoptInPlace", () => {
     });
     expect(await service.lookupInstallationByRealPath(dir)).toEqual(installation);
     expect(await service.lookupInstallationByRealPath(path.dirname(dir))).toBeNull();
+    expect(await service.listManagedRealPaths()).toEqual(
+      new Set([normalizePathForId(dir, HOST_OS)]),
+    );
     expect((await service.verifyInstallations()).results).toMatchObject([
       { driftState: "current", markerStatus: "not-expected", reasons: [] },
     ]);
@@ -1793,8 +1850,11 @@ describe("CatalogService on a catalog in trouble", () => {
       skills: [{ skillId: skill.skillId }],
     });
     expect((await service.getSkillDetail(skill.skillId)).installations).toEqual([installation]);
-    // It vouches for nothing, although the record is still there.
-    expect(await service.lookupInstallationByRealPath(dir)).toBeNull();
+    // It vouches for nothing, but does not call a managed directory unmanaged.
+    await expect(service.lookupInstallationByRealPath(dir)).rejects.toThrow(
+      serviceError("catalog-suspended"),
+    );
+    await expect(service.listManagedRealPaths()).rejects.toThrow(serviceError("catalog-suspended"));
     expect((await service.runFsck()).ok).toBe(true);
     expect(await withStore((store) => eventTypes(store))).not.toContain("fsck_completed");
   });
@@ -1812,8 +1872,13 @@ describe("CatalogService on a catalog in trouble", () => {
       health: { initialized: false, suspended: true },
       skills: [],
     });
-    await expect(service.getSkillDetail("x")).rejects.toThrow(serviceError("catalog-suspended"));
-    expect(await service.lookupInstallationByRealPath(homeDir)).toBeNull();
+    for (const read of [
+      () => service.getSkillDetail("x"),
+      () => service.lookupInstallationByRealPath(homeDir),
+      () => service.listManagedRealPaths(),
+    ]) {
+      await expect(read()).rejects.toThrow(serviceError("catalog-suspended"));
+    }
     expect(await service.runFsck()).toMatchObject({
       ok: false,
       issues: [{ code: "db-integrity-failed" }],

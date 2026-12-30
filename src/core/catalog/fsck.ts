@@ -7,6 +7,8 @@ export interface CatalogFsckOptions {
 }
 
 interface CatalogRows {
+  /** Rows whose foreign key leads nowhere; `rowid` is null without one. */
+  danglingReferences: { table: string; rowid: number | null; parent: string }[];
   headMismatches: { skillId: string; headRevisionId: string }[];
   revisions: { revisionId: string; treeDigest: string }[];
   objectRefs: { blobDigest: string; sizeBytes: number }[];
@@ -20,6 +22,9 @@ interface BlobExpectation {
 
 function readRows(db: CatalogDb): CatalogRows {
   return {
+    // `integrity_check` does not cover these, and a connection that does not
+    // enforce foreign keys can leave them behind.
+    danglingReferences: db.all("PRAGMA foreign_key_check"),
     headMismatches: db.all(
       `SELECT s.skill_id AS skillId, s.head_revision_id AS headRevisionId
        FROM skills s
@@ -91,6 +96,15 @@ export async function runCatalogFsck(
     return finish();
   }
 
+  for (const { table, rowid, parent } of rows.danglingReferences) {
+    add(
+      "error",
+      "db-integrity-failed",
+      "catalog.db",
+      `${rowid === null ? "a row" : `row ${rowid}`} of ${table} refers to a row of ${parent} ` +
+        "that does not exist",
+    );
+  }
   for (const { skillId, headRevisionId } of rows.headMismatches) {
     add(
       "error",
@@ -199,7 +213,7 @@ export async function runCatalogFsck(
   }
 
   // A damaged database may have lost the very rows that explain a file.
-  if (integrity.ok) {
+  if (integrity.ok && rows.danglingReferences.length === 0) {
     report.orphanManifestDigests = (await objectStore.listManifestDigests()).filter(
       (digest) => !revisionsByTree.has(digest),
     );

@@ -121,8 +121,9 @@ export function registerInventoryRoutes(app: FastifyInstance, state: ServerState
       const { context } = state;
       const boundaries = await resolveLiveBoundaries({
         homeDir: context.homeDir,
-        projectPaths: state.projects.list().map((record) => record.path),
-        approvedRootPaths: state.approvedRoots.list().map((record) => record.path),
+        projects: state.projects.list(),
+        approvedRoots: state.approvedRoots.list(),
+        os: context.os,
       });
       const read = await safeOpenReadVerified(instance.skillMdPath, boundaries, context.os, {
         maxBytes: MAX_SKILL_MD_BYTES,

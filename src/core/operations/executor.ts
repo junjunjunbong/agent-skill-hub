@@ -11,7 +11,11 @@ import type {
   RecoveryReport,
 } from "../../shared/contracts/operations.js";
 import type { SupportedOs } from "../../shared/os.js";
-import { computeTreeDigest } from "../identity/tree-digest.js";
+import {
+  computeTreeDigest,
+  SCAN_DIGEST_EXCLUDED_DIR_NAMES,
+  SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+} from "../identity/tree-digest.js";
 import { isPathInside, pathModuleFor } from "../paths.js";
 import type { PermissionPolicy } from "../policy/permissions.js";
 import type { FileLockOptions } from "../storage/atomic.js";
@@ -71,6 +75,8 @@ export interface LiveAuthority {
   policy: PermissionPolicy;
   projectPaths: readonly string[];
   approvedRootPaths: readonly string[];
+  projects?: readonly { id: string; path: string }[];
+  approvedRoots?: readonly { path: string; realPath: string }[];
 }
 
 export interface OperationEnvironment {
@@ -146,7 +152,7 @@ function withRun<T>(env: OperationEnvironment, fn: (run: Run) => Promise<T>): Pr
       hooks: env.hooks ?? {},
       archiveDir: env.archiveDir,
       authority,
-      boundaries: await resolveLiveBoundaries({ homeDir: env.homeDir, ...authority }),
+      boundaries: await resolveLiveBoundaries({ homeDir: env.homeDir, os: env.os, ...authority }),
     });
   }, env.lock);
 }
@@ -399,6 +405,10 @@ async function refusePlan(input: ExecutePlanInput, run: Run): Promise<JournalErr
     homeDir: input.homeDir,
     projectPaths: run.authority.projectPaths,
     approvedRootPaths: run.authority.approvedRootPaths,
+    ...(run.authority.projects === undefined ? {} : { projects: run.authority.projects }),
+    ...(run.authority.approvedRoots === undefined
+      ? {}
+      : { approvedRoots: run.authority.approvedRoots }),
     archiveDir: run.archiveDir,
     ...(input.now === undefined ? {} : { now: input.now }),
   });
@@ -800,6 +810,8 @@ async function inspectEntry(
   const live = await computeTreeDigest(entryPath, {
     os: run.os,
     boundaryRealDirs: [...run.boundaries.real, ...(realArchive === null ? [] : [realArchive])],
+    excludedDirNames: SCAN_DIGEST_EXCLUDED_DIR_NAMES,
+    excludedFileNames: SCAN_DIGEST_EXCLUDED_FILE_NAMES,
   });
   if (!live.complete) {
     return {

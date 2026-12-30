@@ -62,8 +62,8 @@ export interface OperationServiceDeps {
   journal: OperationJournal;
   permissions: PermissionPolicyStore;
   /** `ProjectsManager` and `ApprovedRootStore` satisfy these. */
-  projects: { list(): readonly { path: string }[] };
-  approvedRoots: { list(): readonly { path: string }[] };
+  projects: { list(): readonly { id?: string; path: string }[] };
+  approvedRoots: { list(): readonly { path: string; realPath?: string }[] };
   getSnapshot: () => ScanSnapshot | null | Promise<ScanSnapshot | null>;
   /** Replaceable in tests. */
   fs?: OperationFs;
@@ -103,7 +103,8 @@ export class OperationService {
   /** Changes nothing. A refused request yields a plan that lists its blockers. */
   async plan(request: PlanRequest): Promise<OperationPlan> {
     const { context, journal } = this.deps;
-    const { policy, projectPaths, approvedRootPaths } = await this.loadAuthority();
+    const { policy, projectPaths, approvedRootPaths, projects, approvedRoots } =
+      await this.loadAuthority();
     const { kind, selectedInstanceIds, restoreOperationId, restoreItemIds, dryRunOnly } = request;
     const plan = planOperation({
       snapshot: await this.deps.getSnapshot(),
@@ -117,8 +118,11 @@ export class OperationService {
       policy,
       boundaries: await resolveLiveBoundaries({
         homeDir: context.homeDir,
+        os: context.os,
         projectPaths,
         approvedRootPaths,
+        projects,
+        approvedRoots,
       }),
     });
     this.plans.set(plan.planId, plan);
@@ -192,10 +196,19 @@ export class OperationService {
 
   private async loadAuthority() {
     const { permissions, projects, approvedRoots } = this.deps;
+    const projectRecords = projects.list();
+    const approvedRecords = approvedRoots.list();
     return {
       policy: (await permissions.load()).policy,
-      projectPaths: projects.list().map((project) => project.path),
-      approvedRootPaths: approvedRoots.list().map((root) => root.path),
+      projectPaths: projectRecords.map((project) => project.path),
+      approvedRootPaths: approvedRecords.map((root) => root.path),
+      projects: projectRecords.filter(
+        (record): record is { id: string; path: string } => typeof record.id === "string",
+      ),
+      approvedRoots: approvedRecords.filter(
+        (record): record is { path: string; realPath: string } =>
+          typeof record.realPath === "string",
+      ),
     };
   }
 

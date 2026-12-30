@@ -2,7 +2,11 @@ import { constants as fsConstants, type Stats } from "node:fs";
 import fs from "node:fs/promises";
 import type { OperationItemPlan, OperationPlan } from "../../shared/contracts/operations.js";
 import type { SupportedOs } from "../../shared/os.js";
-import { computeTreeDigest } from "../identity/tree-digest.js";
+import {
+  computeTreeDigest,
+  SCAN_DIGEST_EXCLUDED_DIR_NAMES,
+  SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+} from "../identity/tree-digest.js";
 import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
 import {
   classifyOwnership,
@@ -71,6 +75,9 @@ export interface PreflightInput {
   homeDir: string;
   projectPaths: readonly string[];
   approvedRootPaths: readonly string[];
+  /** Stored records enabling repointing detection (CR1 finding 7) and scoped ownership (finding 10). */
+  projects?: readonly { id: string; path: string }[];
+  approvedRoots?: readonly { path: string; realPath: string }[];
   archiveDir: string;
   now?: Date;
 }
@@ -91,6 +98,8 @@ interface LiveContext {
   policy: PermissionPolicy;
   homeRealPath: string;
   boundaries: BoundarySet;
+  projects: readonly { id: string; path: string }[];
+  approvedRoots: readonly { path: string; realPath: string }[];
   archiveDir: string;
   warnings: string[];
 }
@@ -115,7 +124,9 @@ export async function preflightPlan(input: PreflightInput): Promise<PreflightRes
       os: plan.os,
       policy,
       homeRealPath: await fs.realpath(input.homeDir).catch(() => input.homeDir),
-      boundaries: await resolveLiveBoundaries(input),
+      boundaries: await resolveLiveBoundaries({ ...input, os: plan.os }),
+      projects: input.projects ?? [],
+      approvedRoots: input.approvedRoots ?? [],
       archiveDir: input.archiveDir,
       warnings,
     };
@@ -223,10 +234,12 @@ async function checkExistingItem(item: OperationItemPlan, context: LiveContext):
     hasHubManagedMarker = await detectHubManagedMarker(resolvedPath);
   }
 
+  const scoped = ownershipScopeFor(lexicalPath, context);
   const classification = classifyOwnership({
     lexicalPath,
     resolvedPath,
-    scope: "global",
+    scope: scoped.scope,
+    ...(scoped.approvedRootPath === undefined ? {} : { approvedRootPath: scoped.approvedRootPath }),
     linkType,
     sourceKinds: [],
     issues: [],
@@ -280,10 +293,12 @@ async function checkRestoreItem(item: OperationItemPlan, context: LiveContext): 
 
   const parent = await locateParent(destinationPath, "invalid-destination", context);
   await assertVacant(destinationPath);
+  const scoped = ownershipScopeFor(destinationPath, context);
   const classification = classifyOwnership({
     lexicalPath: destinationPath,
     resolvedPath: parent.entryRealPath,
-    scope: "global",
+    scope: scoped.scope,
+    ...(scoped.approvedRootPath === undefined ? {} : { approvedRootPath: scoped.approvedRootPath }),
     linkType: target.linkType,
     sourceKinds: [],
     issues: [],
@@ -435,7 +450,12 @@ async function assertContent(
     context.warnings.push(`${dirPath}: content could not be verified; no digest was recorded`);
     return;
   }
-  const live = await computeTreeDigest(dirPath, { os: context.os, boundaryRealDirs });
+  const live = await computeTreeDigest(dirPath, {
+    os: context.os,
+    boundaryRealDirs,
+    excludedDirNames: SCAN_DIGEST_EXCLUDED_DIR_NAMES,
+    excludedFileNames: SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+  });
   if (!live.complete) {
     throw new Refusal(
       "content-changed",
@@ -521,6 +541,23 @@ async function lstatOrNull(entryPath: string): Promise<Stats | null> {
       entryPath,
     );
   }
+}
+
+function ownershipScopeFor(
+  lexicalPath: string,
+  context: LiveContext,
+): { scope: "global" | "project" | "custom"; approvedRootPath?: string } {
+  const project = context.projects.find((entry) => isPathInside(entry.path, lexicalPath, context.os));
+  if (project !== undefined) {
+    return { scope: "project", approvedRootPath: project.path };
+  }
+  const approved = context.approvedRoots.find((entry) =>
+    isPathInside(entry.path, lexicalPath, context.os),
+  );
+  if (approved !== undefined) {
+    return { scope: "custom", approvedRootPath: approved.path };
+  }
+  return { scope: "global" };
 }
 
 function isInsideAny(boundaries: readonly string[], target: string, os: SupportedOs): boolean {

@@ -10,6 +10,8 @@ import { CustomPlatformStore } from "../core/storage/custom-platform-store.js";
 import { ApprovedRootStore } from "../core/storage/approved-roots.js";
 import { ProjectsManager } from "../core/storage/projects.js";
 import { PromptHistoryStore } from "../core/storage/prompt-history.js";
+import { OperationJournal, OperationService } from "../core/operations/index.js";
+import { PermissionPolicyStore } from "../core/policy/permissions.js";
 import { findPackageRoot } from "../core/packaging/package-root.js";
 import type { AppContext } from "../core/storage/app-context.js";
 import { registerLocalOnlyGuard } from "./security/local-only.js";
@@ -26,6 +28,7 @@ import { registerApprovedRootRoutes } from "./routes/approved-roots.js";
 import { registerProblemRoutes } from "./routes/problems.js";
 import { registerChangeRoutes } from "./routes/changes.js";
 import { registerPromptRoutes } from "./routes/prompts.js";
+import { registerOperationRoutes } from "./routes/operations.js";
 import { ScanService } from "./scan-service.js";
 import { AutoRescanController } from "./auto-rescan.js";
 import type { ServerState } from "./state.js";
@@ -186,6 +189,15 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     });
   }
 
+  const operations = new OperationService({
+    context: opts.context,
+    journal: new OperationJournal(opts.context),
+    permissions: new PermissionPolicyStore(opts.context.permissionsFile),
+    projects,
+    approvedRoots,
+    getSnapshot: () => scans.getCurrent(),
+  });
+
   const state: ServerState = {
     context: opts.context,
     registry,
@@ -194,6 +206,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     approvedRoots,
     promptHistory,
     scans,
+    operations,
   };
 
   app.get("/api/v1/health", async () => ({
@@ -210,6 +223,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
   registerProblemRoutes(app, state);
   registerChangeRoutes(app, state);
   registerPromptRoutes(app, state);
+  registerOperationRoutes(app, state);
 
   if (opts.serveStatic === true) {
     const webRoot = path.join(findPackageRoot(import.meta.url), "dist", "web");

@@ -5,6 +5,7 @@ import type {
   BackupMappingRecord,
   JournalErrorInfo,
   JournalRecord,
+  OperationCatalogRef,
   OperationKind,
   OperationState,
   RecoveryReport,
@@ -140,6 +141,8 @@ export const operationKindSchema = enumOf<OperationKind>({
   "remove-broken-symlink": true,
   archive: true,
   restore: true,
+  "deploy-managed": true,
+  "update-managed": true,
 });
 const stateSchema = enumOf<OperationState>(ALLOWED_TRANSITIONS);
 const linkTypeSchema = enumOf<InstanceLinkType>({
@@ -165,6 +168,23 @@ const writeAuthoritySchema = enumOf<WriteAuthority>({
 });
 const timestampSchema = z.iso.datetime();
 const pathSchema = z.string().min(1);
+const treeDigestSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const markerNonceSchema = z.string().min(16).max(256);
+
+const catalogRefSchema: z.ZodType<OperationCatalogRef> = z.strictObject({
+  skillId: z.string().min(1),
+  revisionId: z.string().min(1),
+  treeDigest: treeDigestSchema,
+  installationId: z.string().min(1).nullable(),
+  writeMarker: z.boolean(),
+  previousTreeDigest: treeDigestSchema.nullable(),
+  rootId: z.string().min(1).nullable(),
+  platformId: z.string().min(1).nullable(),
+  scope: z.enum(["global", "project", "custom"]),
+  markerNonce: markerNonceSchema.nullable(),
+  previousRevisionId: z.string().min(1).nullable().optional(),
+  previousMarkerNonce: markerNonceSchema.nullable().optional(),
+});
 
 export const operationItemSchema = z.strictObject({
   itemId: z.string().min(1),
@@ -187,6 +207,9 @@ export const operationItemSchema = z.strictObject({
   affectedPlatformIds: z.array(z.string()),
   unknownExternalDependents: z.boolean(),
   warnings: z.array(z.string()),
+  // Whether a kind needs one is checked before a plan is applied, not here:
+  // records of Phase 7 have none and must stay readable.
+  catalogRef: catalogRefSchema.optional(),
 });
 
 const backupMappingSchema = z.strictObject({

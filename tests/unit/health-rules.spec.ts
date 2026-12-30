@@ -299,4 +299,84 @@ describe("Phase 4 health rules", () => {
     expect(result.instances[0]?.issues).toEqual([]);
     expect(result.roots[0]?.issues).toEqual([]);
   });
+
+  describe("package content digests", () => {
+    const DIGEST_A = "a".repeat(64);
+    const DIGEST_B = "b".repeat(64);
+    type Content = Pick<SkillInstanceDto, "treeDigest" | "contentComplete">;
+    const verified = (treeDigest: string): Content => ({ treeDigest, contentComplete: true });
+    const INCOMPLETE: Content = { treeDigest: null, contentComplete: false };
+
+    /** Installs one copy per content record, all sharing one variant and SKILL.md. */
+    function evaluateCopies(copies: Content[], onVariant: Content = {}) {
+      const instances = copies.map((content, index) =>
+        instance(`i${index}`, "v1", `/home/.agents/skills/copy-${index}/my-skill`, "root-a", {
+          ...content,
+        }),
+      );
+      const result = evaluateHealth({
+        os: "linux",
+        approvedRealDirs: ["/home"],
+        roots: [root("root-a", "/home/.agents/skills", ["agent-a"])],
+        platforms: [],
+        groups: [
+          {
+            id: "g1",
+            normalizedName: "my skill",
+            displayName: "My Skill",
+            variantIds: ["v1"],
+            instanceCount: copies.length,
+            platformIds: ["agent-a"],
+          },
+        ],
+        variants: [
+          {
+            ...variant(
+              "v1",
+              "g1",
+              "My Skill",
+              "hash-a",
+              instances.map((item) => item.id),
+            ),
+            ...onVariant,
+          },
+        ],
+        instances,
+        observations: [],
+      });
+      return result.instances.map((item) => item.issues);
+    }
+
+    const ruleIds = (issues: SkillIssue[][]) =>
+      issues.map((list) => list.map((issue) => issue.ruleId));
+
+    it("reports H006, not H005, for one SKILL.md with different equal-size scripts", () => {
+      const issues = evaluateCopies([verified(DIGEST_A), verified(DIGEST_B)]);
+      expect(ruleIds(issues)).toEqual([["H006"], ["H006"]]);
+      expect(issues[0]?.[0]?.message).toContain("2 differing package content digests");
+    });
+
+    it("reports H005 only among copies sharing a verified digest", () => {
+      expect(ruleIds(evaluateCopies([verified(DIGEST_A), verified(DIGEST_A)]))).toEqual([
+        ["H005"],
+        ["H005"],
+      ]);
+      expect(
+        ruleIds(evaluateCopies([verified(DIGEST_A), verified(DIGEST_A), verified(DIGEST_B)])),
+      ).toEqual([["H005", "H006"], ["H005", "H006"], ["H006"]]);
+      expect(ruleIds(evaluateCopies([verified(DIGEST_A), verified(DIGEST_A), INCOMPLETE]))).toEqual(
+        [["H005"], ["H005"], []],
+      );
+    });
+
+    it("never reports H005 for copies whose content is incomplete", () => {
+      expect(ruleIds(evaluateCopies([INCOMPLETE, INCOMPLETE]))).toEqual([[], []]);
+      expect(ruleIds(evaluateCopies([verified(DIGEST_A), INCOMPLETE]))).toEqual([[], []]);
+      expect(ruleIds(evaluateCopies([{}, {}], INCOMPLETE))).toEqual([[], []]);
+    });
+
+    it("keeps fingerprint-based H005 when no digest was ever recorded", () => {
+      expect(ruleIds(evaluateCopies([{}, {}]))).toEqual([["H005"], ["H005"]]);
+    });
+  });
 });

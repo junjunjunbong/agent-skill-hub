@@ -1,0 +1,247 @@
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import fs from "node:fs/promises";
+import path from "node:path";
+import type {
+  SkillInstanceDto,
+  SkillVariantDto,
+  TreeDigestManifestEntry,
+  TreeDigestResult,
+} from "../../shared/contracts/skills.js";
+import { toSupportedOs, type SupportedOs } from "../../shared/os.js";
+import { sha256Hex } from "../ids.js";
+import { isPathInside } from "../paths.js";
+
+/** Safety cap only: real packages are shallow, and hitting it yields no digest. */
+export const DEFAULT_MAX_DIGEST_DEPTH = 64;
+
+export interface ComputeTreeDigestOptions {
+  /**
+   * Directory names the caller declares to be outside the package. Nothing is
+   * excluded by default, not even `.git` or `node_modules`, so a content
+   * change can never be missed silently. An excluded directory leaves
+   * `complete` untouched: the digest then speaks for the narrowed package and
+   * is only comparable with digests computed under the same exclusions.
+   */
+  excludedDirNames?: ReadonlySet<string>;
+  /** Regular-file cap (default unlimited); exceeding it makes the result incomplete. */
+  maxEntries?: number;
+  /** Directory depth cap below the skill root; exceeding it makes the result incomplete. */
+  maxDepth?: number;
+  /** Decides executable and path semantics; defaults to the running platform. */
+  os?: SupportedOs;
+  /**
+   * Realpath'd directories the package must live inside. When supplied, a
+   * package resolving outside all of them is refused before anything is read.
+   */
+  boundaryRealDirs?: readonly string[];
+}
+
+export type TreeDigestComparison = "equal" | "different" | "unknown";
+
+// A path swapped for a symlink or FIFO after listing must neither be followed
+// nor block the open. Windows defines neither flag.
+const READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+
+function byCodeUnit(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/**
+ * Canonical manifest text behind the digest: entries sorted by path, keys in a
+ * fixed order. Timestamps, absolute paths and ownership are deliberately absent
+ * so identical packages serialize identically on every machine.
+ */
+export function serializeTreeDigestManifest(entries: readonly TreeDigestManifestEntry[]): string {
+  return JSON.stringify({
+    formatVersion: 1,
+    algorithm: "sha256",
+    entries: [...entries]
+      .sort((left, right) => byCodeUnit(left.path, right.path))
+      .map(({ path: entryPath, type, sizeBytes, digest, executable }) => ({
+        path: entryPath,
+        type,
+        sizeBytes,
+        digest,
+        executable,
+      })),
+  });
+}
+
+async function hashRegularFile(
+  absolutePath: string,
+  relPath: string,
+  os: SupportedOs,
+): Promise<{ entry: TreeDigestManifestEntry } | { reason: string }> {
+  let handle: fs.FileHandle | undefined;
+  try {
+    handle = await fs.open(absolutePath, READ_FLAGS);
+    const before = await handle.stat();
+    if (!before.isFile()) {
+      return { reason: `special-file:${relPath}` };
+    }
+    const hash = createHash("sha256");
+    let sizeBytes = 0;
+    for await (const chunk of handle.createReadStream({ autoClose: false })) {
+      const bytes = chunk as Buffer;
+      hash.update(bytes);
+      sizeBytes += bytes.length;
+    }
+    const after = await handle.stat();
+    if (
+      sizeBytes !== after.size ||
+      before.size !== after.size ||
+      before.mtimeMs !== after.mtimeMs
+    ) {
+      // A torn read describes no state the file was ever in.
+      return { reason: `changed-during-read:${relPath}` };
+    }
+    return {
+      entry: {
+        path: relPath,
+        type: "file",
+        sizeBytes,
+        digest: hash.digest("hex"),
+        executable: os !== "win32" && (before.mode & 0o111) !== 0,
+      },
+    };
+  } catch {
+    return { reason: `unreadable-file:${relPath}` };
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Computes the canonical content digest of one skill package by hashing the
+ * raw bytes of every regular file. Unlike the scanner's fast `manifestHash`,
+ * the result is fit for verification: anything that could not be covered
+ * (symlinks, special files, unreadable paths, caps) is named in
+ * `incompleteReasons` and withholds the digest instead of weakening it.
+ *
+ * The skill directory itself may be a symlink; links inside it are never
+ * followed. Empty directories carry no content and are not represented.
+ * Never throws for filesystem states.
+ */
+export async function computeTreeDigest(
+  skillDirLexical: string,
+  opts: ComputeTreeDigestOptions = {},
+): Promise<TreeDigestResult> {
+  const os = opts.os ?? toSupportedOs(process.platform);
+  const maxEntries = opts.maxEntries ?? Number.POSITIVE_INFINITY;
+  const maxDepth = opts.maxDepth ?? DEFAULT_MAX_DIGEST_DEPTH;
+
+  const entries: TreeDigestManifestEntry[] = [];
+  const incompleteReasons: string[] = [];
+  let capped = false;
+
+  const finish = (): TreeDigestResult => {
+    entries.sort((left, right) => byCodeUnit(left.path, right.path));
+    const complete = incompleteReasons.length === 0;
+    return {
+      formatVersion: 1,
+      algorithm: "sha256",
+      digest: complete ? sha256Hex(serializeTreeDigestManifest(entries)) : null,
+      entries,
+      complete,
+      incompleteReasons,
+    };
+  };
+
+  // Walking the resolved root keeps the directory that passed the boundary
+  // check the one that is read, even if a root symlink is swapped meanwhile.
+  let rootReal: string;
+  try {
+    rootReal = await fs.realpath(skillDirLexical);
+  } catch {
+    incompleteReasons.push("unreadable-dir:.");
+    return finish();
+  }
+  if (
+    opts.boundaryRealDirs !== undefined &&
+    !opts.boundaryRealDirs.some((boundary) => isPathInside(boundary, rootReal, os))
+  ) {
+    incompleteReasons.push("outside-boundary");
+    return finish();
+  }
+
+  const visit = async (dirAbsolute: string, dirRel: string, depth: number): Promise<void> => {
+    let dirents;
+    try {
+      dirents = await fs.readdir(dirAbsolute, { withFileTypes: true });
+    } catch {
+      incompleteReasons.push(`unreadable-dir:${dirRel || "."}`);
+      return;
+    }
+    dirents.sort((left, right) => byCodeUnit(left.name, right.name));
+
+    for (const dirent of dirents) {
+      if (capped) {
+        return;
+      }
+      const childAbsolute = path.join(dirAbsolute, dirent.name);
+      const rel = dirRel === "" ? dirent.name : `${dirRel}/${dirent.name}`;
+
+      if (dirent.isSymbolicLink()) {
+        incompleteReasons.push(`internal-symlink:${rel}`);
+      } else if (dirent.isDirectory()) {
+        if (opts.excludedDirNames?.has(dirent.name)) {
+          continue;
+        }
+        if (depth + 1 > maxDepth) {
+          incompleteReasons.push(`max-depth-exceeded:${rel}`);
+          continue;
+        }
+        await visit(childAbsolute, rel, depth + 1);
+      } else if (!dirent.isFile()) {
+        incompleteReasons.push(`special-file:${rel}`);
+      } else if (entries.length >= maxEntries) {
+        incompleteReasons.push(`max-entries-exceeded:${maxEntries}`);
+        capped = true;
+      } else {
+        const hashed = await hashRegularFile(childAbsolute, rel, os);
+        if ("entry" in hashed) {
+          entries.push(hashed.entry);
+        } else {
+          incompleteReasons.push(hashed.reason);
+        }
+      }
+    }
+  };
+
+  await visit(rootReal, "", 0);
+  return finish();
+}
+
+/** Compares two digests; anything missing or incomplete is "unknown", never "equal". */
+export function compareTreeDigests(
+  a: Pick<TreeDigestResult, "digest" | "complete"> | null | undefined,
+  b: Pick<TreeDigestResult, "digest" | "complete"> | null | undefined,
+): TreeDigestComparison {
+  if (!a?.complete || !b?.complete || !a.digest || !b.digest) {
+    return "unknown";
+  }
+  return a.digest === b.digest ? "equal" : "different";
+}
+
+/**
+ * Package digest recorded for one instance in a snapshot, preferring the
+ * instance's own record over its variant's: members of one variant share only
+ * the fast fingerprint and may still differ in content.
+ *
+ * Returns the verified digest, `null` when the content is explicitly
+ * unverified, or `undefined` when no digest was ever recorded (v0.3.0
+ * snapshots and fast scans).
+ */
+export function recordedTreeDigest(
+  variant: Pick<SkillVariantDto, "treeDigest" | "contentComplete"> | undefined,
+  instance: Pick<SkillInstanceDto, "treeDigest" | "contentComplete"> | undefined,
+): string | null | undefined {
+  if (instance?.contentComplete === false) {
+    return null;
+  }
+  if (instance?.treeDigest !== undefined) {
+    return instance.treeDigest;
+  }
+  return variant?.contentComplete === false ? null : variant?.treeDigest;
+}

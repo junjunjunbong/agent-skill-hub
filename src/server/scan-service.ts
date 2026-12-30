@@ -1,3 +1,4 @@
+import type { CatalogService } from "../core/catalog/service.js";
 import type { PlatformRegistry } from "../core/platform-registry/registry.js";
 import { runScan } from "../core/scanner/scan.js";
 import { SkillMdCache } from "../core/scanner/skill-md-cache.js";
@@ -40,6 +41,8 @@ export class ScanService {
       projects: ProjectsManager;
       approvedRoots: ApprovedRootStore;
       snapshots: SnapshotStore;
+      /** When supplied, it alone decides what a scan reports as hub-managed. */
+      catalog?: CatalogService;
     },
   ) {}
 
@@ -73,6 +76,7 @@ export class ScanService {
       try {
         await this.deps.projects.refresh();
         await this.deps.approvedRoots.refresh();
+        const { catalog } = this.deps;
         const cache = await SkillMdCache.load(this.deps.context.skillMdCacheFile);
         const snapshot = await runScan({
           context: this.deps.context,
@@ -80,6 +84,12 @@ export class ScanService {
           projects: this.deps.projects.list(),
           approvedRoots: this.deps.approvedRoots.list(),
           cache,
+          ...(catalog === undefined
+            ? {}
+            : {
+                lookupHubManagedVerified: async (realPath) =>
+                  (await catalog.lookupInstallationByRealPath(realPath)) !== null,
+              }),
         });
         await this.deps.snapshots.save(snapshot);
         await cache.save();

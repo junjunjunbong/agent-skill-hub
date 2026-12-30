@@ -1,3 +1,4 @@
+import type { CatalogService } from "../core/catalog/service.js";
 import type { OperationService } from "../core/operations/service.js";
 import type { PlatformRegistry } from "../core/platform-registry/registry.js";
 import type { PermissionPolicyStore } from "../core/policy/permissions.js";
@@ -20,4 +21,6 @@ export interface ServerState {
   operations?: OperationService;
   /** Optional for the same reason; the permission routes then answer 503. */
   permissions?: PermissionPolicyStore;
+  /** Optional for the same reason; the catalog routes then answer 503. */
+  catalog?: CatalogService;
 }

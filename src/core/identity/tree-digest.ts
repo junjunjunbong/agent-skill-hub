@@ -58,6 +58,8 @@ export interface ComputeTreeDigestOptions {
    * is only comparable with digests computed under the same exclusions.
    */
   excludedDirNames?: ReadonlySet<string>;
+  /** Like `excludedDirNames`, for lower-case names that exclude every spelling. */
+  excludedDirNamesAnyCase?: ReadonlySet<string>;
   /** Regular-file names outside the package, under the same terms as `excludedDirNames`. */
   excludedFileNames?: ReadonlySet<string>;
   /** Regular-file names excluded only at depth 0 (the skill root), never in subdirectories. */
@@ -259,7 +261,10 @@ export async function computeTreeDigest(
       if (dirent.isSymbolicLink()) {
         incompleteReasons.push(`internal-symlink:${rel}`);
       } else if (dirent.isDirectory()) {
-        if (opts.excludedDirNames?.has(dirent.name)) {
+        if (
+          opts.excludedDirNames?.has(dirent.name) ||
+          opts.excludedDirNamesAnyCase?.has(dirent.name.toLowerCase())
+        ) {
           continue;
         }
         if (depth + 1 > maxDepth) {

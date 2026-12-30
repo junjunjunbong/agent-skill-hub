@@ -82,7 +82,8 @@ const quarantineBodySchema = z.strictObject({
   confirm: z.literal(true),
 });
 
-const emptyBodySchema = z.strictObject({}).optional();
+/** Recovery can put the previous version of an interrupted update back. */
+const recoverBodySchema = z.strictObject({ confirm: z.literal(true) });
 
 export interface OperationPlanResponse {
   plan: OperationPlan;
@@ -168,7 +169,8 @@ async function sendOperationError(reply: FastifyReply, error: unknown): Promise<
  * CSRF guards like every other route. Clients name targets only by id, plus, to
  * install a catalog revision, a checked path below a root named by id: a plan is
  * made from server-side state, and applying it takes its exact digest plus
- * an explicit confirmation. Rolling back takes the same confirmation.
+ * an explicit confirmation. Rolling back and recovering take the same
+ * confirmation.
  */
 export function registerOperationRoutes(
   app: FastifyInstance,
@@ -266,7 +268,7 @@ export function registerOperationRoutes(
 
   app.post("/api/v1/operations/recover", (request, reply) =>
     withOperations(reply, async (operations) => {
-      if ((await parseBody(emptyBodySchema, request.body, reply)) !== null) {
+      if ((await parseBody(recoverBodySchema, request.body, reply)) !== null) {
         await reply.send((await operations.recover()) satisfies RecoveryResult);
       }
     }),

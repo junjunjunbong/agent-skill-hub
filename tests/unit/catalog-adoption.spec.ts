@@ -53,6 +53,8 @@ const HOST_OS = toSupportedOs(process.platform);
 const NOW = "2026-12-30T00:00:00.000Z";
 const LATER = "2026-12-31T00:00:00.000Z";
 const TREE = "a".repeat(64);
+/** What a new catalog has recorded: one step per schema version. */
+const CREATED = ["catalog_initialized", "catalog_migrated"];
 const MARKER_BODY = JSON.stringify({ shipped: "by a download" });
 
 const homes: TmpHome[] = [];
@@ -246,6 +248,7 @@ describe("CatalogStore", () => {
     scope: "global",
     deployMode: "copy",
     markerNonce: null,
+    lastMarkerStatus: null,
     driftState: "current",
     lastVerifiedAt: null,
     createdAt: NOW,
@@ -330,7 +333,7 @@ describe("CatalogStore", () => {
     });
     store.retireSkill("skill-1", "2027-01-01T00:00:00.000Z");
     expect(store.getSkill("skill-1")?.updatedAt).toBe(LATER);
-    expect(eventTypes(store)).toEqual(["catalog_initialized", "skill_retired"]);
+    expect(eventTypes(store)).toEqual([...CREATED, "skill_retired"]);
     expect(store.listRevisionsForSkill("skill-1")).toHaveLength(1);
     expect(store.listInstallations()).toHaveLength(1);
     expect(store.listSkills().map((skill) => skill.skillId)).toEqual(["skill-2"]);
@@ -419,6 +422,22 @@ describe("CatalogStore", () => {
 
     store.updateInstallationDrift("inst-1", "missing", LATER, LATER);
     expect(store.getInstallation("inst-1")?.driftState).toBe("missing");
+    // The plain drift update leaves the marker status alone, and so does a new
+    // revision unless it names one.
+    const check = { driftState: "drifted", lastVerifiedAt: NOW, updatedAt: NOW } as const;
+    store.updateInstallationCheck("inst-1", { ...check, lastMarkerStatus: "mismatch" });
+    expect(store.getInstallation("inst-1")).toMatchObject({
+      ...check,
+      lastMarkerStatus: "mismatch",
+    });
+    store.updateInstallationDrift("inst-1", "missing", LATER, LATER);
+    store.updateInstallationRevision("inst-1", update);
+    expect(store.getInstallation("inst-1")?.lastMarkerStatus).toBe("mismatch");
+    store.updateInstallationRevision("inst-1", { ...update, lastMarkerStatus: null });
+    expect(store.getInstallation("inst-1")?.lastMarkerStatus).toBeNull();
+    expect(() =>
+      store.updateInstallationCheck("nope", { ...check, lastMarkerStatus: null }),
+    ).toThrow(coded("installation-not-found"));
     expect(() => store.updateInstallationDrift("nope", "current", NOW, NOW)).toThrow(
       coded("installation-not-found"),
     );
@@ -479,7 +498,7 @@ describe("CatalogStore", () => {
       lifecycleState: "active",
     });
     expect(store.getRevision("rev-1")).toBeNull();
-    expect(eventTypes(store)).toEqual(["catalog_initialized"]);
+    expect(eventTypes(store)).toEqual(CREATED);
     // An error of the callback itself must not run it a second time.
     let runs = 0;
     expect(() =>
@@ -783,11 +802,7 @@ describe("importDirectoryToCatalog", () => {
     expect(store.getSkill(result.skill.skillId)).toEqual(result.skill);
     expect(store.getRevision(result.revision.revisionId)).toEqual(result.revision);
     expect(db.getHealthCounts()).toMatchObject({ skillCount: 1, objectCount: 2 });
-    expect(eventTypes(store)).toEqual([
-      "catalog_initialized",
-      "skill_created",
-      "revision_imported",
-    ]);
+    expect(eventTypes(store)).toEqual([...CREATED, "skill_created", "revision_imported"]);
     const events = JSON.stringify(store.listEvents());
     expect(events).not.toContain("test fixture skill");
     expect(events).not.toContain(homeDir);
@@ -873,7 +888,7 @@ describe("importDirectoryToCatalog", () => {
       expect(await stagingEntries()).toEqual([]);
       expect(db.getHealthCounts()).toMatchObject({ skillCount: 0, revisionCount: 0 });
       expect(db.getHealthCounts().objectCount).toBe(0);
-      expect(eventTypes(store)).toEqual(["catalog_initialized"]);
+      expect(eventTypes(store)).toEqual(CREATED);
     };
     // While staging, while storing, before the commit and inside it.
     await expect(run(dir, { maxEntries: 1 })).rejects.toThrow(coded("max-entries-exceeded"));
@@ -1576,7 +1591,7 @@ describe("CatalogService.adoptInPlace", () => {
       serviceError("installation-exists"),
     );
     expect(await withStore((store) => eventTypes(store))).toEqual([
-      "catalog_initialized",
+      ...CREATED,
       "skill_created",
       "revision_imported",
       "installation_managed",
@@ -1770,6 +1785,82 @@ describe("CatalogService.verifyInstallations", () => {
     }
     await fs.writeFile(marker, MARKER_BODY);
     expect(await fakes()).toEqual([["marker-mismatch"], 1]);
+  });
+
+  it("records a fake marker once, until it has been genuine or gone in between", async () => {
+    const world = new World();
+    const dir = await makeSkill();
+    const { installation } = await world.adopt(dir, { writeMarker: true });
+    const marker = path.join(dir, HUB_MANAGED_MARKER);
+    const genuine = await fs.readFile(marker, "utf8");
+    const verify = async (over: Partial<CatalogServiceDeps> = {}) => {
+      const { results } = await world.service(over).verifyInstallations();
+      return withStore((store) => ({
+        found: results[0]!.markerStatus,
+        stored: store.getInstallation(installation.installationId)!.lastMarkerStatus,
+        events: eventTypes(store).filter((type) => type === "fake_marker_detected").length,
+      }));
+    };
+    expect(installation.lastMarkerStatus).toBeNull();
+    expect(await verify()).toEqual({ found: "verified", stored: "verified", events: 0 });
+
+    const mismatch = { found: "mismatch", stored: "mismatch" };
+    await fs.writeFile(marker, MARKER_BODY);
+    expect(await verify()).toEqual({ ...mismatch, events: 1 });
+    await fs.writeFile(marker, `${MARKER_BODY} `);
+    expect(await verify()).toEqual({ ...mismatch, events: 1 });
+
+    await fs.writeFile(marker, genuine);
+    expect(await verify()).toEqual({ found: "verified", stored: "verified", events: 1 });
+    await fs.writeFile(marker, MARKER_BODY);
+    expect(await verify()).toEqual({ ...mismatch, events: 2 });
+    await fs.rm(marker);
+    expect(await verify()).toEqual({ found: "missing", stored: "missing", events: 2 });
+    await fs.writeFile(marker, MARKER_BODY);
+    expect(await verify()).toEqual({ ...mismatch, events: 3 });
+  });
+
+  it("keeps what it knew of a marker that it could not look at", async () => {
+    const world = new World();
+    const outside = await newHome();
+    const dir = await addSkill(outside, "skills", "outside");
+    const root = await world.approvedRoots.add(outside);
+    const { grant } = await world.grant(outside, "install-managed", "read-content");
+    const { id } = await world.observe(dir);
+    await world.service().adoptInPlace({ instanceId: id, confirm: true });
+    const marker = path.join(dir, HUB_MANAGED_MARKER);
+    await fs.writeFile(marker, MARKER_BODY);
+    const verify = async () => {
+      const { results } = await world.service().verifyInstallations();
+      return withStore((store) => [
+        results[0]!.reasons.join(),
+        store.listInstallations()[0]!.lastMarkerStatus,
+        eventTypes(store).filter((type) => type === "fake_marker_detected").length,
+      ]);
+    };
+    expect(await verify()).toEqual(["marker-mismatch", "mismatch", 1]);
+    if (CAN_DENY_READS) {
+      await fs.chmod(marker, 0o000);
+      expect(await verify()).toEqual(["marker-unreadable", "mismatch", 1]);
+      await fs.chmod(marker, 0o644);
+      await fs.chmod(path.dirname(dir), 0o000);
+      expect(await verify()).toEqual(["path-unreadable:EACCES", "mismatch", 1]);
+      await fs.chmod(path.dirname(dir), 0o755);
+    }
+    await world.permissions.revoke(grant.id);
+    expect(await verify()).toEqual(["read-not-permitted", "mismatch", 1]);
+    await world.approvedRoots.remove(root.id);
+    expect(await verify()).toEqual(["outside-boundary", "mismatch", 1]);
+    await world.approvedRoots.add(outside);
+    await world.grant(outside, "read-content");
+    // The same fake marker as before, so there is nothing new to report.
+    expect(await verify()).toEqual(["marker-mismatch", "mismatch", 1]);
+
+    // Without a directory there is no marker, which does not have to be assumed.
+    await fs.rename(dir, `${dir}-moved`);
+    expect(await verify()).toEqual(["path-missing", "not-expected", 1]);
+    await fs.rename(`${dir}-moved`, dir);
+    expect(await verify()).toEqual(["marker-mismatch", "mismatch", 2]);
   });
 
   it("does not read what is no longer approved", async () => {

@@ -5,26 +5,60 @@ import {
   CATALOG_EXCLUDED_DIR_NAMES,
   CATALOG_EXCLUDED_FILE_NAMES,
   CATALOG_EXCLUDED_ROOT_FILE_NAMES,
+  CATALOG_RUNTIME_DIR_NAMES,
   type CatalogInstallationCheckDto,
   type CatalogVerifyResult,
   type ManagedInstallationDto,
 } from "../../shared/contracts/catalog.js";
 import type { SupportedOs } from "../../shared/os.js";
-import { computeTreeDigest } from "../identity/tree-digest.js";
 import { isPathInside, normalizePathForId } from "../paths.js";
+import { loadExpectedContent, verifyDirectoryMatchesManifest } from "./adopt.js";
 import { readHubManagedMarker, verifyMarkerAgainstAuthority } from "./marker.js";
+import { findDirectoriesNamed, type ObjectStore } from "./object-store.js";
 import { CatalogStoreError, type CatalogStore } from "./store.js";
 
 /**
- * What the catalog leaves out of a digest. A digest is only comparable with
- * one computed under the same exclusions, so import, extraction and drift
- * checks all have to pass exactly these.
+ * What the catalog leaves out of the digest of a package, for storing one and
+ * for checking a copy that nobody can have used yet.
  */
 export const CATALOG_DIGEST_EXCLUSIONS = {
   excludedDirNames: CATALOG_EXCLUDED_DIR_NAMES,
   excludedFileNames: CATALOG_EXCLUDED_FILE_NAMES,
   excludedRootFileNames: CATALOG_EXCLUDED_ROOT_FILE_NAMES,
 } as const;
+
+const EXCLUDED_AND_RUNTIME_DIR_NAMES: ReadonlySet<string> = new Set([
+  ...CATALOG_EXCLUDED_DIR_NAMES,
+  ...CATALOG_RUNTIME_DIR_NAMES,
+]);
+
+/**
+ * What is left out when an installed copy is compared with its revision: also
+ * the environments that a skill creates when it is used. The digests stay
+ * comparable because import refuses these directories, so that no revision has
+ * one. `.git` is refused as well but not left out here: a repository that
+ * appears in a managed copy is a change.
+ */
+export const CATALOG_VERIFICATION_DIGEST_EXCLUSIONS = {
+  ...CATALOG_DIGEST_EXCLUSIONS,
+  excludedDirNames: EXCLUDED_AND_RUNTIME_DIR_NAMES,
+  // Import refuses every spelling, so none of them can be content.
+  excludedDirNamesAnyCase: CATALOG_RUNTIME_DIR_NAMES,
+} as const;
+
+/** Whether import refuses such a directory although an installed copy may have it. */
+export function isRuntimeDirName(name: string): boolean {
+  return CATALOG_RUNTIME_DIR_NAMES.has(name.toLowerCase());
+}
+
+/**
+ * Posix relative paths, sorted, of the directories that only
+ * `CATALOG_VERIFICATION_DIGEST_EXCLUSIONS` leaves out. A link of that name is
+ * none of them: like every link, it leaves the content unverified.
+ */
+export function findRuntimeDirs(rootDir: string): Promise<string[]> {
+  return findDirectoriesNamed(rootDir, isRuntimeDirName);
+}
 
 /** Reason codes besides the `incompleteReasons` of an unfinished digest. */
 export const DRIFT_REASON = {
@@ -51,13 +85,22 @@ export interface InspectInstallationOptions {
   boundaryRealDirs?: readonly string[];
   /** Whether policy still allows reading this real path; everything by default. */
   canRead?: (realPath: string) => boolean;
+  /**
+   * Has the manifests of the installed revisions, which Windows needs to accept
+   * a copy without its executable bits. Without it only an identical digest is
+   * accepted there.
+   */
+  objectStore?: Pick<ObjectStore, "readManifest">;
   now?: () => Date;
 }
 
-type Finding = Pick<
+interface Finding extends Pick<
   CatalogInstallationCheckDto,
-  "driftState" | "observedTreeDigest" | "markerStatus" | "reasons"
->;
+  "driftState" | "observedTreeDigest" | "markerStatus" | "runtimeDirsPresent" | "reasons"
+> {
+  /** False when `markerStatus` is only what has to be assumed without looking. */
+  markerInspected: boolean;
+}
 
 /**
  * Compares one managed installation with its record. Read-only, and never
@@ -66,14 +109,22 @@ type Finding = Pick<
  * Only `current` means the content was read completely and matches. What could
  * not be read is `unverified`, which claims neither a match nor a change. The
  * marker never influences `driftState`: it is a diagnostic beside it, and it
- * is not looked at when the directory is not the one on record.
+ * is not looked at when the directory is not the one on record. Nor do the
+ * `runtimeDirsPresent`, which are named because they were not compared.
  */
 export async function inspectManagedInstallation(
   inst: ManagedInstallationDto,
   opts: InspectInstallationOptions,
 ): Promise<CatalogInstallationCheckDto> {
-  const finding = await findDrift(inst, opts);
-  return {
+  return (await inspect(inst, opts)).check;
+}
+
+async function inspect(
+  inst: ManagedInstallationDto,
+  opts: InspectInstallationOptions,
+): Promise<{ check: CatalogInstallationCheckDto; markerInspected: boolean }> {
+  const { markerInspected, ...finding } = await findDrift(inst, opts);
+  const check = {
     installationId: inst.installationId,
     skillId: inst.skillId,
     lexicalPath: inst.lexicalPath,
@@ -81,6 +132,7 @@ export async function inspectManagedInstallation(
     ...finding,
     checkedAt: (opts.now?.() ?? new Date()).toISOString(),
   };
+  return { check, markerInspected };
 }
 
 async function findDrift(
@@ -95,6 +147,8 @@ async function findDrift(
     driftState,
     observedTreeDigest: null,
     markerStatus: unseenMarker,
+    // Where there is no directory, there verifiably is no marker either.
+    markerInspected: driftState === "missing",
     reasons: [reason],
   });
   const withoutPath = (error: unknown): Finding => {
@@ -127,33 +181,40 @@ async function findDrift(
   }
 
   const marker = await readHubManagedMarker(inst.lexicalPath);
-  const verification =
-    marker.status === "invalid" && marker.reason === "unreadable"
-      ? // A permission problem is no evidence of a fake marker.
-        { markerStatus: unseenMarker, reason: DRIFT_REASON.markerUnreadable }
-      : verifyMarkerAgainstAuthority(marker, inst);
-  const { markerStatus } = verification;
+  const markerInspected = !(marker.status === "invalid" && marker.reason === "unreadable");
+  const verification = markerInspected
+    ? verifyMarkerAgainstAuthority(marker, inst)
+    : // A permission problem is no evidence of a fake marker.
+      { markerStatus: unseenMarker, reason: DRIFT_REASON.markerUnreadable };
   const markerReasons = verification.reason === null ? [] : [verification.reason];
 
-  const live = await computeTreeDigest(inst.lexicalPath, {
-    ...CATALOG_DIGEST_EXCLUSIONS,
-    os,
-    ...(opts.boundaryRealDirs === undefined ? {} : { boundaryRealDirs: opts.boundaryRealDirs }),
-  });
-  if (!live.complete || live.digest === null) {
+  const { matches, live } = await verifyDirectoryMatchesManifest(
+    inst.lexicalPath,
+    await loadExpectedContent(inst.installedTreeDigest, os, opts.objectStore),
+    {
+      os,
+      exclusions: CATALOG_VERIFICATION_DIGEST_EXCLUSIONS,
+      ...(opts.boundaryRealDirs === undefined ? {} : { boundaryRealDirs: opts.boundaryRealDirs }),
+    },
+  );
+  const runtimeDirsPresent = await findRuntimeDirs(inst.lexicalPath);
+  const found = {
+    observedTreeDigest: live.digest,
+    markerStatus: verification.markerStatus,
+    markerInspected,
+    ...(runtimeDirsPresent.length === 0 ? {} : { runtimeDirsPresent }),
+  };
+  if (!live.complete) {
     return {
+      ...found,
       driftState: "unverified",
-      observedTreeDigest: null,
-      markerStatus,
       reasons: [...live.incompleteReasons, ...markerReasons],
     };
   }
-  const isCurrent = live.digest === inst.installedTreeDigest;
   return {
-    driftState: isCurrent ? "current" : "drifted",
-    observedTreeDigest: live.digest,
-    markerStatus,
-    reasons: [...(isCurrent ? [] : [DRIFT_REASON.treeDigestMismatch]), ...markerReasons],
+    ...found,
+    driftState: matches ? "current" : "drifted",
+    reasons: [...(matches ? [] : [DRIFT_REASON.treeDigestMismatch]), ...markerReasons],
   };
 }
 
@@ -166,9 +227,9 @@ export interface VerifyInstallationsOptions extends InspectInstallationOptions {
  * Checks installations against the filesystem and records the outcome.
  *
  * `drift_detected` is recorded when an installation enters a state other than
- * `current`, not again while it stays there. `fake_marker_detected` is recorded
- * by every check that finds a marker contradicting the record, because marker
- * findings are not stored and so cannot be compared with the previous ones.
+ * `current`, not again while it stays there. Likewise `fake_marker_detected` is
+ * recorded when a marker starts to contradict the record. A check that could not
+ * look at the marker neither ends nor starts that.
  */
 export async function verifyInstallations(
   store: CatalogStore,
@@ -190,8 +251,8 @@ export async function verifyInstallations(
 
   const results: CatalogInstallationCheckDto[] = [];
   for (const inst of installations) {
-    const check = await inspectManagedInstallation(inst, opts);
-    recordCheck(store, inst, check);
+    const { check, markerInspected } = await inspect(inst, opts);
+    recordCheck(store, inst, check, markerInspected);
     results.push(check);
   }
   return { checkedAt: (opts.now?.() ?? new Date()).toISOString(), results };
@@ -201,21 +262,23 @@ function recordCheck(
   store: CatalogStore,
   inst: ManagedInstallationDto,
   check: CatalogInstallationCheckDto,
+  markerInspected: boolean,
 ): void {
   const { driftState, previousState, markerStatus, checkedAt } = check;
   const changed = driftState !== previousState;
+  const previousMarkerStatus = inst.lastMarkerStatus ?? null;
   const event = {
     skillId: inst.skillId,
     revisionId: inst.installedRevisionId,
     now: checkedAt,
   };
   store.transaction(() => {
-    store.updateInstallationDrift(
-      inst.installationId,
+    store.updateInstallationCheck(inst.installationId, {
       driftState,
-      checkedAt,
-      changed ? checkedAt : inst.updatedAt,
-    );
+      lastMarkerStatus: markerInspected ? markerStatus : previousMarkerStatus,
+      lastVerifiedAt: checkedAt,
+      updatedAt: changed ? checkedAt : inst.updatedAt,
+    });
     if (changed && driftState !== "current") {
       store.recordEvent({
         ...event,
@@ -232,7 +295,7 @@ function recordCheck(
         },
       });
     }
-    if (markerStatus === "mismatch") {
+    if (markerStatus === "mismatch" && previousMarkerStatus !== "mismatch") {
       store.recordEvent({
         ...event,
         eventType: "fake_marker_detected",

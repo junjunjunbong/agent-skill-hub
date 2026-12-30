@@ -1,7 +1,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
+import path from "node:path";
 import type {
+  CatalogAcceptCurrentRequest,
+  CatalogAcceptCurrentResult,
+  CatalogForgetInstallationResult,
   CatalogFsckReportDto,
   CatalogHealthDto,
   CatalogImportRequest,
@@ -18,7 +22,6 @@ import type { OperationPermission } from "../../shared/contracts/operations.js";
 import type { ScanSnapshot } from "../../shared/contracts/scans.js";
 import type { SkillInstanceDto } from "../../shared/contracts/skills.js";
 import type { SupportedOs } from "../../shared/os.js";
-import { computeTreeDigest } from "../identity/tree-digest.js";
 import { normalizePathForId } from "../paths.js";
 import {
   classifyOwnership,
@@ -26,6 +29,7 @@ import {
   findDeepestApprovedRoot,
   isProtectedOwnership,
   type OwnershipClassification,
+  type OwnershipInput,
 } from "../policy/ownership.js";
 import {
   hasPermission,
@@ -43,8 +47,12 @@ import {
   CatalogAdoptError,
   cleanupStaleStagingDirs,
   importDirectoryToCatalog,
+  loadExpectedContent,
+  requireActiveSkill,
   stripControlChars,
+  verifyDirectoryMatchesManifest,
   type CatalogAdoptErrorCode,
+  type ExpectedContent,
   type ImportDirectoryOptions,
   type ImportDirectoryResult,
 } from "./adopt.js";
@@ -55,7 +63,11 @@ import {
   withCatalogLock,
   type CatalogDatabase,
 } from "./db.js";
-import { CATALOG_DIGEST_EXCLUSIONS, verifyInstallations } from "./drift.js";
+import {
+  CATALOG_DIGEST_EXCLUSIONS,
+  CATALOG_VERIFICATION_DIGEST_EXCLUSIONS,
+  verifyInstallations,
+} from "./drift.js";
 import { runCatalogFsck } from "./fsck.js";
 import { writeHubManagedMarker } from "./marker.js";
 import { ObjectStore, ObjectStoreError, type ObjectStoreErrorCode } from "./object-store.js";
@@ -67,7 +79,7 @@ export type CatalogServiceErrorCode =
   | "instance-not-found"
   /** The instance is a link, a file or broken, so there is nothing to capture. */
   | "unsupported-instance"
-  /** The location no longer is what the snapshot recorded; scan again. */
+  /** The location no longer is what the snapshot or the catalog recorded. */
   | "instance-changed"
   | "permission-denied"
   | "protected-source"
@@ -160,6 +172,17 @@ export interface CatalogAdoptResult extends CatalogImportResult {
   installation: ManagedInstallationDto;
   /** True when the skill already had a revision with this content. */
   reusedRevision: boolean;
+}
+
+/** Installations are named by their id in the catalog, never by path. */
+export interface CatalogForgetRequest {
+  installationId: string;
+  confirm: boolean;
+}
+
+export interface CatalogAcceptRequest extends Omit<CatalogAcceptCurrentRequest, "confirm"> {
+  installationId: string;
+  confirm: boolean;
 }
 
 /** An open, writable catalog and the object store that belongs to it. */
@@ -367,24 +390,80 @@ export class CatalogService {
       () => {
         const [unknown] = installationIds ?? [];
         if (unknown !== undefined) {
-          throw new CatalogServiceError(
-            "installation-not-found",
-            `no such managed installation: ${unknown}`,
-          );
+          throw installationNotFound(unknown);
         }
         return { checkedAt: new Date().toISOString(), results: [] };
       },
-      async ({ store }) => {
+      async ({ store, objectStore }) => {
         const { os } = this.deps.context;
         const { policy, homeRealPath, boundaries } = await this.loadAuthority();
         return verifyInstallations(store, {
           os,
+          objectStore,
           boundaryRealDirs: boundaries.real,
           canRead: (realPath) =>
             hasPermission(policy, realPath, "read-content", os, { homeRealPath }),
           ...(installationIds === undefined ? {} : { installationIds }),
         });
       },
+    );
+  }
+
+  /**
+   * Stops managing a directory, whatever state it is in. Only the record goes:
+   * nothing on disk is looked at, changed or removed, and an auxiliary marker
+   * that stays behind proves nothing without the record.
+   */
+  async forgetInstallation({
+    installationId,
+    confirm,
+  }: CatalogForgetRequest): Promise<CatalogForgetInstallationResult> {
+    assertConfirmed(confirm);
+    return this.withExistingCatalog(
+      () => {
+        throw installationNotFound(installationId);
+      },
+      async ({ store }) =>
+        store.transaction(() => {
+          const { skillId, lexicalPath, driftState, installedRevisionId } = requireInstallation(
+            store,
+            installationId,
+          );
+          const forgottenAt = new Date().toISOString();
+          store.deleteInstallation(installationId);
+          store.recordEvent({
+            eventType: "installation_forgotten",
+            skillId,
+            revisionId: installedRevisionId,
+            detail: {
+              installationId,
+              lexicalPath,
+              previousDriftState: driftState,
+              previousRevisionId: installedRevisionId,
+            },
+            now: forgottenAt,
+          });
+          return { installationId, skillId, lexicalPath, forgottenAt };
+        }),
+    );
+  }
+
+  /**
+   * Makes what is in a managed directory right now the revision that is
+   * installed there, for keeping an edit instead of undoing it. The directory
+   * stays as it is, apart from its marker if it is meant to have one.
+   *
+   * The new revision descends from the installed one, even when the head of the
+   * skill has moved on, which it then keeps. Environments such as `.venv` are no
+   * content: they are left out, and a warning names them.
+   */
+  async acceptCurrentContent(req: CatalogAcceptRequest): Promise<CatalogAcceptCurrentResult> {
+    assertConfirmed(req.confirm);
+    return this.withExistingCatalog(
+      () => {
+        throw installationNotFound(req.installationId);
+      },
+      (catalog) => this.accept(catalog, req),
     );
   }
 
@@ -613,6 +692,40 @@ export class CatalogService {
     return { lexicalPath, realPath, authority };
   }
 
+  /** Confirms on the live filesystem that an installation is where its record says. */
+  private async verifyInstalledDirectory({
+    lexicalPath,
+    realPath: recordedPath,
+  }: ManagedInstallationDto): Promise<LiveSource> {
+    const { os } = this.deps.context;
+    const authority = await this.loadAuthority();
+    const live = await verifyPathWithinBoundaries(lexicalPath, authority.boundaries, os);
+    if (!live.allowed) {
+      throw live.reason === "not-found"
+        ? new CatalogServiceError("source-not-found", `${lexicalPath} no longer exists`)
+        : new CatalogServiceError(
+            "outside-boundary",
+            `${lexicalPath} is not inside an approved directory`,
+          );
+    }
+    // Resolved first: with a trailing separator lstat would follow a link.
+    const stats = await fs.lstat(path.resolve(lexicalPath)).catch(() => null);
+    if (!stats?.isDirectory()) {
+      throw new CatalogServiceError(
+        "source-not-directory",
+        `${lexicalPath} is no longer a real directory`,
+      );
+    }
+    const { realPath } = live;
+    if (normalizePathForId(realPath, os) !== normalizePathForId(recordedPath, os)) {
+      throw new CatalogServiceError(
+        "instance-changed",
+        `${lexicalPath} leads to another place than when it was recorded`,
+      );
+    }
+    return { lexicalPath, realPath, authority };
+  }
+
   private requirePermission(source: LiveSource, permission: OperationPermission): void {
     const { policy, homeRealPath, permissionsRecovered } = source.authority;
     if (
@@ -632,23 +745,14 @@ export class CatalogService {
   private async classify(
     instance: SkillInstanceDto,
     snapshot: ScanSnapshot,
-    { lexicalPath, realPath, authority }: LiveSource,
+    source: LiveSource,
     hubManagedVerified: boolean,
   ): Promise<OwnershipClassification> {
-    const { os } = this.deps.context;
-    const live = classifyOwnership({
-      ...findDeepestApprovedRoot(lexicalPath, { ...authority, os }),
+    const live = await this.classifyLive(source, {
       ...(instance.scope === "plugin" ? { scope: "plugin" as const } : {}),
-      lexicalPath,
-      resolvedPath: realPath,
-      linkType: "directory",
       sourceKinds: snapshot.observations
         .filter((entry) => entry.instanceId === instance.id)
         .map((entry) => entry.sourceKind),
-      issues: [],
-      os,
-      fsWritable: await isWritableDirectory(realPath, os),
-      hasHubManagedMarker: await detectHubManagedMarker(realPath),
       hubManagedVerified,
     });
     // The scan may have known more, such as vendor paths. Believe it when it
@@ -660,12 +764,33 @@ export class CatalogService {
       : live;
   }
 
+  /** The same from live evidence alone, for what no scan has to have seen. */
+  private async classifyLive(
+    { lexicalPath, realPath, authority }: LiveSource,
+    known: Pick<OwnershipInput, "hubManagedVerified"> &
+      Partial<Pick<OwnershipInput, "scope" | "sourceKinds">>,
+  ): Promise<OwnershipClassification> {
+    const { os } = this.deps.context;
+    return classifyOwnership({
+      ...findDeepestApprovedRoot(lexicalPath, { ...authority, os }),
+      sourceKinds: [],
+      ...known,
+      lexicalPath,
+      resolvedPath: realPath,
+      linkType: "directory",
+      issues: [],
+      os,
+      fsWritable: await isWritableDirectory(realPath, os),
+      hasHubManagedMarker: await detectHubManagedMarker(realPath),
+    });
+  }
+
   // --- importing ---
 
   private async runImport(
     { db, store, objectStore }: LockedCatalog,
     { lexicalPath, authority }: LiveSource,
-    req: Omit<CatalogImportRequest, "confirm">,
+    req: Pick<CatalogImportRequest, "skillId" | "slug" | "displayName" | "note">,
     extra: Partial<ImportDirectoryOptions>,
   ): Promise<ImportDirectoryResult> {
     const { context, maxBytes, maxEntries } = this.deps;
@@ -715,8 +840,12 @@ export class CatalogService {
       beforeCommit: async ({ sourceReal, treeDigest }) => {
         // The copy is verified; this makes sure that the original, which is what
         // will be managed, has that very content as well.
-        const live = await computeTreeDigest(sourceReal, { ...CATALOG_DIGEST_EXCLUSIONS, os });
-        if (live.digest !== treeDigest) {
+        const original = await verifyDirectoryMatchesManifest(
+          sourceReal,
+          { treeDigest },
+          { os, exclusions: CATALOG_DIGEST_EXCLUSIONS },
+        );
+        if (!original.matches) {
           throw new CatalogAdoptError(
             "changed-during-import",
             `${source.lexicalPath} changed while it was being adopted`,
@@ -761,31 +890,159 @@ export class CatalogService {
       throw new Error("the import committed without recording an installation");
     }
 
-    const warnings = [...imported.warnings];
-    if (markerNonce !== null) {
-      try {
-        // By real path: a link swapped in meanwhile must not receive the marker.
-        await writeHubManagedMarker(managed.realPath, {
-          schemaVersion: 1,
-          skillId: managed.skillId,
-          installationId: managed.installationId,
-          markerNonce,
-          installedTreeDigest: managed.installedTreeDigest,
-          createdAt: managed.createdAt,
-        });
-      } catch (error) {
-        const { code, message } = error as NodeJS.ErrnoException;
-        warnings.push(
-          `The directory is managed, but its marker file could not be written (${code ?? message}).`,
-        );
-      }
-    } else if (hadMarker) {
+    const warnings = [...imported.warnings, ...(await writeMarker(managed))];
+    if (markerNonce === null && hadMarker) {
       warnings.push(
         "The directory holds a Hub marker that this catalog did not write; it was ignored.",
       );
     }
     return { ...imported, warnings, installation: managed };
   }
+
+  private async accept(
+    catalog: LockedCatalog,
+    { installationId, note }: CatalogAcceptRequest,
+  ): Promise<CatalogAcceptCurrentResult> {
+    const { store, objectStore } = catalog;
+    const { os } = this.deps.context;
+    const recorded = requireInstallation(store, installationId);
+    const { skillId, installedRevisionId, installedTreeDigest, markerNonce } = recorded;
+    requireActiveSkill(store, skillId);
+
+    const source = await this.verifyInstalledDirectory(recorded);
+    const { ownership } = await this.classifyLive(source, { hubManagedVerified: true });
+    if (isProtectedOwnership(ownership)) {
+      throw new CatalogServiceError(
+        "protected-source",
+        `${source.lexicalPath} is managed by someone else (${ownership})`,
+      );
+    }
+    this.requirePermission(source, "read-content");
+    this.requirePermission(source, "update-managed");
+
+    const compare = (expected: ExpectedContent) =>
+      verifyDirectoryMatchesManifest(source.realPath, expected, {
+        os,
+        exclusions: CATALOG_VERIFICATION_DIGEST_EXCLUSIONS,
+        boundaryRealDirs: source.authority.boundaries.real,
+      });
+    // The import compares digests, which on Windows differ without any edit when
+    // the revision has executable files.
+    const installed = await loadExpectedContent(installedTreeDigest, os, objectStore);
+    if ((await compare(installed)).matches) {
+      throw new CatalogServiceError(
+        "duplicate-revision",
+        `${source.lexicalPath} already has the content of its installed revision`,
+      );
+    }
+
+    const imported = await this.runImport(
+      catalog,
+      source,
+      { skillId, ...(note === undefined ? {} : { note }) },
+      {
+        sourceLexicalPath: source.realPath,
+        editedFromRevisionId: installedRevisionId,
+        skipRuntimeDirs: true,
+        beforeCommit: async ({ sourceReal, treeDigest }) => {
+          // What was copied must still be what is there, in the recorded place.
+          if (sourceReal !== source.realPath || !(await compare({ treeDigest })).matches) {
+            throw new CatalogAdoptError(
+              "changed-during-import",
+              `${source.lexicalPath} changed while its content was being accepted`,
+            );
+          }
+        },
+        withinTransaction: ({ revision }) => {
+          const now = new Date().toISOString();
+          store.updateInstallationRevision(installationId, {
+            installedRevisionId: revision.revisionId,
+            installedTreeDigest: revision.treeDigest,
+            markerNonce,
+            driftState: "current",
+            // The marker names the previous content until it is written again below.
+            ...(markerNonce === null ? {} : { lastMarkerStatus: null }),
+            lastVerifiedAt: now,
+            updatedAt: now,
+          });
+          store.recordEvent({
+            eventType: "installation_accepted",
+            skillId,
+            revisionId: revision.revisionId,
+            detail: {
+              installationId,
+              previousDriftState: recorded.driftState,
+              previousRevisionId: installedRevisionId,
+              previousTreeDigest: installedTreeDigest,
+              treeDigest: revision.treeDigest,
+            },
+            now,
+          });
+        },
+      },
+    );
+
+    const accepted = requireInstallation(store, installationId);
+    const markerWarnings = await writeMarker(accepted, () =>
+      store.updateInstallationCheck(installationId, { ...accepted, lastMarkerStatus: "verified" }),
+    );
+    return {
+      installation: requireInstallation(store, installationId),
+      revision: imported.revision,
+      source: imported.source,
+      storedObjectCount: imported.storedObjectCount,
+      reusedObjectCount: imported.reusedObjectCount,
+      warnings: [...imported.warnings, ...markerWarnings],
+    };
+  }
+}
+
+/**
+ * Writes the auxiliary marker of an installation that has one, and returns what
+ * went wrong. The record is committed by then and alone decides that the
+ * directory is managed, so nothing here is a reason to fail.
+ */
+async function writeMarker(
+  installation: ManagedInstallationDto,
+  onWritten?: () => void,
+): Promise<string[]> {
+  const { markerNonce } = installation;
+  if (markerNonce === null) {
+    return [];
+  }
+  try {
+    // By real path: a link swapped in meanwhile must not receive the marker.
+    await writeHubManagedMarker(installation.realPath, {
+      schemaVersion: 1,
+      skillId: installation.skillId,
+      installationId: installation.installationId,
+      markerNonce,
+      installedTreeDigest: installation.installedTreeDigest,
+      createdAt: installation.updatedAt,
+    });
+    onWritten?.();
+    return [];
+  } catch (error) {
+    const { code, message } = error as NodeJS.ErrnoException;
+    return [
+      `The directory is managed, but its marker file could not be written (${code ?? message}).`,
+    ];
+  }
+}
+
+function installationNotFound(installationId: string): CatalogServiceError {
+  return new CatalogServiceError(
+    "installation-not-found",
+    `no such managed installation: ${installationId}`,
+  );
+}
+
+function requireInstallation(store: CatalogStore, installationId: string): ManagedInstallationDto {
+  const installation = store.getInstallation(installationId);
+  if (installation === null) {
+    throw installationNotFound(installationId);
+  }
+  return installation;
 }
 
 function assertConfirmed(confirm: unknown): void {

@@ -12,6 +12,10 @@ export interface AppContext {
   approvedRootsFile: string;
   snapshotsDir: string;
   promptHistoryFile: string;
+  archiveDir: string;
+  journalDir: string;
+  locksDir: string;
+  permissionsFile: string;
   cacheDir: string;
   skillMdCacheFile: string;
 }
@@ -39,6 +43,10 @@ export function createAppContext(opts: AppContextOptions = {}): AppContext {
     approvedRootsFile: path.join(configDir, "approved-roots.json"),
     snapshotsDir: path.join(configDir, "snapshots"),
     promptHistoryFile: path.join(configDir, "prompt-history.json"),
+    archiveDir: path.join(configDir, "archive"),
+    journalDir: path.join(configDir, "journal"),
+    locksDir: path.join(configDir, "locks"),
+    permissionsFile: path.join(configDir, "permissions.json"),
     cacheDir,
     skillMdCacheFile: path.join(cacheDir, "skill-md.json"),
   };

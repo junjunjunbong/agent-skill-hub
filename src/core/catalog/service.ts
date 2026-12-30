@@ -263,23 +263,32 @@ export class CatalogService {
 
   /**
    * The record that makes a directory hub-managed, for ownership checks. Null
-   * without a catalog or with a suspended one, which vouches for nothing. Safe
-   * to call under any lock.
+   * means that it is not managed. A suspended catalog cannot tell and refuses
+   * with `catalog-suspended`, so that a managed directory never passes for an
+   * unmanaged one. Safe to call under any lock.
    */
   lookupInstallationByRealPath(realPath: string): Promise<ManagedInstallationDto | null> {
-    return this.read(async ({ db, store, health }) => {
-      if (!health.initialized || health.suspended) {
-        return null;
-      }
-      try {
-        return store.findInstallationByRealPath(realPath);
-      } catch (error) {
-        // Damage found just now suspends the handle as well.
-        if (error instanceof CatalogDbError && db.suspended) {
-          return null;
-        }
-        throw error;
-      }
+    return this.read(async ({ store, health }) => {
+      assertNotSuspended(health);
+      return health.initialized ? store.findInstallationByRealPath(realPath) : null;
+    });
+  }
+
+  /**
+   * The real path of every managed installation, as `normalizePathForId` writes
+   * it, for callers that would otherwise look up one path after the other. Null
+   * without a catalog; refuses like `lookupInstallationByRealPath`.
+   */
+  listManagedRealPaths(): Promise<Set<string> | null> {
+    return this.read(async ({ store, health }) => {
+      assertNotSuspended(health);
+      return health.initialized
+        ? new Set(
+            store
+              .listInstallations()
+              .map(({ realPath }) => normalizePathForId(realPath, this.deps.context.os)),
+          )
+        : null;
     });
   }
 
@@ -459,10 +468,13 @@ export class CatalogService {
     { readonly }: { readonly: boolean },
     fn: (ctx: LockedCatalog) => Promise<T>,
   ): Promise<T> {
-    const { catalogDbFile, catalogBackupsDir, os } = this.deps.context;
+    const { catalogDbFile, catalogBackupsDir, catalogObjectsDir, catalogManifestsDir, os } =
+      this.deps.context;
     const db = await openCatalogDatabase({
       dbFile: catalogDbFile,
       backupsDir: catalogBackupsDir,
+      objectsDir: catalogObjectsDir,
+      manifestsDir: catalogManifestsDir,
       readonly,
     });
     try {
@@ -515,7 +527,7 @@ export class CatalogService {
     );
   }
 
-  /** With the database gone, whatever is left in the object store is an orphan. */
+  /** Before the first import: a database that is gone although content is left suspends. */
   private async fsckWithoutDatabase(): Promise<CatalogFsckReportDto> {
     const empty = await openCatalogDatabase({
       dbFile: ":memory:",
@@ -779,6 +791,12 @@ export class CatalogService {
 function assertConfirmed(confirm: unknown): void {
   if (confirm !== true) {
     throw new CatalogServiceError("confirm-required", "this change needs an explicit confirmation");
+  }
+}
+
+function assertNotSuspended({ suspended, suspendReason }: CatalogHealthDto): void {
+  if (suspended) {
+    throw new CatalogSuspendedError(suspendReason ?? "unknown reason");
   }
 }
 

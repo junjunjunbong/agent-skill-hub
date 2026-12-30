@@ -391,6 +391,9 @@ describe("LibraryPage", () => {
     const banner = await screen.findByRole("alert");
     expect(banner.textContent).toContain("integrity check failed: malformed page 7");
     expect(banner.textContent).toContain("mutations are halted");
+    // Says what to do by hand instead of promising a recovery that does not exist.
+    expect(banner.textContent).toContain("Nothing is repaired automatically");
+    expect(banner.textContent).toContain("restore its files from a backup by hand");
     expect(screen.queryByRole("button", { name: /reset|recover|repair/i })).toBeNull();
     expect(button("Verify installations").disabled).toBe(true);
     // Diagnosing is what a suspended catalog needs, and fsck changes nothing.
@@ -445,7 +448,7 @@ describe("LibraryPage", () => {
       [SKILLS]: () => listOf([activeSummary], suspended ? suspendedHealth : health),
       [`POST ${API}/installations/verify`]: () => {
         suspended = true;
-        return refuse(503, "catalog-suspended", "the skill catalog is suspended");
+        return refuse(409, "catalog-suspended", "the skill catalog is suspended");
       },
     });
     await screen.findByRole("table", { name: "Managed skills" });
@@ -596,6 +599,28 @@ describe("LibrarySkillPage", () => {
     expect(view.gets(revisionUrl)).toHaveLength(1);
   });
 
+  it("shows file names that try to disguise themselves for what they are", async () => {
+    const [entry] = manifest.entries;
+    const paths = ["docs/\u202egnp.exe\u2069", "a\u200fb\u200e.md", "line\nbreak\u001b[2K\u007f"];
+    renderWith(page, {
+      ...routes,
+      [`GET ${API}/revisions/${headRevision.revisionId}`]: ok({
+        revision: headRevision,
+        manifest: { ...manifest, entries: paths.map((path) => ({ ...entry, path })) },
+      }),
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /Revision 22222222/ }));
+    const table = await screen.findByRole("table", { name: "Revision files" });
+    for (const shown of [
+      "docs/\\u202egnp.exe\\u2069",
+      "a\\u200fb\\u200e.md",
+      "line\\u000abreak\\u001b[2K\\u007f",
+    ]) {
+      expect(within(table).getByText(shown)).toBeDefined();
+    }
+    expect(table.textContent).not.toMatch(/[\p{Cc}\u200e\u200f\u202a-\u202e\u2066-\u2069]/u);
+  });
+
   it("surfaces a manifest that cannot be read", async () => {
     renderWith(page, {
       ...routes,
@@ -668,7 +693,7 @@ describe("LibrarySkillPage", () => {
   it("surfaces a failed retirement", async () => {
     renderWith(page, {
       ...routes,
-      [`POST ${DETAIL_URL}/retire`]: refuse(503, "catalog-busy", "the catalog is locked"),
+      [`POST ${DETAIL_URL}/retire`]: refuse(409, "catalog-busy", "the catalog is locked"),
     });
     fireEvent.click(await screen.findByLabelText(CONFIRM));
     fireEvent.click(button("Retire skill"));
@@ -778,7 +803,7 @@ describe("InstancePage import", () => {
 
   it.each([
     [422, "rejected-directory", "the package contains node_modules"],
-    [503, "catalog-suspended", "the skill catalog is suspended"],
+    [409, "catalog-suspended", "the skill catalog is suspended"],
   ])("surfaces a %i %s refusal", async (status, code, message) => {
     renderWith(page, { ...instanceRoutes(instance), [IMPORT]: refuse(status, code, message) });
     await screen.findByRole("form", { name: "Import to Library" });

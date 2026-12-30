@@ -7,10 +7,12 @@ import {
   CatalogStore,
   openCatalogDatabase,
   readHubManagedMarker,
+  withCatalogLock,
 } from "../../src/core/catalog/index.js";
 import {
   computePlanDigest,
   HOME_TARGET_ROOT_ID,
+  listPendingStagingDirNames,
   nodeOperationFs,
   operationItemSchema,
   OperationJournal,
@@ -30,7 +32,11 @@ import {
   DEFAULT_PERMISSION_POLICY,
   PermissionPolicyStore,
 } from "../../src/core/policy/permissions.js";
-import { runScan, type RunScanOptions } from "../../src/core/scanner/scan.js";
+import {
+  createHubManagedLookup,
+  runScan,
+  type RunScanOptions,
+} from "../../src/core/scanner/scan.js";
 import { SkillMdCache } from "../../src/core/scanner/skill-md-cache.js";
 import { createAppContext, type AppContext } from "../../src/core/storage/app-context.js";
 import { ApprovedRootStore } from "../../src/core/storage/approved-roots.js";
@@ -263,6 +269,16 @@ class World {
 
   events(): Promise<{ eventType: string; detail: Record<string, unknown> }[]> {
     return this.withStore((store) => store.listEvents().reverse());
+  }
+
+  /** Makes the catalog refuse to vouch for anything from now on. */
+  async suspendCatalog(): Promise<void> {
+    await this.withStore((store) =>
+      store.transaction(() => {
+        store.setMeta("suspended", "true");
+        store.setMeta("suspend_reason", "for the test");
+      }),
+    );
   }
 
   async withStore<T>(fn: (store: CatalogStore) => T): Promise<T> {
@@ -657,14 +673,9 @@ describe("deploy-managed", PARALLEL, () => {
   it("refuses a suspended catalog, also when it was suspended after planning", async () => {
     const world = await World.create();
     const early = await world.planDeploy();
-    await world.withStore((store) =>
-      store.transaction(() => {
-        store.setMeta("suspended", "true");
-        store.setMeta("suspend_reason", "for the test");
-      }),
-    );
+    await world.suspendCatalog();
     await expectRefused(world, await world.planDeploy(), /suspended: for the test/);
-    expect(errorCodes(await world.apply(early))).toEqual(["catalog-unavailable"]);
+    expect(errorCodes(await world.apply(early))).toEqual(["catalog-suspended"]);
     expect(await fs.readdir(world.targetRoot)).toEqual([]);
   });
 
@@ -736,6 +747,23 @@ describe("deploy-managed", PARALLEL, () => {
     await expectRefused(world, await world.planDeploy(), /already has a managed installation/);
   });
 
+  it("refuses a place inside or around another installation", async () => {
+    const world = await World.create();
+    await makeDir(world.targetRoot, "group");
+    const { dir } = await world.deploy({ relativePath: ".claude/skills/group/demo" });
+    const overlap = /overlaps a managed installation/;
+    const inside = { relativePath: ".claude/skills/group/demo/nested" };
+    await expectRefused(world, await world.planDeploy(inside), overlap);
+    // The record counts even while the directory is gone.
+    await fs.rm(path.dirname(dir), { recursive: true });
+    const around = { relativePath: ".claude/skills/group" };
+    await expectRefused(world, await world.planDeploy(around), overlap);
+    // Beside it, a name that merely starts the same is fine.
+    await makeDir(world.targetRoot, "group");
+    const beside = { relativePath: ".claude/skills/group/demo-2" };
+    expect((await world.planDeploy(beside)).blockers).toEqual([]);
+  });
+
   it("undoes the files when the catalog refuses the record", async () => {
     const world = await World.create();
     const dir = path.join(world.targetRoot, "demo");
@@ -776,6 +804,92 @@ describe("deploy-managed", PARALLEL, () => {
     expect(result).toMatchObject({ state: "COMMITTED", errors: [] });
     expect(result.journal.history.at(-1)?.note).toContain("marker file could not be written");
     expect(await world.record(dir)).toMatchObject({ driftState: "current" });
+  });
+});
+
+describe("a catalog that fails while the operation is recorded", PARALLEL, () => {
+  /** Another process locks the catalog once the files are in place, for good. */
+  async function applyWhileLocked(world: World, plan: OperationPlan) {
+    const { context, permissions, approvedRoots } = world;
+    const impatient = new CatalogService({
+      context,
+      permissions,
+      projects: { list: () => [] },
+      approvedRoots,
+      getSnapshot: () => world.snapshot,
+      lock: { timeoutMs: 50, retryIntervalMs: 5 },
+    });
+    let release: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    let holding: Promise<void> = Promise.resolve();
+    const result = await world.apply(plan, {
+      catalog: impatient,
+      hooks: {
+        afterState: (state, itemId) =>
+          state === "VERIFIED" && itemId === undefined
+            ? new Promise<void>((locked) => {
+                holding = withCatalogLock(context, () => {
+                  locked();
+                  return released;
+                });
+              })
+            : undefined,
+      },
+    });
+    // Nothing waited for the other process to finish.
+    expect(await exists(context.catalogLockFile)).toBe(true);
+    release();
+    await holding;
+    return result;
+  }
+
+  it("takes a deployed copy back while the catalog stays locked", async () => {
+    const world = await World.create();
+    const dir = path.join(world.targetRoot, "demo");
+    const result = await applyWhileLocked(world, await world.planDeploy());
+    expect(result.state).toBe("ROLLED_BACK");
+    expect(errorCodes(result)).toEqual(["catalog-busy"]);
+    expect(await exists(dir)).toBe(false);
+    expect(await world.record(dir)).toBeNull();
+    expect((await world.journal.inspectHealth()).pendingOperations).toEqual([]);
+    await world.expectNoStaging();
+    await world.commit(await world.planDeploy());
+  });
+
+  it("puts the old version back while the catalog stays locked", async () => {
+    const world = await World.create();
+    const { dir, installation } = await world.deploy();
+    const plan = await world.planUpdate(installation.installationId);
+    const result = await applyWhileLocked(world, plan);
+    expect(result.state).toBe("ROLLED_BACK");
+    expect(errorCodes(result)).toEqual(["catalog-busy"]);
+    await world.expectVersion(dir, 1);
+    expect(await world.record(dir)).toEqual(installation);
+    expect(result.journal.backupMappings[0]?.restoredAt).not.toBeNull();
+    expect((await world.journal.inspectHealth()).pendingOperations).toEqual([]);
+    await world.commit(await world.planUpdate(installation.installationId));
+  });
+
+  it("takes the record back as well when it was entered before the failure", async () => {
+    const world = await World.create();
+    const dir = path.join(world.targetRoot, "demo");
+    const plan = await world.planDeploy();
+    let calls = 0;
+    const failing = Object.create(world.catalog) as CatalogService;
+    failing.withLockedCatalog = async (fn) => {
+      calls += 1;
+      const value = await world.catalog.withLockedCatalog(fn);
+      if (calls === 2) {
+        expect(await world.record(dir)).not.toBeNull();
+        throw Object.assign(new Error("injected"), { code: "EIO" });
+      }
+      return value;
+    };
+    const result = await world.apply(plan, { catalog: failing });
+    expect(result.state).toBe("ROLLED_BACK");
+    expect(errorCodes(result)).toEqual(["EIO"]);
+    expect(await exists(dir)).toBe(false);
+    expect(await world.record(dir)).toBeNull();
   });
 });
 
@@ -1374,6 +1488,199 @@ describe("crash recovery", PARALLEL, () => {
   });
 });
 
+// Not side by side: these replace a function of the filesystem for a while.
+describe("a target on another volume than the archive", { timeout: 30_000 }, () => {
+  async function onAnotherVolume<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+    const stat = fs.stat.bind(fs);
+    const spy = vi.spyOn(fs, "stat").mockImplementation((async (target: string) => {
+      const stats = await stat(target);
+      stats.dev += target === dir ? 1 : 0;
+      return stats;
+    }) as typeof fs.stat);
+    try {
+      return await fn();
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it("refuses to deploy what it could not roll back, before changing anything", async () => {
+    const world = await World.create();
+    const { homeDir, archiveDir } = world.context;
+    const early = await world.planDeploy();
+    expect(early.blockers).toEqual([]);
+    // The volume of the archive is known before there is an archive.
+    expect(await exists(archiveDir)).toBe(false);
+    const before = await contentsOf(homeDir);
+    const changes: string[] = [];
+    const recording = { ...nodeOperationFs };
+    for (const name of ["mkdir", "rename", "symlink", "unlink", "rmdir", "removeTree"] as const) {
+      recording[name] = async () => void changes.push(name);
+    }
+
+    await onAnotherVolume(world.targetRoot, async () => {
+      await expectRefused(world, await world.planDeploy(), /on another volume than the archive/);
+      const result = await world.apply(early, { fs: recording });
+      expect(result.state).toBe("FAILED");
+      expect(errorCodes(result)).toEqual(["cross-volume-unsupported"]);
+    });
+    expect(changes).toEqual([]);
+    expect(await contentsOf(homeDir)).toEqual(before);
+    expect(await world.journal.list()).toEqual([]);
+    // Nothing but the volume was in the way.
+    await world.commit(await world.planDeploy());
+  });
+
+  it("follows an archive that is itself somewhere else", async () => {
+    const world = await World.create();
+    const { archiveDir } = world.context;
+    await fs.mkdir(archiveDir, { recursive: true });
+    await onAnotherVolume(archiveDir, async () => {
+      expect((await world.planDeploy()).blockers.join()).toContain("another volume");
+    });
+    expect((await world.planDeploy()).blockers).toEqual([]);
+  });
+
+  it("keeps copy and record when a rollback cannot cross volumes", async () => {
+    const world = await World.create();
+    const { dir, installation, result } = await world.deploy();
+    const crossing: OperationFs = {
+      ...nodeOperationFs,
+      rename: () => Promise.reject(Object.assign(new Error("injected"), { code: "EXDEV" })),
+    };
+    const blocked = await world.service({ fs: crossing }).rollback(result.operationId);
+    expect(blocked.state).toBe("ROLLBACK_BLOCKED");
+    expect(errorCodes(blocked)).toEqual(["cross-volume-unsupported"]);
+    await world.expectVersion(dir, 1);
+    expect(await world.record(dir)).toEqual(installation);
+  });
+});
+
+describe("a suspended catalog", PARALLEL, () => {
+  it("lets nothing pass for unmanaged", async () => {
+    const world = await World.create([...MANAGED_GRANTS, "archive-owned", "unlink-owned"]);
+    const { dir } = await world.deploy();
+    const { id } = await world.observe(dir);
+    const archive = { kind: "archive", selectedInstanceIds: [id] } as const;
+    const early = await world.service().plan(archive);
+    expect(early.blockers).toEqual([]);
+    expect(early.items[0]!.target.ownership).toBe("hub-managed");
+
+    await world.suspendCatalog();
+    const refused = await world.service().plan(archive);
+    expect(refused.items).toEqual([]);
+    await expectRefused(world, refused, /unknown whether the Hub manages.*suspended: for the test/);
+    const before = await contentsOf(world.targetRoot);
+    const result = await world.apply(early);
+    expect(result.state).toBe("FAILED");
+    expect(errorCodes(result)).toEqual(["catalog-suspended"]);
+    expect(await contentsOf(world.targetRoot)).toEqual(before);
+
+    if (IS_POSIX) {
+      // A link that leads nowhere is not managed by anyone, so it can still go.
+      const broken = path.join(world.targetRoot, "broken");
+      await fs.symlink("./nowhere", broken);
+      const link = await world.observe(broken);
+      await world.commit(
+        await world.service().plan({
+          kind: "remove-broken-symlink",
+          selectedInstanceIds: [link.id],
+        }),
+      );
+    }
+  });
+
+  it("does not stop a scan, which then neither believes a marker nor calls it fake", async () => {
+    const world = await World.create();
+    const { dir: marked } = await world.deploy({ writeMarker: true });
+    const plain = await addSkill(world.context.homeDir, ".claude/skills", "plain");
+    await world.suspendCatalog();
+    const lookupHubManagedVerified = createHubManagedLookup(world.catalog, HOST_OS);
+    const seen = await world.observe(marked, { lookupHubManagedVerified });
+    expect(seen).toMatchObject({
+      ownership: "unknown",
+      writeAuthority: "writable",
+      readOnly: false,
+      readOnlyReasons: ["hub-marker-unverified"],
+    });
+    const other = world.snapshot!.instances.find(({ lexicalPath }) => lexicalPath === plain);
+    expect(other).toMatchObject({ ownership: "local-unmanaged", readOnlyReasons: [] });
+  });
+});
+
+describe("scans and managed copies", PARALLEL, () => {
+  it("reads the catalog once, however many skills there are", async () => {
+    const world = await World.create();
+    const { dir } = await world.deploy();
+    for (const name of ["a", "b", "c"]) {
+      await addSkill(world.context.homeDir, ".claude/skills", name);
+    }
+    const listManagedRealPaths = vi.fn(() => world.catalog.listManagedRealPaths());
+    const seen = await world.observe(dir, {
+      lookupHubManagedVerified: createHubManagedLookup({ listManagedRealPaths }, HOST_OS),
+    });
+    expect(seen.ownership).toBe("hub-managed");
+    expect(world.snapshot!.instances.length).toBeGreaterThan(4);
+    expect(listManagedRealPaths).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not take the markers of identical copies for a conflict", async () => {
+    const world = await World.create([...MANAGED_GRANTS, "archive-owned", "restore-owned"]);
+    // The source has the content of the second revision as well.
+    const over = { revisionId: world.revisions[1], writeMarker: true };
+    const copies = [
+      await world.deploy({ ...over, relativePath: ".claude/skills/one" }),
+      await world.deploy({ ...over, relativePath: ".claude/skills/two" }),
+    ];
+    expect(new Set(copies.map(({ installation }) => installation.markerNonce)).size).toBe(2);
+    const { instances } = await world.scan();
+    const found = [world.sourceDir, ...copies.map(({ dir }) => dir)].map((dir) =>
+      instances.find(({ lexicalPath }) => lexicalPath === dir)!,
+    );
+    expect(new Set(found.map(({ treeDigest }) => treeDigest)).size).toBe(1);
+    const rules = found.flatMap(({ issues }) => issues.map(({ ruleId }) => ruleId));
+    expect(rules).toContain("H005");
+    expect(rules).not.toContain("H006");
+
+    // Whatever verifies a digest from a scan has to leave out the same.
+    const plan = await world.service().plan({
+      kind: "archive",
+      selectedInstanceIds: [found[1]!.id],
+    });
+    const { operationId } = await world.commit(plan);
+    expect((await world.service().rollback(operationId)).state).toBe("ROLLED_BACK");
+    expect((await readHubManagedMarker(copies[0]!.dir)).status).toBe("ok");
+  });
+
+  it("leaves out the copy being staged, and nothing else with such a name", async () => {
+    const world = await World.create();
+    const plan = await world.planDeploy();
+    await expect(world.apply(plan, { hooks: crashAt("BACKUP_READY") })).rejects.toThrow(Crash);
+    const [record] = await world.journal.list();
+    const staged = `${STAGING_PREFIX}${record!.operationId}-${plan.items[0]!.itemId}`;
+    const evil = `${STAGING_PREFIX}evil`;
+    await addSkill(world.context.homeDir, ".claude/skills", evil);
+    const namesFound = async () => {
+      const ignoredDirNames = await listPendingStagingDirNames(world.journal);
+      const { instances } = await world.scan({ ignoredDirNames });
+      return instances
+        .filter(({ lexicalPath }) => path.dirname(lexicalPath) === world.targetRoot)
+        .map(({ lexicalPath }) => path.basename(lexicalPath))
+        .sort();
+    };
+    expect(await exists(path.join(world.targetRoot, staged, "SKILL.md"))).toBe(true);
+    expect([...(await listPendingStagingDirNames(world.journal))]).toEqual([staged]);
+    expect(await namesFound()).toEqual([evil]);
+
+    // Once only the user can decide, what was left has to be seen.
+    await world.journal.transition(record!.operationId, "FAILED");
+    await world.journal.transition(record!.operationId, "RECOVERY_REQUIRED");
+    expect(await namesFound()).toEqual([evil, staged].sort());
+    const unreadable = { list: () => Promise.reject(new Error("injected")) };
+    expect(await listPendingStagingDirNames(unreadable)).toEqual(new Set());
+  });
+});
+
 describe("the catalog decides what is hub-managed", PARALLEL, () => {
   it("downgrades a fake marker in a scan, but only when there is a catalog to ask", async () => {
     const world = await World.create();
@@ -1403,11 +1710,15 @@ describe("the catalog decides what is hub-managed", PARALLEL, () => {
     expect((await world.observe(fake, { lookupHubManagedVerified })).ownership).toBe(
       "local-unmanaged",
     );
-    // A lookup that fails vouches for nothing.
+    // A lookup that fails vouches for nothing, and says nothing about a marker.
     const failing = () => Promise.reject(new Error("injected"));
     expect((await world.observe(real, { lookupHubManagedVerified: failing })).ownership).toBe(
       "local-unmanaged",
     );
+    expect(await world.observe(fake, { lookupHubManagedVerified: failing })).toMatchObject({
+      ownership: "unknown",
+      readOnlyReasons: ["hub-marker-unverified"],
+    });
   });
 
   it("does not let a record release a protected source", async () => {

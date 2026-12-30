@@ -30,6 +30,8 @@ export const OWNERSHIP_REASON = {
    * directory is judged like any other local one and does not become read-only.
    */
   fakeOrUntrackedHubMarker: "fake-or-untracked-hub-marker",
+  /** A hub marker that the catalog could not be asked about; a diagnostic as well. */
+  hubMarkerUnverified: "hub-marker-unverified",
 } as const;
 
 export interface OwnershipInput {
@@ -51,12 +53,14 @@ export interface OwnershipInput {
    * Whether the catalog DB (`managed_installations`), the sole authority for
    * `hub-managed`, has a record of this installation. Callers with access to
    * the DB MUST pass a boolean: `true` means hub-managed even when the marker
-   * file is gone, `false` means a marker on disk is fake or untracked.
+   * file is gone, `false` means a marker on disk is fake or untracked. `null`
+   * means that the DB could not answer, for example because it is suspended: a
+   * marker is then neither believed nor called fake.
    *
    * Leaving it undefined keeps the Phase 7 behavior of trusting
    * `hasHubManagedMarker`, for callers that have no catalog to ask.
    */
-  hubManagedVerified?: boolean;
+  hubManagedVerified?: boolean | null;
   /**
    * Optional explicit known vendor/plugin/system path prefixes. Absolute hints
    * match as prefixes; `$HOME`-rooted or relative ones match anywhere as a
@@ -335,15 +339,20 @@ export function classifyOwnership(input: OwnershipInput): OwnershipClassificatio
     reasons.push(OWNERSHIP_REASON.writabilityUnverified);
   }
   // Pushed after `readOnly` is settled, because it must not raise H015.
+  const isUnverifiedMarker =
+    input.hasHubManagedMarker === true && input.hubManagedVerified === null;
   if (source === null && input.hasHubManagedMarker === true && input.hubManagedVerified === false) {
     reasons.push(OWNERSHIP_REASON.fakeOrUntrackedHubMarker);
+  } else if (source === null && isUnverifiedMarker) {
+    reasons.push(OWNERSHIP_REASON.hubMarkerUnverified);
   }
 
   let ownership: SkillOwnershipKind;
   if (source !== null) {
     ownership = source.ownership;
-  } else if (outside || unreadable) {
-    // Content that may not or cannot be read proves nothing about its owner.
+  } else if (outside || unreadable || isUnverifiedMarker) {
+    // Content that may not or cannot be read proves nothing about its owner, and
+    // neither does a marker without anyone to back it.
     ownership = "unknown";
   } else if (input.hubManagedVerified ?? input.hasHubManagedMarker === true) {
     ownership = "hub-managed";

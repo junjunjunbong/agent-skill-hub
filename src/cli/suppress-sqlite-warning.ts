@@ -3,8 +3,11 @@
  * `node:sqlite` module so CLI stdout/stderr and piped JSON stay clean.
  * All other warnings pass through untouched.
  *
- * Import this module FIRST in CLI entrypoints so it executes before any
- * transitive import touches `node:sqlite`.
+ * Importing this module first is NOT enough. Static ESM imports are hoisted: Node
+ * loads the whole static graph, built-in modules such as `node:sqlite` included,
+ * before it runs the body of any module, so also before the patch below. An
+ * entrypoint therefore also has to load every module that reaches `node:sqlite`
+ * with a dynamic `import()`, as `src/cli/index.ts` does.
  */
 const originalEmitWarning = process.emitWarning.bind(process);
 

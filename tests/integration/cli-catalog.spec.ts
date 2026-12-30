@@ -1,9 +1,10 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { OperationJournal } from "../../src/core/operations/index.js";
 import { createAppContext } from "../../src/core/storage/app-context.js";
 import type {
   CatalogFsckReportDto,
@@ -16,6 +17,7 @@ import type {
 } from "../../src/shared/contracts/catalog.js";
 import type { OperationPlan } from "../../src/shared/contracts/operations.js";
 import type { ScanSnapshot } from "../../src/shared/contracts/scans.js";
+import { pendingRecord } from "../helpers/journal.js";
 import { addSkill, makeDir, makeTmpHome, type TmpHome } from "../helpers/tmp-home.js";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
@@ -87,6 +89,62 @@ const exists = (entryPath: string): Promise<boolean> =>
     () => true,
     () => false,
   );
+
+/** Runs `start` until its initial scan is done and returns what it said on stderr. */
+async function startOnce(homeDir: string): Promise<string> {
+  const env = { ...process.env };
+  delete env["NODE_OPTIONS"];
+  delete env["NODE_NO_WARNINGS"];
+  const child = spawn(
+    process.execPath,
+    ["--import", "tsx", "src/cli/index.ts", "start", "--no-open", "--home", homeDir],
+    { cwd: repoRoot, env, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  const output = { stdout: "", stderr: "" };
+  const exited = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  child.stderr.on("data", (chunk: Buffer) => (output.stderr += chunk.toString("utf8")));
+  await Promise.race([
+    exited,
+    new Promise<void>((resolve) => {
+      child.stdout.on("data", (chunk: Buffer) => {
+        output.stdout += chunk.toString("utf8");
+        if (output.stdout.includes("initial scan done")) {
+          resolve();
+        }
+      });
+    }),
+  ]);
+  child.kill();
+  await exited;
+  expect(output.stdout, output.stderr).toContain("listening on");
+  expect(output.stdout, output.stderr).toContain("initial scan done");
+  return output.stderr;
+}
+
+describe("starting the server from the CLI", () => {
+  it("warns about unfinished operations and about nothing else", SLOW, async () => {
+    const [clean, interrupted, corrupted] = [await newHome(), await newHome(), await newHome()];
+    const record = pendingRecord();
+    const journal = new OperationJournal(createAppContext({ homeDir: interrupted.homeDir }));
+    await journal.create(record);
+    const { journalDir } = createAppContext({ homeDir: corrupted.homeDir });
+    await fs.mkdir(path.join(journalDir, "records"), { recursive: true });
+    await fs.writeFile(path.join(journalDir, "records", "op-1.json"), "{broken");
+
+    // One after the other, since each takes the next free port.
+    expect(await startOnce(clean.homeDir)).toBe("");
+    expect((await startOnce(interrupted.homeDir)).trim()).toBe(
+      "warning: 1 operation(s) are unfinished; " +
+        "resolve them with: agent-skill-hub journal --recover",
+    );
+    // Starting is no decision to recover.
+    expect(await journal.load(record.operationId)).toEqual(record);
+    expect((await startOnce(corrupted.homeDir)).trim()).toBe(
+      "warning: operations are suspended by 1 corrupted journal record(s); " +
+        "inspect them with: agent-skill-hub journal",
+    );
+  });
+});
 
 describe("catalog commands of the CLI", () => {
   it("imports, lists, shows, checks and retires with clean JSON", SLOW, async () => {

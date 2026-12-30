@@ -19,14 +19,13 @@ import type { CatalogService } from "../catalog/service.js";
 import type { CatalogStore } from "../catalog/store.js";
 import {
   computeTreeDigest,
-  SCAN_DIGEST_EXCLUDED_DIR_NAMES,
-  SCAN_DIGEST_EXCLUDED_FILE_NAMES,
+  SCAN_DIGEST_EXCLUSIONS,
   type ComputeTreeDigestOptions,
 } from "../identity/tree-digest.js";
 import { sha256Hex } from "../ids.js";
 import { isPathInside, normalizePathForId, pathModuleFor } from "../paths.js";
 import { hasPermission, type PermissionPolicy } from "../policy/permissions.js";
-import type { FileLockOptions } from "../storage/atomic.js";
+import { syncDirectory, type FileLockOptions } from "../storage/atomic.js";
 import {
   resolveLiveBoundaries,
   verifyPathWithinBoundaries,
@@ -253,9 +252,16 @@ export async function executePlan(input: ExecutePlanInput): Promise<OperationExe
     let warnings: string[] = [];
     if (isManagedOperation(record.kind)) {
       record = await run.journal.recordCompletedStep(record.operationId, CATALOG_STEP);
-      const installed = await attempt(() => recordInstallations(run, record));
+      let catalogOpened = false;
+      const installed = await attempt(() =>
+        recordInstallations(run, record, () => {
+          catalogOpened = true;
+        }),
+      );
       if ("failure" in installed) {
-        return unwind(run, record, installed.failure);
+        // Only this run could have entered anything, so the catalog provably has
+        // nothing of the operation unless it was opened to do so.
+        return unwind(run, record, installed.failure, { catalogUntouched: !catalogOpened });
       }
       for (const item of plan.items) {
         await run.hooks.afterState?.("VERIFIED", item.itemId);
@@ -791,6 +797,15 @@ function joinMessages(errors: readonly JournalErrorInfo[]): string {
   return errors.map(({ message }) => message).join("; ");
 }
 
+interface UndoOptions {
+  /**
+   * The catalog is known to have no trace of the operation although recording it
+   * was journaled. The files are then put back without asking the catalog, which
+   * may be what failed, for example because another process keeps it locked.
+   */
+  catalogUntouched?: boolean;
+}
+
 /**
  * Puts back what this run already changed, the failed item included. Needs no
  * grant of its own: it only reverts, under the same lock, what the user has just
@@ -800,12 +815,13 @@ async function unwind(
   run: Run,
   record: JournalRecord,
   failure: JournalErrorInfo,
+  opts: UndoOptions = {},
 ): Promise<OperationExecutionResult> {
   // Not from VERIFIED, where only the catalog can still refuse.
   const failed = ALLOWED_TRANSITIONS[record.state].includes("FAILED")
     ? await advance(run, record, "FAILED", { error: failure, note: failure.message })
     : record;
-  const { restoredPaths, errors } = await undoItems(run, failed);
+  const { restoredPaths, errors } = await undoItems(run, failed, opts);
   const finished = await (errors.length === 0
     ? advance(run, failed, "ROLLED_BACK", {
         note: "undone automatically after the failure",
@@ -820,6 +836,7 @@ async function unwind(
 async function undoItems(
   run: Run,
   record: JournalRecord,
+  opts: UndoOptions = {},
 ): Promise<{ restoredPaths: string[]; errors: JournalErrorInfo[] }> {
   const { journal } = run;
   const restoredPaths: string[] = [];
@@ -827,7 +844,7 @@ async function undoItems(
   for (const item of [...record.items].reverse()) {
     const wasApplied = record.completedSteps.includes(appliedStep(item));
     if (isManagedOperation(item.kind)) {
-      const undone = await attempt(() => undoManagedItem(item, record, run));
+      const undone = await attempt(() => undoManagedItem(item, record, run, opts));
       if ("failure" in undone) {
         errors.push(undone.failure);
       } else if (undone.value === "reverted") {
@@ -1060,6 +1077,10 @@ async function moveEntry(from: string, to: string, run: Run): Promise<void> {
     }
     throw error;
   }
+  const p = pathModuleFor(run.os);
+  for (const dirPath of new Set([p.dirname(to), p.dirname(from)])) {
+    await syncDirectory(dirPath);
+  }
   await expectVacant(from, run);
 }
 
@@ -1114,10 +1135,7 @@ async function inspectEntry(
   if (treeDigest === null) {
     return { status: "original", verified: false };
   }
-  return inspectContent(entryPath, treeDigest, run, {
-    excludedDirNames: SCAN_DIGEST_EXCLUDED_DIR_NAMES,
-    excludedFileNames: SCAN_DIGEST_EXCLUDED_FILE_NAMES,
-  });
+  return inspectContent(entryPath, treeDigest, run, SCAN_DIGEST_EXCLUSIONS);
 }
 
 /** `exclusions` must be those under which the expected digest was computed. */
@@ -1330,6 +1348,42 @@ interface ManagedItem {
   asidePath: string;
 }
 
+function stagingDirName(operationId: string, itemId: string): string {
+  return `${STAGING_PREFIX}${operationId}-${itemId}`;
+}
+
+/** Where a staged copy still belongs to a running operation or to its recovery. */
+const STAGING_STATES: ReadonlySet<OperationState> = new Set<OperationState>([
+  "JOURNAL_PREPARED",
+  "BACKUP_READY",
+  "APPLYING",
+  "FAILED",
+]);
+
+/**
+ * The names of the directories that unfinished operations are staging copies in
+ * right now, so that a scan does not report half a skill. Everything else with
+ * the prefix is either a leftover, also of an operation that waits for a decision
+ * of the user, or not the Hub's at all, and has to stay visible. The journal knows
+ * of an operation before its staging directory exists.
+ *
+ * A journal that cannot be read hides nothing and does not stop a scan.
+ */
+export async function listPendingStagingDirNames(
+  journal: Pick<OperationJournal, "list">,
+): Promise<Set<string>> {
+  const records = await journal.list().catch(() => []);
+  return new Set(
+    records
+      .filter(({ state }) => STAGING_STATES.has(state))
+      .flatMap(({ operationId, items }) =>
+        items
+          .filter(({ kind }) => isManagedOperation(kind))
+          .map(({ itemId }) => stagingDirName(operationId, itemId)),
+      ),
+  );
+}
+
 function managedItemOf(
   item: OperationItemPlan,
   { operationId }: Pick<JournalRecord, "operationId">,
@@ -1349,7 +1403,7 @@ function managedItemOf(
     item,
     ref,
     place,
-    stagePath: p.join(p.dirname(place), `${STAGING_PREFIX}${operationId}-${itemId}`),
+    stagePath: p.join(p.dirname(place), stagingDirName(operationId, itemId)),
     previous:
       isUpdate && backupPath !== null && ref.previousTreeDigest !== null
         ? { backupPath, treeDigest: ref.previousTreeDigest }
@@ -1521,6 +1575,7 @@ async function undoManagedItem(
   item: OperationItemPlan,
   record: JournalRecord,
   run: Run,
+  { catalogUntouched = false }: UndoOptions,
 ): Promise<UndoOutcome> {
   const managed = managedItemOf(item, record, run);
   const state = await judgeManagedItem(managed, record, run);
@@ -1528,7 +1583,7 @@ async function undoManagedItem(
     return "untouched";
   }
   const moves = state !== "reverted";
-  if (!record.completedSteps.includes(CATALOG_STEP)) {
+  if (catalogUntouched || !record.completedSteps.includes(CATALOG_STEP)) {
     if (moves) {
       await revertManagedFiles(managed, run);
     }
@@ -1642,21 +1697,24 @@ function namesPrevious(row: ManagedInstallationDto, { ref }: ManagedItem): boole
 async function recordInstallations(
   run: Run,
   record: JournalRecord,
+  /** Called once the catalog is locked and open, right before it is written to. */
+  onOpened?: () => void,
 ): Promise<ManagedInstallationDto[]> {
   const entries: { managed: ManagedItem; realPath: string }[] = [];
   for (const item of record.items) {
     const managed = managedItemOf(item, record, run);
     entries.push({ managed, realPath: await run.fs.realpath(managed.place) });
   }
-  return requireCatalog(run).withLockedCatalog(async ({ store }) =>
-    store.transaction(() =>
+  return requireCatalog(run).withLockedCatalog(async ({ store }) => {
+    onOpened?.();
+    return store.transaction(() =>
       entries.map(({ managed, realPath }) =>
         managed.previous === null
           ? recordDeployment(managed, record, store, realPath)
           : recordUpdate(managed, record, store, realPath, run.os),
       ),
-    ),
-  );
+    );
+  });
 }
 
 function recordDeployment(

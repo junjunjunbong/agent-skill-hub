@@ -107,6 +107,13 @@ export interface OpenCatalogDatabaseOptions {
   /** Path of the database file, or ":memory:". */
   dbFile: string;
   backupsDir: string;
+  /**
+   * Where the content lives that the database describes; by default beside it,
+   * as `AppContext` lays them out. If anything is left there, a missing or empty
+   * database was lost and is not a new one.
+   */
+  objectsDir?: string;
+  manifestsDir?: string;
   /** Defaults to `CATALOG_MIGRATIONS`. */
   migrations?: readonly CatalogMigration[];
   /** Creates, migrates and changes nothing; a missing file is "not initialized". */
@@ -117,7 +124,9 @@ const MEMORY_DB = ":memory:";
 const IS_POSIX = process.platform !== "win32";
 const PRIVATE_FILE_MODE = 0o600;
 const BUSY_TIMEOUT_MS = 5_000;
-const SQLITE_HEADER = Buffer.from("SQLite format 3\0", "latin1");
+/** Every SQLite database starts with a header of this size. */
+const SQLITE_HEADER_BYTES = 100;
+const NOT_A_DATABASE = "the file is not a SQLite database";
 
 // Primary SQLite result codes (the low byte of `errcode`).
 const SQLITE_BUSY = 5;
@@ -189,7 +198,7 @@ function checkIntegrity(native: sqlite.DatabaseSync): IntegrityCheckResult {
     if (code !== SQLITE_CORRUPT && code !== SQLITE_NOTADB) {
       throw error;
     }
-    return { ok: false, problems: [messageOf(error)] };
+    return { ok: false, problems: [code === SQLITE_NOTADB ? NOT_A_DATABASE : messageOf(error)] };
   }
 }
 
@@ -644,6 +653,8 @@ function backupFileName(version: number): string {
   return `catalog-v${version}-${timestamp}-${randomBytes(4).toString("hex")}.db`;
 }
 
+const LOST_DATABASE = "catalog database is missing or empty while catalog artifacts exist";
+
 type DatabaseFileState = { state: "absent" | "database" } | { state: "unusable"; reason: string };
 
 async function statOrNull(filePath: string) {
@@ -660,6 +671,10 @@ async function statOrNull(filePath: string) {
 /**
  * Classifies the file without involving SQLite, which would happily write into
  * an empty file and deletes a write-ahead log it finds next to one.
+ *
+ * It must not open the file either: closing any descriptor of a database makes
+ * POSIX drop the locks that other connections of this process hold on it.
+ * Whether the content is a database is therefore left to `inspectDatabase`.
  */
 async function probeDatabaseFile(dbFile: string): Promise<DatabaseFileState> {
   const stats = await statOrNull(dbFile);
@@ -676,16 +691,53 @@ async function probeDatabaseFile(dbFile: string): Promise<DatabaseFileState> {
           reason: `${dbFile} is missing or empty, but its write-ahead log still holds data`,
         };
   }
-  const handle = await fs.open(dbFile, "r");
+  // SQLite takes a file of a single byte for an empty database.
+  return stats.size < SQLITE_HEADER_BYTES
+    ? { state: "unusable", reason: NOT_A_DATABASE }
+    : { state: "database" };
+}
+
+/** Hidden entries, such as `.DS_Store`, prove nothing. */
+async function hasVisibleEntries(dirPath: string): Promise<boolean> {
   try {
-    const header = Buffer.alloc(SQLITE_HEADER.length);
-    await handle.read(header, 0, header.length, 0);
-    return header.equals(SQLITE_HEADER)
-      ? { state: "database" }
-      : { state: "unusable", reason: `${dbFile} is not a SQLite database` };
-  } finally {
-    await handle.close();
+    return (await fs.readdir(dirPath)).some((name) => !name.startsWith("."));
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return false;
+    }
+    // Unreadable is not empty.
+    throw error;
   }
+}
+
+/**
+ * Like `probeDatabaseFile`, but tells a catalog that was never created from one
+ * whose database is gone. Starting over in the latter case would disown every
+ * stored revision and every managed installation without a word.
+ */
+async function probeCatalogFile(
+  opts: Pick<OpenCatalogDatabaseOptions, "dbFile" | "backupsDir" | "objectsDir" | "manifestsDir">,
+): Promise<DatabaseFileState> {
+  const { dbFile } = opts;
+  const file = await probeDatabaseFile(dbFile);
+  if (file.state !== "absent") {
+    return file;
+  }
+  const stateDir = path.dirname(dbFile);
+  for (const dirPath of [
+    opts.objectsDir ?? path.join(stateDir, "objects", "sha256"),
+    opts.manifestsDir ?? path.join(stateDir, "manifests", "v1"),
+    opts.backupsDir,
+  ]) {
+    if (await hasVisibleEntries(dirPath)) {
+      // Readers take no lock, so the very first import may have created all of
+      // it just now. It creates the database first.
+      const again = await probeDatabaseFile(dbFile);
+      return again.state === "absent" ? { state: "unusable", reason: LOST_DATABASE } : again;
+    }
+  }
+  return file;
 }
 
 /** Existing files only; SQLite gives new sidecars the mode of the database file. */
@@ -718,8 +770,16 @@ function connect(dbFile: string, opts: { readOnly: boolean }): sqlite.DatabaseSy
   }
 }
 
-function configureWritable(native: sqlite.DatabaseSync): void {
-  native.exec("PRAGMA journal_mode = WAL");
+function configureWritable(native: sqlite.DatabaseSync, inMemory: boolean): void {
+  // SQLite reports the mode it ended up in instead of failing, for example on a
+  // filesystem without shared memory. Readers would then block writers.
+  const mode = native.prepare("PRAGMA journal_mode = WAL").get()?.["journal_mode"];
+  if (!inMemory && mode !== "wal") {
+    throw new CatalogDbError(
+      "open-failed",
+      `the catalog needs write-ahead logging, but SQLite uses journal mode ${String(mode)} here`,
+    );
+  }
   native.exec("PRAGMA synchronous = FULL");
   native.exec("PRAGMA foreign_keys = ON");
   // Otherwise INSERT OR REPLACE deletes a revision without firing its trigger.
@@ -729,7 +789,9 @@ function configureWritable(native: sqlite.DatabaseSync): void {
 /**
  * Opens a database that already exists for reading and looks for a reason not
  * to write to it. A read-only connection cannot alter what it inspects: it
- * neither checkpoints the write-ahead log nor converts the journal mode.
+ * neither checkpoints the write-ahead log nor converts the journal mode. That is
+ * why a writable open inspects through a connection of its own first. Closing
+ * that one is safe, since SQLite keeps the locks of its other connections.
  */
 function inspectDatabase(
   dbFile: string,
@@ -790,9 +852,7 @@ export async function openCatalogDatabase(
   let db: CatalogDatabase | undefined;
   try {
     const inMemory = dbFile === MEMORY_DB;
-    const file: DatabaseFileState = inMemory
-      ? { state: "absent" }
-      : await probeDatabaseFile(dbFile);
+    const file: DatabaseFileState = inMemory ? { state: "absent" } : await probeCatalogFile(opts);
     if (file.state === "unusable") {
       return wrap(null, file.reason);
     }
@@ -818,7 +878,7 @@ export async function openCatalogDatabase(
 
     const native = connect(dbFile, { readOnly: false });
     db = wrap(native, null);
-    configureWritable(native);
+    configureWritable(native, inMemory);
     try {
       await db.runMigrations();
     } catch (error) {

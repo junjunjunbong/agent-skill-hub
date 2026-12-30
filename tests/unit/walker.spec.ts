@@ -56,6 +56,31 @@ describe("walkRoot", () => {
     expect(result.rootIssues).toHaveLength(0);
   });
 
+  it("passes over exactly the directories it is told to ignore", async () => {
+    const homeDir = await newHome();
+    const root = ".claude/skills";
+    for (const name of [".hub-stage-known", ".hub-stage-evil", "plain"]) {
+      await addSkill(homeDir, root, name);
+    }
+    await addSkill(homeDir, `${root}/group`, ".hub-stage-known");
+    const all = [".hub-stage-evil", ".hub-stage-known", ".hub-stage-known", "plain"];
+    expect(names(await walk(homeDir, root))).toEqual(all);
+    const ignoring = () =>
+      walkRoot(path.join(homeDir, ".claude", "skills"), {
+        os: HOST_OS,
+        boundaryRealDirs: [homeDir],
+        ignoredDirNames: new Set([".hub-stage-known"]),
+      });
+    // The group is reported because nothing visible is left in it.
+    expect(names(await ignoring())).toEqual([".hub-stage-evil", "group", "plain"]);
+    if (isPosix) {
+      const linked = path.join(homeDir, ".claude", "skills", "linked", ".hub-stage-known");
+      await fs.mkdir(path.dirname(linked));
+      await fs.symlink(path.join(homeDir, ".claude", "skills", "plain"), linked);
+      expect(names(await ignoring())).toContain(".hub-stage-known");
+    }
+  });
+
   it("treats a root that itself contains SKILL.md as one skill", async () => {
     const homeDir = await newHome();
     const skillDir = await addSkill(homeDir, "project/skills", "whole-root");

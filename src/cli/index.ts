@@ -9,6 +9,7 @@ import {
   HOME_TARGET_ROOT_ID,
   isCatalogError,
   JournalError,
+  listPendingStagingDirNames,
   operationKindSchema,
   OperationJournal,
   OperationService,
@@ -24,7 +25,7 @@ import {
   PermissionPolicyStore,
   type PermissionGrant,
 } from "../core/policy/permissions.js";
-import { runScan } from "../core/scanner/scan.js";
+import { createHubManagedLookup, runScan } from "../core/scanner/scan.js";
 import { SkillMdCache } from "../core/scanner/skill-md-cache.js";
 import { SnapshotStore } from "../core/snapshots/store.js";
 import { ApprovedRootStore } from "../core/storage/approved-roots.js";
@@ -46,6 +47,9 @@ import type {
   OperationKind,
   OperationPlan,
 } from "../shared/contracts/operations.js";
+// Escape codes or line breaks in untrusted text, such as names of scanned
+// directories, could otherwise forge what the user reads before confirming.
+import { escapeUnsafeText as safeTerminalText } from "../shared/safe-text.js";
 import { findAvailablePort } from "./find-port.js";
 import { openBrowser } from "./open-browser.js";
 
@@ -163,7 +167,9 @@ async function runScanCommand(argv: string[]): Promise<void> {
     options: { home: { type: "string" } },
     strict: true,
   });
-  const { context, projects, approvedRoots, snapshots, catalog } = await openServices(values.home);
+  const { context, projects, approvedRoots, snapshots, catalog, journal } = await openServices(
+    values.home,
+  );
   const customStore = new CustomPlatformStore(context.customPlatformsFile);
   const registry = new PlatformRegistry(
     loadBuiltinPlatforms(),
@@ -177,8 +183,8 @@ async function runScanCommand(argv: string[]): Promise<void> {
     projects: projects.list(),
     approvedRoots: approvedRoots.list(),
     cache,
-    lookupHubManagedVerified: async (realPath) =>
-      (await catalog.lookupInstallationByRealPath(realPath)) !== null,
+    lookupHubManagedVerified: createHubManagedLookup(catalog, context.os),
+    ignoredDirNames: await listPendingStagingDirNames(journal),
   });
   await snapshots.save(snapshot);
   await cache.save();
@@ -194,6 +200,38 @@ async function runScanCommand(argv: string[]): Promise<void> {
     `issues: ${stats.issueCount} · cache: ${stats.hashCacheHits} hits / ${stats.hashCacheMisses} misses`,
   );
   console.log(`snapshot: ${path.join(context.snapshotsDir, "current.json")}`);
+}
+
+/**
+ * Says at startup what an interrupted operation left behind, which is otherwise
+ * only seen by those who look at the journal. Changes nothing: recovery moves
+ * files, so it is left to an explicit command.
+ */
+async function warnAboutJournal(context: AppContext): Promise<void> {
+  try {
+    const { suspended, corruptedFiles, pendingOperations } = await new OperationJournal(
+      context,
+    ).inspectHealth();
+    if (suspended) {
+      console.warn(
+        `warning: operations are suspended by ${corruptedFiles.length} corrupted journal ` +
+          "record(s); inspect them with: agent-skill-hub journal",
+      );
+    }
+    if (pendingOperations.length > 0) {
+      console.warn(
+        `warning: ${pendingOperations.length} operation(s) are unfinished; ` +
+          "resolve them with: agent-skill-hub journal --recover",
+      );
+    }
+  } catch (error) {
+    // The journal is no reason not to start: browsing works without it.
+    console.warn(
+      safeTerminalText(
+        `warning: the operation journal could not be read: ${(error as Error).message}`,
+      ),
+    );
+  }
 }
 
 async function runStart(argv: string[]): Promise<void> {
@@ -231,6 +269,7 @@ async function runStart(argv: string[]): Promise<void> {
     autoWatch: values.watch,
     security: { allowedOrigins: loopbackOrigins(chosenPort) },
   });
+  await warnAboutJournal(context);
   const address = await listenLocalOnly(app, chosenPort);
   if (chosenPort !== port) {
     console.log(`port ${port} is busy; using ${chosenPort} instead`);
@@ -303,28 +342,9 @@ async function openServices(homeDir: string | undefined) {
   };
   const { CatalogService } = await import("../core/catalog/service.js");
   const catalog = new CatalogService(shared);
-  const operations = new OperationService({
-    ...shared,
-    journal: new OperationJournal(context),
-    catalog,
-  });
-  return { context, projects, approvedRoots, snapshots, catalog, operations };
-}
-
-/** Control characters (C0, DEL, C1), line separators and bidirectional overrides. */
-const UNSAFE_IN_TERMINAL = /[\p{Cc}\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
-
-/**
- * One line of output with untrusted parts, such as names of scanned directories
- * or messages quoting them. Escape codes or line breaks in them could otherwise
- * forge what the user reads before confirming. Escaped, not dropped, because a
- * path that silently lost a character would name a different entry.
- */
-function safeTerminalText(value: string): string {
-  return value.replace(
-    UNSAFE_IN_TERMINAL,
-    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
+  const journal = new OperationJournal(context);
+  const operations = new OperationService({ ...shared, journal, catalog });
+  return { context, projects, approvedRoots, snapshots, catalog, journal, operations };
 }
 
 /** A mistake in the command line, reported without a stack trace. */

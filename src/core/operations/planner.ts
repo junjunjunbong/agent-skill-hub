@@ -75,10 +75,13 @@ export function isManagedOperation(kind: OperationKind): kind is ManagedOperatio
 /** The reads that planning and preflight need; `CatalogService` satisfies it. */
 export type CatalogReader = Pick<
   CatalogService,
-  "getHealth" | "getSkillDetail" | "getRevisionDetail"
+  "getHealth" | "getSkillDetail" | "getRevisionDetail" | "listManagedRealPaths"
 >;
 
-/** The catalog record that alone makes the directory at a real path hub-managed. */
+/**
+ * The catalog record that alone makes the directory at a real path hub-managed.
+ * Null says that there is none; a catalog that cannot tell has to reject.
+ */
 export type InstallationLookup = (
   realPath: string,
 ) => ManagedInstallationDto | null | Promise<ManagedInstallationDto | null>;
@@ -86,6 +89,13 @@ export type InstallationLookup = (
 /** Whether the catalog itself refused or failed, as opposed to a bug. */
 export function isCatalogError(error: unknown): error is Error & { code: string } {
   return error instanceof Error && error.name === "CatalogServiceError";
+}
+
+/** Whether the catalog refuses to answer because it cannot be trusted as it is. */
+export function isCatalogSuspension(
+  error: unknown,
+): error is Error & { code: "catalog-suspended" } {
+  return isCatalogError(error) && error.code === "catalog-suspended";
 }
 
 export function isLinkType(linkType: InstanceLinkType): boolean {
@@ -292,15 +302,25 @@ export function planOperation(input: PlanOperationInput): OperationPlan {
  * Changes nothing, but unlike `planOperation` it looks at the disk for the
  * managed kinds, whose targets no snapshot can vouch for.
  *
- * Like there, every refusal ends up in `blockers`. Rejects only when the
- * catalog cannot answer `lookupInstallationByRealPath`.
+ * Like there, every refusal ends up in `blockers`, also that of a suspended
+ * catalog. Rejects only when the catalog cannot answer
+ * `lookupInstallationByRealPath` for another reason, such as being busy.
  */
 export async function planOperationWithCatalog(
   input: PlanWithCatalogInput,
 ): Promise<OperationPlan> {
   const { kind } = input;
   if (!isManagedOperation(kind)) {
-    const isHubManaged = await resolveHubManaged(input);
+    let isHubManaged: Awaited<ReturnType<typeof resolveHubManaged>>;
+    try {
+      isHubManaged = await resolveHubManaged(input);
+    } catch (error) {
+      if (!isCatalogSuspension(error)) {
+        throw error;
+      }
+      const blocker = `It is unknown whether the Hub manages the target: ${error.message}`;
+      return finishPlan(input, emptyDraft(blocker), input.os, newPlanId());
+    }
     return planOperation({ ...input, ...(isHubManaged === undefined ? {} : { isHubManaged }) });
   }
   const planId = newPlanId();

@@ -25,6 +25,7 @@ import {
 import { operationItemSchema, operationKindSchema, type OperationJournal } from "./journal.js";
 import {
   isCatalogError,
+  isCatalogSuspension,
   isManagedOperation,
   planOperationWithCatalog,
   type DeployRequest,
@@ -309,7 +310,8 @@ export class OperationService {
       try {
         return await catalog.lookupInstallationByRealPath(realPath);
       } catch (error) {
-        throw isCatalogError(error)
+        // Planning and preflight turn a suspension into a refusal of their own.
+        throw isCatalogError(error) && !isCatalogSuspension(error)
           ? new OperationServiceError("catalog-unavailable", error.message)
           : error;
       }

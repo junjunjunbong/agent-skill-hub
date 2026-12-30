@@ -427,6 +427,89 @@ describe("opening a catalog file", () => {
     expect((await open()).getHealth()).toMatchObject({ initialized: true, suspended: false });
   });
 
+  it.each([
+    ["objects", () => path.join(context.catalogObjectsDir, "ab")],
+    ["manifests", () => path.join(context.catalogManifestsDir, "a.json")],
+    ["backups", () => path.join(context.catalogBackupsDir, "catalog-v1.db")],
+  ])("does not start over when only the database is gone, but not its %s", async (_, leftover) => {
+    await fs.mkdir(path.dirname(leftover()), { recursive: true });
+    await fs.writeFile(leftover(), "content");
+    for (const isEmpty of [false, true]) {
+      if (isEmpty) {
+        await fs.writeFile(context.catalogDbFile, "");
+      }
+      const before = await fs.readdir(context.configDir, { recursive: true });
+      for (const readonly of [true, false]) {
+        const db = await open({ readonly });
+        expect(db.getHealth()).toMatchObject({
+          initialized: false,
+          suspended: true,
+          suspendReason: "catalog database is missing or empty while catalog artifacts exist",
+        });
+        expect(() => db.assertWritable()).toThrow(CatalogSuspendedError);
+      }
+      expect(await fs.readdir(context.configDir, { recursive: true })).toEqual(before);
+    }
+    expect((await fs.stat(context.catalogDbFile)).size).toBe(0);
+  });
+
+  it("is not kept from starting by empty directories, or by content elsewhere", async () => {
+    await fs.mkdir(context.catalogBackupsDir, { recursive: true });
+    await fs.mkdir(context.catalogObjectsDir, { recursive: true });
+    await fs.writeFile(path.join(context.catalogObjectsDir, ".DS_Store"), "");
+    expect((await open({ readonly: true })).suspended).toBe(false);
+    const objectsDir = path.join(home.homeDir, "elsewhere");
+    await fs.mkdir(path.join(objectsDir, "ab"), { recursive: true });
+    expect((await open({ readonly: true, objectsDir })).suspended).toBe(true);
+    expect((await open()).getHealth()).toMatchObject({ initialized: true, suspended: false });
+  });
+
+  it("refuses to work without write-ahead logging", async () => {
+    const prepare = DatabaseSync.prototype.prepare;
+    // What SQLite answers where it cannot share memory between processes.
+    const spy = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (
+      this: DatabaseSync,
+      sql: string,
+    ) {
+      return prepare.call(this, sql.replace("= WAL", "= DELETE"));
+    });
+    try {
+      await expect(open()).rejects.toMatchObject({
+        name: "CatalogDbError",
+        code: "open-failed",
+        message: expect.stringContaining("journal mode delete"),
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await open()).getHealth()).toMatchObject({ initialized: true, suspended: false });
+  });
+
+  it.skipIf(!IS_POSIX)("leaves the locks of other connections in this process alone", async () => {
+    await createCatalog();
+    // Not in WAL mode, where the lock on the file itself shows right away.
+    tamper("PRAGMA journal_mode = DELETE");
+    const reader = new DatabaseSync(context.catalogDbFile, { readOnly: true });
+    try {
+      reader.exec("BEGIN");
+      reader.prepare("SELECT * FROM skills").all();
+      const writeElsewhere = () =>
+        execFileAsync(process.execPath, [
+          "--no-warnings",
+          "--input-type=module",
+          "--eval",
+          `import { DatabaseSync } from "node:sqlite";
+           new DatabaseSync(process.argv[1]).exec("CREATE TABLE intruder (x)");`,
+          context.catalogDbFile,
+        ]);
+      await expect(writeElsewhere()).rejects.toThrow(/database is locked/);
+      (await open({ readonly: true })).close();
+      await expect(writeElsewhere()).rejects.toThrow(/database is locked/);
+    } finally {
+      reader.close();
+    }
+  });
+
   it("recovers what a crashed process left in the write-ahead log", async () => {
     const db = await open();
     addSkill(db);

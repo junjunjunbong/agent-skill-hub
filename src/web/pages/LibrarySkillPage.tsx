@@ -5,6 +5,7 @@ import type {
   CatalogSourceDto,
   ManagedInstallationDto,
 } from "../../shared/contracts/catalog.js";
+import { escapeUnsafeText } from "../../shared/safe-text.js";
 import { ScopeBadge } from "../components/InventoryBadges.js";
 import {
   useCatalogHealthQuery,
@@ -102,7 +103,7 @@ function Manifest({ manifest }: { manifest: CatalogRevisionManifestDto }) {
           <tbody>
             {entries.map((entry) => (
               <tr key={entry.path} className="border-t border-zinc-100">
-                <td className="px-3 py-1 font-mono break-all">{entry.path}</td>
+                <td className="px-3 py-1 font-mono break-all">{escapeUnsafeText(entry.path)}</td>
                 <td className="px-3 py-1 whitespace-nowrap text-zinc-600 tabular-nums">
                   {formatBytes(entry.sizeBytes)}
                 </td>

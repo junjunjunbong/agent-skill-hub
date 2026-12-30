@@ -4,7 +4,9 @@ import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildServer } from "../../src/server/app.js";
+import { OperationJournal } from "../../src/core/operations/index.js";
 import { createAppContext } from "../../src/core/storage/app-context.js";
+import { pendingRecord } from "../helpers/journal.js";
 import { authedInject } from "../helpers/session.js";
 import { makeTmpHome, type TmpHome } from "../helpers/tmp-home.js";
 
@@ -68,6 +70,31 @@ describe("log masking and safe error serialization", () => {
     for (const line of logged.split("\n")) {
       expect(line).not.toMatch(/agent_skill_hub_session=[A-Za-z0-9_-]/);
     }
+  });
+
+  it("reports interrupted operations at startup and leaves them alone", async () => {
+    const home = await makeTmpHome();
+    homes.push(home);
+    const context = createAppContext({ homeDir: home.homeDir });
+    const start = async () => {
+      const { stream, output } = collectingStream();
+      servers.push(await buildServer({ context, logger: true, loggerStream: stream }));
+      return output();
+    };
+    expect(await start()).not.toContain("operation journal");
+
+    const record = pendingRecord();
+    await new OperationJournal(context).create(record);
+    const logged = await start();
+    expect(logged).toContain("the operation journal needs attention");
+    expect(logged).toContain(record.operationId);
+    expect(await new OperationJournal(context).load(record.operationId)).toEqual(record);
+
+    // Neither is a journal that cannot be read a reason not to start.
+    await fs.rm(context.journalDir, { recursive: true });
+    await fs.mkdir(context.journalDir);
+    await fs.writeFile(path.join(context.journalDir, "records"), "a file");
+    expect(await start()).toContain("the operation journal could not be read");
   });
 
   it("responds to unexpected route errors with an opaque 500 and logs the masked cause", async () => {

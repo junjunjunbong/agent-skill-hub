@@ -105,6 +105,11 @@ const NOT_FOUND_CODES: ReadonlySet<string> = new Set([
   "not-a-corrupt-file",
 ]);
 
+/** 503 as in the catalog routes: nothing is wrong with the request or its target. */
+function statusOf(code: string | undefined): number {
+  return code === "catalog-unavailable" ? 503 : 409;
+}
+
 /** Sends the 400 itself and returns null when the body does not match. */
 async function parseBody<T>(
   schema: z.ZodType<T>,
@@ -134,7 +139,7 @@ async function sendResult(
     return;
   }
   const [first] = result.errors;
-  await reply.code(409).send({
+  await reply.code(statusOf(first?.code)).send({
     error: first?.code ?? "operation-failed",
     message: first?.message ?? `the operation ended as ${result.state}`,
     result,
@@ -151,7 +156,7 @@ async function sendOperationError(reply: FastifyReply, error: unknown): Promise<
   }
   if (error instanceof OperationServiceError || error instanceof JournalError) {
     await reply
-      .code(NOT_FOUND_CODES.has(error.code) ? 404 : 409)
+      .code(NOT_FOUND_CODES.has(error.code) ? 404 : statusOf(error.code))
       .send({ error: error.code, message: error.message });
     return;
   }

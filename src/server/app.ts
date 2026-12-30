@@ -178,6 +178,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     approvedRoots,
     getSnapshot: () => scans.getCurrent(),
   });
+  const journal = new OperationJournal(opts.context);
   const scans: ScanService = new ScanService({
     context: opts.context,
     registry,
@@ -185,6 +186,7 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
     approvedRoots,
     snapshots: new SnapshotStore(opts.context.snapshotsDir),
     catalog,
+    journal,
   });
   // Serve the last persisted snapshot right away after a restart (plan §19).
   await scans.init();
@@ -209,13 +211,32 @@ export async function buildServer(opts: BuildServerOptions): Promise<FastifyInst
 
   const operations = new OperationService({
     context: opts.context,
-    journal: new OperationJournal(opts.context),
+    journal,
     permissions,
     projects,
     approvedRoots,
     getSnapshot: () => scans.getCurrent(),
     catalog,
   });
+
+  // Only reported: resolving them changes files, which takes a decision.
+  try {
+    const { suspended, corruptedFiles, pendingOperations } = await journal.inspectHealth();
+    if (suspended || pendingOperations.length > 0) {
+      app.log.warn(
+        {
+          corruptedRecords: corruptedFiles.length,
+          pendingOperations: pendingOperations.map(({ operationId, state }) => ({
+            operationId,
+            state,
+          })),
+        },
+        "the operation journal needs attention; run: agent-skill-hub journal --recover",
+      );
+    }
+  } catch (error) {
+    app.log.warn({ err: error }, "the operation journal could not be read");
+  }
 
   const state: ServerState = {
     context: opts.context,

@@ -91,6 +91,18 @@ permission grants and crash-recoverable journaling.
   root). Deployment is strictly **copy-only** — writable symlinks into
   `objects/` are never created, and `update-managed` refuses drifted, missing,
   unverified, or replaced installations.
+- **Recovery & drift-exit safety (Phase 8.1).** `journal --recover` /
+  `POST /api/v1/operations/recover` require explicit confirmation (`--confirm`
+  / `confirm: true`). `forget` (DB-only, never deletes disk files) and
+  `accept-current` acquire `operations.lock → catalog.lock` and refuse
+  (`409 operation-pending`) while any unfinished journal record targets that
+  installation or overlapping path; rolling back a committed `deploy-managed`
+  after `forget` blocks rather than archiving an untracked directory. Runtime
+  directories (`.venv`, `venv`, `node_modules`) remain rejected on Import, are
+  excluded from drift/update/rollback content comparisons, and are surfaced as
+  explicit diagnostics; `.git` remains rejected on Import and visible to drift.
+  Untrusted names, paths, fsck messages, and server errors are escaped against
+  control/bidi characters in the Library UI.
 - **No external resource loading in Markdown.** `MarkdownView` disables raw
   HTML, blocks all embedded images (including `http`/`https`/`data:`), and
   restricts link schemes. Fastify adds CSP including `form-action 'none'`.

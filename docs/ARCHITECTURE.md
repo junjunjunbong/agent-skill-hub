@@ -374,6 +374,18 @@ src/
   (`operations.lock` → `catalog.lock`) and cross-volume preflight refusal,
   `/api/v1/catalog/*` routes, CLI `catalog` subcommands (dynamic imports keep
   `stderr` free of `ExperimentalWarning`), and `#/library` Web UI.
+- **Phase 8.1 hardening**: schema v2 (`last_marker_status` with read-only v1
+  backwards compatibility) deduplicates `fake_marker_detected` events and
+  distinguishes stale digests (`marker-digest-stale`) from fake markers;
+  `CATALOG_RUNTIME_DIR_NAMES` (`.venv`, `venv`, `node_modules`) stay rejected
+  on Import but excluded from drift/update/rollback checks with
+  `runtimeDirsPresent` warnings and `update-managed` archive notices;
+  shared `verifyDirectoryMatchesManifest` handles cross-OS `win32`
+  executable-bit parity across extract, drift, preflight, execute, and
+  rollback; `recover` requires `confirm: true` / `--confirm`; `forget` and
+  `accept-current` enforce `operations.lock → catalog.lock` and refuse
+  unfinished journal operations (`operation-pending`); `InstancePage` supports
+  importing into an existing active skill (`skillId`).
 
 ## Testing
 

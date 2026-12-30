@@ -26,7 +26,7 @@ Recorded exit-criteria runs per phase: [VERIFICATION.md](VERIFICATION.md).
   operations engine (`archive`, `unlink-symlink`, `remove-broken-symlink`,
   `restore`, `rollback`, `recover`) via both HTTP API and CLI. Two independent
   cross-reviews (CR1, CR2) and 3-OS CI (7/7) passed.
-- **Phase 8 Managed Catalog (`feat/phase8-managed-catalog`)**: `node:sqlite`
+- **Phase 8 Managed Catalog (merged to `main` via PR #2)**: `node:sqlite`
   catalog DB (`engines.node >= 22.13.0`), content-addressed write-once object
   store (`objects/sha256/`, `manifests/v1/`), immutable `skill_revisions`,
   `Observe → Import → Manage` adoption, DB-authoritative ownership with
@@ -35,13 +35,18 @@ Recorded exit-criteria runs per phase: [VERIFICATION.md](VERIFICATION.md).
   `operations.lock → catalog.lock` order and cross-volume refusal,
   `/api/v1/catalog/*` HTTP API, CLI `catalog` subcommands (clean `stderr`),
   and `#/library` + `InstancePage` import UI. Independent cross-review CR3
-  completed; H1, M1–M5, M7–M8 (extraction), L2–L4, L6–L10 resolved.
-- **Deferred Phase 8 follow-ups**: M6 (direct forget/accept-current-content
-  actions for drifted/missing installations), M9 (separating runtime
-  `.venv`/`node_modules` dirs from drift), L1 (`recover --confirm` flag), L5
-  (persisted marker status to dedupe `fake_marker_detected`), and full
-  cross-OS Windows executable-bit handling in deploy verification/drift checks
-  (needed before Phase 11 sync).
+  completed; H1, M1–M5, M7–M8 (extraction), L2–L4, L6–L10 resolved; 3-OS CI
+  7/7 passed.
+- **Phase 8.1 Hardening (`feat/phase8-1-hardening`, PR #3)**: Resolved all
+  deferred Phase 8 items — M6 (`forget` / `accept-current-content` across
+  core, API, CLI, and UI), M9 (runtime env dirs `.venv`/`venv`/`node_modules`
+  separated from drift/update/rollback checks with `runtimeDirsPresent` and
+  update plan warnings), L1 (`recover --confirm` / `confirm: true`), L5
+  (schema v2 `last_marker_status` migration & dedup + stale-digest
+  separation), full cross-OS M8 (`verifyDirectoryMatchesManifest` across
+  extract, drift, preflight, executor, and rollback), and `InstancePage`
+  target-skill revision picker. Independent cross-review CR4 completed; H1,
+  M1–M3, L1–L6 resolved.
 - **Next steps (not yet started)**:
   1. Phase 9 verified platform adapters (`codex`, `claude-code`, `grok`,
      `hermes` tested against real installed clients).

@@ -11,6 +11,7 @@ import type {
 import type { SupportedOs } from "../../shared/os.js";
 import { sha256Hex } from "../ids.js";
 import { normalizePathForId } from "../paths.js";
+import { classifyObservationOwnership, classifyOwnership } from "../policy/ownership.js";
 import type { CollectedTree } from "../scanner/collect.js";
 import type { SkillMdRecord } from "../scanner/skill-md-cache.js";
 import type { WalkedSkillDir } from "../scanner/walk.js";
@@ -34,6 +35,8 @@ export interface ScannedEntry {
 /** One scanned root plus its observers, the assembler's input unit. */
 export interface RootScanInput {
   rootId: string;
+  /** Root path as configured, before symlink resolution (kept on observations). */
+  lexicalPath?: string;
   scope: "global" | "project" | "custom";
   projectId: string | null;
   observers: RootObserver[];
@@ -50,13 +53,26 @@ export interface AssembledInventory {
   instanceCountByRoot: Map<string, number>;
 }
 
+/**
+ * One access route: a platform reaching an instance through one root. Scope
+ * and lexical path live here, not on the instance or in a per-rootId map:
+ * rootId hashes the REAL path, so a global root aliasing a project root has
+ * the same rootId and only the route still tells the two apart.
+ */
+interface ObservationRoute {
+  rootId: string;
+  scope: "global" | "project";
+  rootLexicalPath: string | undefined;
+  observer: RootObserver;
+}
+
 interface WorkingInstance {
   entry: ScannedEntry;
   scope: "global" | "project" | "custom";
   projectId: string | null;
   sourceRootId: string;
-  /** Every (root, platform) pair that can reach this instance. */
-  links: Map<string, { rootId: string; observer: RootObserver }>;
+  /** Every (platform, root, scope) route that can reach this instance. */
+  routes: Map<string, ObservationRoute>;
   rootIds: Set<string>;
 }
 
@@ -76,7 +92,12 @@ function byString<T>(select: (value: T) => string): (a: T, b: T) => number {
  */
 export function assembleInventory(
   roots: readonly RootScanInput[],
-  opts: { os: SupportedOs; detectedAt: string },
+  opts: {
+    os: SupportedOs;
+    detectedAt: string;
+    /** Known vendor/plugin/system paths, see OwnershipInput.vendorPathHints. */
+    vendorPathHints?: readonly string[];
+  },
 ): AssembledInventory {
   // 1. Deduplicate by lexical path: the same directory reached from two
   //    overlapping roots is one instance observed by both.
@@ -91,15 +112,21 @@ export function assembleInventory(
           scope: root.scope,
           projectId: root.projectId,
           sourceRootId: root.rootId,
-          links: new Map(),
+          routes: new Map(),
           rootIds: new Set(),
         };
         byLexical.set(lexicalKey, working);
       }
       working.rootIds.add(root.rootId);
+      // Custom-scope (approved) roots have no observers, so no route is ever
+      // built for them; platforms reaching their content do so via their own
+      // global/project roots.
+      const scope = root.scope === "project" ? "project" : "global";
       for (const observer of root.observers) {
-        working.links.set(`${observer.platformId}\0${root.rootId}`, {
+        working.routes.set(`${observer.platformId}\0${root.rootId}\0${scope}`, {
           rootId: root.rootId,
+          scope,
+          rootLexicalPath: root.lexicalPath,
           observer,
         });
       }
@@ -141,8 +168,8 @@ export function assembleInventory(
       if (other === canonical) {
         continue;
       }
-      for (const [key, link] of other.links) {
-        canonical.links.set(key, link);
+      for (const [key, route] of other.routes) {
+        canonical.routes.set(key, route);
       }
       for (const rootId of other.rootIds) {
         canonical.rootIds.add(rootId);
@@ -181,6 +208,20 @@ export function assembleInventory(
       ...(tree?.issues ?? []),
     ];
 
+    const routes = [...working.routes.entries()].sort(byString(([key]) => key));
+    const classification = classifyOwnership({
+      lexicalPath: walked.lexicalPath,
+      resolvedPath: walked.realPath,
+      scope: working.scope,
+      linkType: walked.linkType,
+      sourceKinds: routes.map(([, route]) => route.observer.sourceKind),
+      issues,
+      os: opts.os,
+      fsWritable: walked.fsWritable,
+      hasHubManagedMarker: walked.hasHubManagedMarker,
+      vendorPathHints: opts.vendorPathHints,
+    });
+
     instances.push({
       id: instanceId,
       variantId,
@@ -190,7 +231,10 @@ export function assembleInventory(
       scope: working.scope,
       linkType: walked.linkType,
       symlinkTarget: walked.symlinkTarget,
-      readOnly: false,
+      readOnly: classification.readOnly,
+      ownership: classification.ownership,
+      writeAuthority: classification.writeAuthority,
+      readOnlyReasons: classification.reasons,
       projectId: working.projectId,
       sourceRootId: working.sourceRootId,
       modifiedAt: tree?.latestModifiedAt ?? null,
@@ -253,24 +297,32 @@ export function assembleInventory(
     group.instanceCount += 1;
 
     const platformSet = groupPlatforms.get(groupId);
-    const links = [...working.links.values()].sort(
-      byString((link) => `${link.observer.platformId}\0${link.rootId}`),
-    );
-    for (const link of links) {
+    const usedObservationIds = new Set<string>();
+    for (const [, route] of routes) {
+      const { platformId, sourceKind } = route.observer;
+      const idParts = `${platformId}:${instanceId}:${route.rootId}`;
+      // Routes are sorted global before project, so a global route always
+      // keeps the plan §7.6 id; only a second scope through the same rootId
+      // needs a disambiguated one.
+      let id = sha256Hex(idParts);
+      if (usedObservationIds.has(id)) {
+        id = sha256Hex(`${idParts}:${route.scope}`);
+      }
+      usedObservationIds.add(id);
+      const seen = classifyObservationOwnership(sourceKind, classification);
       observations.push({
-        id: sha256Hex(`${link.observer.platformId}:${instanceId}:${link.rootId}`),
-        platformId: link.observer.platformId,
+        id,
+        platformId,
         instanceId,
-        rootId: link.rootId,
-        sourceKind: link.observer.sourceKind,
-        // Custom-scope (approved) roots have no observers, so no observation
-        // is ever built for them; platforms reaching their content do so via
-        // their own global/project roots.
-        effectiveScope: working.scope === "project" ? "project" : "global",
-        readOnly: false,
+        rootId: route.rootId,
+        sourceKind,
+        effectiveScope: route.scope,
+        readOnly: seen.readOnly,
+        ownership: seen.ownership,
+        ...(route.rootLexicalPath === undefined ? {} : { rootLexicalPath: route.rootLexicalPath }),
         detectedAt: opts.detectedAt,
       });
-      platformSet?.add(link.observer.platformId);
+      platformSet?.add(platformId);
     }
   }
 

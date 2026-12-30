@@ -8,6 +8,8 @@ import { addSkill, makeDir, makeTmpHome, type TmpHome } from "../helpers/tmp-hom
 
 const HOST_OS = toSupportedOs(process.platform);
 const isPosix = process.platform !== "win32";
+/** Root bypasses permission bits, so mode-based checks prove nothing there. */
+const enforcesModeBits = isPosix && process.getuid?.() !== 0;
 
 function names(result: WalkResult): string[] {
   return result.skillDirs.map((dir) => path.basename(dir.lexicalPath)).sort();
@@ -169,6 +171,95 @@ describe("walkRoot", () => {
       expect(lockedEntry?.issues.map((issue) => issue.code)).toEqual(["unreadable-path"]);
     } finally {
       await fs.chmod(locked, 0o755);
+    }
+  });
+
+  it("reports ordinary skills as writable, unmarked entries", async () => {
+    const homeDir = await newHome();
+    const skillDir = await addSkill(homeDir, ".claude/skills", "plain");
+    const plain = entryFor(await walk(homeDir, ".claude/skills"), "plain");
+    expect(plain).toMatchObject({
+      fsWritable: true,
+      parentDirWritable: true,
+      hasHubManagedMarker: false,
+      fileMode: (await fs.lstat(skillDir)).mode,
+    });
+  });
+
+  it.skipIf(!enforcesModeBits)("separates entry and parent directory writability", async () => {
+    const homeDir = await newHome();
+    const locked = await addSkill(homeDir, ".claude/skills", "locked");
+    await addSkill(homeDir, ".claude/skills/frozen-group", "inner");
+    const group = path.join(homeDir, ".claude", "skills", "frozen-group");
+    await fs.chmod(locked, 0o555);
+    await fs.chmod(group, 0o555);
+    try {
+      const result = await walk(homeDir, ".claude/skills");
+      expect(entryFor(result, "locked")).toMatchObject({
+        hasSkillMd: true,
+        fsWritable: false,
+        parentDirWritable: true,
+      });
+      expect(entryFor(result, "inner")).toMatchObject({
+        fsWritable: true,
+        parentDirWritable: false,
+      });
+      // Probing must not have changed anything.
+      expect((await fs.stat(locked)).mode & 0o777).toBe(0o555);
+    } finally {
+      await fs.chmod(locked, 0o755);
+      await fs.chmod(group, 0o755);
+    }
+  });
+
+  it.skipIf(!isPosix)("detects the hub marker only as a real file", async () => {
+    const homeDir = await newHome();
+    const managed = await addSkill(homeDir, ".claude/skills", "managed");
+    const spoofed = await addSkill(homeDir, ".claude/skills", "spoofed");
+    const marker = path.join(managed, ".hub-managed.json");
+    await fs.writeFile(marker, "{}");
+    await fs.symlink(marker, path.join(spoofed, ".hub-managed.json"));
+
+    const result = await walk(homeDir, ".claude/skills");
+    expect(entryFor(result, "managed")?.hasHubManagedMarker).toBe(true);
+    expect(entryFor(result, "spoofed")?.hasHubManagedMarker).toBe(false);
+  });
+
+  it.skipIf(!enforcesModeBits)("probes a link's own parent, not its target's", async () => {
+    const homeDir = await newHome();
+    await addSkill(homeDir, ".agents/skills", "shared-skill");
+    const sharedRoot = path.join(homeDir, ".agents", "skills");
+    const rootDir = await makeDir(homeDir, ".claude/skills");
+    await fs.symlink(path.join(sharedRoot, "shared-skill"), path.join(rootDir, "linked"));
+    await fs.chmod(sharedRoot, 0o555);
+    try {
+      const linked = entryFor(await walk(homeDir, ".claude/skills"), "linked");
+      expect(linked).toMatchObject({ fsWritable: true, parentDirWritable: true });
+      // The mode is the link's own: lstat, never the followed target.
+      expect((linked?.fileMode ?? 0) & 0o170000).toBe(0o120000);
+    } finally {
+      await fs.chmod(sharedRoot, 0o755);
+    }
+  });
+
+  it.skipIf(!isPosix)("never probes broken or external link targets", async () => {
+    const homeDir = await newHome();
+    const outside = await makeTmpHome("agent-skill-hub-outside-");
+    homes.push(outside);
+    const external = await addSkill(outside.homeDir, "skills", "external-skill");
+    await fs.writeFile(path.join(external, ".hub-managed.json"), "{}");
+    const rootDir = await makeDir(homeDir, ".claude/skills");
+    await fs.symlink(external, path.join(rootDir, "escaping"));
+    await fs.symlink(path.join(rootDir, "gone"), path.join(rootDir, "broken"));
+
+    const result = await walk(homeDir, ".claude/skills");
+    for (const name of ["escaping", "broken"]) {
+      // Still removable as links: only the parent directory matters for that.
+      expect(entryFor(result, name)).toMatchObject({
+        fsWritable: null,
+        hasHubManagedMarker: false,
+        parentDirWritable: true,
+      });
     }
   });
 
